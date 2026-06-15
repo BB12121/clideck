@@ -242,6 +242,10 @@ class ConfigAndSshCollectorTests(unittest.TestCase):
         self.assertIn('"screen_sessions": screen_sessions', REMOTE_PROBE)
         self.assertNotIn('"platform": "screen"', REMOTE_PROBE)
 
+    def test_remote_probe_marks_attached_screen_session_running(self):
+        self.assertIn('matched["status"] = "running"', REMOTE_PROBE)
+        self.assertIn('matched["confidence"] = "high"', REMOTE_PROBE)
+
     def test_remote_timeline_probe_reads_transcript_path(self):
         self.assertIn("__PATH_JSON__", REMOTE_TIMELINE_PROBE)
         self.assertIn("__BEFORE_JSON__", REMOTE_TIMELINE_PROBE)

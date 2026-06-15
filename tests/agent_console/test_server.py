@@ -7,7 +7,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from agent_console.config import HostConfig
-from agent_console.models import HostSession, HostSnapshot
+from agent_console.models import CollectorError, HostSession, HostSnapshot
 
 
 class AgentConsoleServerTests(unittest.TestCase):
@@ -738,6 +738,91 @@ class AgentConsoleServerTests(unittest.TestCase):
 
         self.assertEqual(first, [{"title": "Agent task completed", "body": "GPU A | repo"}])
         self.assertEqual(second, [])
+
+    def test_completed_transitions_notify_again_after_session_restarts(self):
+        from agent_console import server
+
+        app = server.create_app()
+
+        def snapshot(status: str, collected_at_ms: int) -> HostSnapshot:
+            return HostSnapshot(
+                host_id="gpu-a",
+                host_label="GPU A",
+                collected_at_ms=collected_at_ms,
+                sessions=[
+                    HostSession(
+                        key="gpu-a-codex-session",
+                        host_id="gpu-a",
+                        platform="codex",
+                        source="cli",
+                        status=status,
+                        confidence="medium",
+                        project_name="repo",
+                    )
+                ],
+            )
+
+        self.assertEqual(server._completed_transitions(app, [snapshot("running", 100)]), [])
+        self.assertEqual(
+            server._completed_transitions(app, [snapshot("completed", 200)]),
+            [{"title": "Agent task completed", "body": "GPU A | repo"}],
+        )
+        self.assertEqual(server._completed_transitions(app, [snapshot("running", 300)]), [])
+        self.assertEqual(
+            server._completed_transitions(app, [snapshot("completed", 400)]),
+            [{"title": "Agent task completed", "body": "GPU A | repo"}],
+        )
+
+    def test_completed_transitions_preserve_previous_status_across_host_errors(self):
+        from agent_console import server
+
+        app = server.create_app()
+        running = HostSnapshot(
+            host_id="gpu-a",
+            host_label="GPU A",
+            collected_at_ms=100,
+            sessions=[
+                HostSession(
+                    key="gpu-a-codex-session",
+                    host_id="gpu-a",
+                    platform="codex",
+                    source="cli",
+                    status="running",
+                    confidence="medium",
+                    project_name="repo",
+                )
+            ],
+        )
+        failed = HostSnapshot(
+            host_id="gpu-a",
+            host_label="GPU A",
+            collected_at_ms=200,
+            sessions=[],
+            errors=[CollectorError(host_id="gpu-a", kind="ssh_exception", message="offline")],
+        )
+        completed = HostSnapshot(
+            host_id="gpu-a",
+            host_label="GPU A",
+            collected_at_ms=300,
+            sessions=[
+                HostSession(
+                    key="gpu-a-codex-session",
+                    host_id="gpu-a",
+                    platform="codex",
+                    source="cli",
+                    status="completed",
+                    confidence="medium",
+                    project_name="repo",
+                )
+            ],
+        )
+
+        self.assertEqual(server._completed_transitions(app, [running]), [])
+        self.assertEqual(server._completed_transitions(app, [failed]), [])
+        self.assertEqual(
+            server._completed_transitions(app, [completed]),
+            [{"title": "Agent task completed", "body": "GPU A | repo"}],
+        )
 
     def test_test_notification_route_invokes_desktop_notification(self):
         from agent_console import server

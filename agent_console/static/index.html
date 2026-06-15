@@ -1468,6 +1468,9 @@
       if (state.notifyCompleted && state.loadedAt) {
         nextStatuses.forEach((item, key) => {
           const previous = state.knownSessionStatuses.get(key);
+          if (item.status !== COMPLETED_STATUS) {
+            state.notifiedCompletedKeys.delete(key);
+          }
           if (
             previous
             && previous.status !== COMPLETED_STATUS
@@ -1561,13 +1564,50 @@
       return payload.item && typeof payload.item === "object" ? payload.item : payload;
     }
 
+    function transcriptPlatform(row) {
+      const payload = rowPayload(row);
+      const rowType = row && typeof row === "object" ? row.type : "";
+      if (rowType === "assistant" || rowType === "user" || payload.sessionId || payload.uuid || payload.parentUuid) {
+        return "Claude";
+      }
+      return "Codex";
+    }
+
+    function messageContent(payload) {
+      if (payload.message && typeof payload.message === "object") {
+        return payload.message.content;
+      }
+      return payload.content;
+    }
+
+    function messageBlockTypes(payload) {
+      const content = messageContent(payload);
+      if (!Array.isArray(content)) return [];
+      return content
+        .map((item) => (item && typeof item === "object" ? item.type : ""))
+        .filter(Boolean);
+    }
+
+    function renderToolBlock(block) {
+      const name = block.name || block.tool_name || block.type || "tool";
+      const body = block.input || block.content || block.output || block.result || block.error;
+      const rendered = contentText(body);
+      return `${name}${rendered ? `\n${rendered}` : ""}`;
+    }
+
     function contentText(content) {
       if (typeof content === "string") return content;
-      if (!Array.isArray(content)) return "";
+      if (!content) return "";
+      if (!Array.isArray(content)) {
+        if (typeof content === "object") return JSON.stringify(content, null, 2);
+        return String(content);
+      }
       return content.map((item) => {
         if (typeof item === "string") return item;
         if (!item || typeof item !== "object") return "";
-        return item.text || item.content || item.output || item.input || "";
+        if (item.type === "thinking" && !item.thinking) return "";
+        if (item.type === "tool_use" || item.type === "tool_result") return renderToolBlock(item);
+        return contentText(item.text || item.content || item.output || item.input || item.thinking || "");
       }).filter(Boolean).join("\n");
     }
 
@@ -1722,12 +1762,8 @@
       if (typeof payload.message === "string") return payload.message.trim();
       if (typeof payload.last_agent_message === "string") return payload.last_agent_message.trim();
       if (typeof payload.codex_error_info === "string") return payload.codex_error_info.trim();
-      const directContent = contentText(payload.content);
+      const directContent = contentText(messageContent(payload));
       if (directContent) return directContent.trim();
-      if (payload.message && typeof payload.message === "object") {
-        const messageContent = contentText(payload.message.content);
-        if (messageContent) return messageContent.trim();
-      }
       if (typeof payload.arguments === "string") return payload.arguments.trim();
       if (typeof payload.output === "string") return payload.output.trim();
       if (payload.action && typeof payload.action === "object") {
@@ -1741,6 +1777,8 @@
       const rowType = row && typeof row === "object" ? row.type : "";
       const type = payload.type || rowType || "";
       const role = payload.role || (payload.message && payload.message.role) || "";
+      const blockTypes = messageBlockTypes(payload);
+      if (blockTypes.some((item) => item === "tool_use" || item === "tool_result")) return "tool";
       if (type === "user_message" || role === "user") return "user";
       if (type === "agent_message" || type === "task_complete" || role === "assistant") return "assistant";
       if (type.includes("function") || type.includes("tool") || type.includes("shell") || type.includes("exec")) return "tool";
@@ -1750,11 +1788,63 @@
     function messageLabel(row) {
       const kind = messageKind(row);
       if (kind === "user") return "You";
-      if (kind === "assistant") return "Codex";
+      if (kind === "assistant") return transcriptPlatform(row);
       if (kind === "tool") return "Tool";
       const payload = rowPayload(row);
       const rowType = row && typeof row === "object" ? row.type : "";
       return payload.type || rowType || "System";
+    }
+
+    function splitThinkTagMessages(kind, label, text) {
+      const value = String(text || "");
+      const messages = [];
+      let cursor = 0;
+      const pattern = /<think>([\s\S]*?)<\/think>/gi;
+      let match;
+      while ((match = pattern.exec(value)) !== null) {
+        const before = value.slice(cursor, match.index).trim();
+        if (before) messages.push({ kind, label, text: before });
+        const thinking = String(match[1] || "").trim();
+        if (thinking) messages.push({ kind: "system", label: "Thinking", text: thinking });
+        cursor = match.index + match[0].length;
+      }
+      const after = value.slice(cursor).trim();
+      if (after) messages.push({ kind, label, text: after });
+      return messages.length ? messages : (value.trim() ? [{ kind, label, text: value.trim() }] : []);
+    }
+
+    function transcriptMessages(row) {
+      if (isInternalTranscriptRow(row)) return [];
+      const payload = rowPayload(row);
+      const content = messageContent(payload);
+      if (!Array.isArray(content)) {
+        const text = messageText(row);
+        return splitThinkTagMessages(messageKind(row), messageLabel(row), text);
+      }
+
+      const role = payload.role || (payload.message && payload.message.role) || "";
+      const rowKind = messageKind(row);
+      const dialogueKind = role === "user" || rowKind === "user" ? "user" : "assistant";
+      const dialogueLabel = dialogueKind === "user" ? "You" : transcriptPlatform(row);
+
+      return content.map((block) => {
+        if (typeof block === "string") {
+          const text = block.trim();
+          return splitThinkTagMessages(dialogueKind, dialogueLabel, text);
+        }
+        if (!block || typeof block !== "object") return null;
+        if (block.type === "thinking") {
+          const text = contentText(block.thinking || block.content || block.text || "").trim();
+          return text ? { kind: "system", label: "Thinking", text } : null;
+        }
+        if (block.type === "tool_use" || block.type === "tool_result") {
+          const text = renderToolBlock(block).trim();
+          return text ? { kind: "tool", label: "Tool", text } : null;
+        }
+        const text = contentText(block.text || block.content || block.output || block.input || "").trim();
+        if (!text) return null;
+        return splitThinkTagMessages(dialogueKind, dialogueLabel, text);
+      }).flat().filter(Boolean);
     }
 
     function isInternalTranscriptRow(row) {
@@ -1762,6 +1852,7 @@
       const rowType = row && typeof row === "object" ? row.type : "";
       const type = payload.type || rowType || "";
       const role = payload.role || (payload.message && payload.message.role) || "";
+      if (type === "last-prompt" || type === "permission-mode" || type === "file-history-snapshot" || type === "attachment" || type === "ai-title") return true;
       if (type === "turn_context") return true;
       if (role === "developer" || role === "system") return true;
       const text = messageText(row).trim();
@@ -1835,11 +1926,7 @@
 
     function detailVisibleMessages(chronological = false) {
       const rows = chronological ? state.detailTimeline.slice().reverse() : state.detailTimeline;
-      return dedupeMessages(rows.filter((row) => !isInternalTranscriptRow(row)).map((row) => ({
-        kind: messageKind(row),
-        label: messageLabel(row),
-        text: messageText(row),
-      })).filter((message) => message.text));
+      return dedupeMessages(rows.filter((row) => !isInternalTranscriptRow(row)).flatMap((row) => transcriptMessages(row)).filter((message) => message.text));
     }
 
     function transcriptHasMessage(messages, kind, text) {
@@ -1915,6 +2002,10 @@
       return message.kind === "user" || message.kind === "assistant";
     }
 
+    function isStandaloneDetailMessage(message) {
+      return message.label === "Thinking";
+    }
+
     function eventDetailLabel(messages) {
       const toolCount = messages.filter((message) => message.kind === "tool").length;
       const systemCount = messages.length - toolCount;
@@ -1952,6 +2043,11 @@
       };
 
       for (const message of messages) {
+        if (isStandaloneDetailMessage(message)) {
+          flushDetails();
+          html.push(renderChatMessage(message.kind, message.label, message.text));
+          continue;
+        }
         if (!isDialogueMessage(message) && !message.pending) {
           detailBuffer.push(message);
           continue;

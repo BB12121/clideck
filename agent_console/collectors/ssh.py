@@ -617,6 +617,8 @@ def attach_screen_sessions(sessions):
             evidence = matched.setdefault("evidence", [])
             if "screen" not in evidence:
                 evidence.append("screen")
+            matched["status"] = "running"
+            matched["confidence"] = "high"
         matched["pid"] = matched.get("pid") or agent.get("pid")
         matched["ppid"] = matched.get("ppid") or agent.get("ppid")
         matched["tty"] = matched.get("tty") or agent.get("tty")

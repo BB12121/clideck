@@ -234,6 +234,34 @@ class LocalCollectorTests(unittest.TestCase):
             self.assertEqual(session.tmux_window, "1")
             self.assertEqual(session.tmux_pane, "%5")
 
+    def test_tmux_attached_session_is_marked_running(self):
+        from agent_console.collectors.local import _attach_tmux_metadata
+
+        session = SimpleNamespace(
+            tty="/dev/pts/4",
+            tmux_session=None,
+            tmux_window=None,
+            tmux_pane=None,
+            status="completed",
+            confidence="low",
+        )
+
+        with patch(
+            "agent_console.collectors.local.list_tmux_panes",
+            return_value={
+                "/dev/pts/4": TmuxPane(
+                    tty="/dev/pts/4",
+                    session="dev",
+                    window="1",
+                    pane="%5",
+                )
+            },
+        ):
+            _attach_tmux_metadata([session])
+
+        self.assertEqual(session.status, "running")
+        self.assertEqual(session.confidence, "high")
+
 
 if __name__ == "__main__":
     unittest.main()

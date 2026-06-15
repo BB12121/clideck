@@ -71,7 +71,6 @@ def collect_all_hosts_once() -> list[HostSnapshot]:
             snapshots.append(collect_host(host))
         except Exception as exc:
             snapshots.append(_error_snapshot(host, exc))
-    _apply_screen_assignments(snapshots)
     return snapshots
 
 
@@ -108,7 +107,7 @@ async def _notification_monitor(app: FastAPI) -> None:
     while True:
         try:
             if _load_desktop_notifications_enabled():
-                snapshots = refresh_snapshots(app)
+                snapshots = await asyncio.to_thread(refresh_snapshots, app)
                 for item in _completed_transitions(app, snapshots):
                     _show_desktop_notification(item["title"], item["body"])
         except Exception as exc:
@@ -126,6 +125,8 @@ def _completed_transitions(app: FastAPI, snapshots: list[HostSnapshot]) -> list[
     completed: list[dict[str, str]] = []
     for key, (status, host, session) in current.items():
         previous = state.known_session_statuses.get(key)
+        if status != COMPLETED_STATUS:
+            state.notified_completed_keys.discard(key)
         if (
             previous
             and previous != COMPLETED_STATUS
@@ -138,8 +139,17 @@ def _completed_transitions(app: FastAPI, snapshots: list[HostSnapshot]) -> list[
             body = f"{host.host_label or host.host_id} | {project}"
             completed.append({"title": title, "body": body})
 
-    state.known_session_statuses = {key: value[0] for key, value in current.items()}
+    failed_host_prefixes = {_session_key_host_prefix(host.host_id) for host in snapshots if host.errors and not host.sessions}
+    next_known = {key: value[0] for key, value in current.items()}
+    for key, previous_status in state.known_session_statuses.items():
+        if key not in next_known and any(key.startswith(f"{prefix}-") for prefix in failed_host_prefixes):
+            next_known[key] = previous_status
+    state.known_session_statuses = next_known
     return completed
+
+
+def _session_key_host_prefix(host_id: str) -> str:
+    return "".join(char if char.isalnum() or char in "-_" else "-" for char in host_id).strip("-") or "unknown"
 
 
 def _show_desktop_notification(title: str, body: str) -> None:

@@ -33,6 +33,47 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("schedulePendingDetailRefresh(key);", html)
         self.assertNotIn("transcriptHasAssistantAfterUser", html)
 
+    def test_completion_popup_can_repeat_after_session_runs_again(self):
+        html = STATIC_HTML.read_text(encoding="utf-8")
+
+        self.assertIn("state.notifiedCompletedKeys.delete(key);", html)
+
+    def test_claude_transcript_rows_are_normalized_for_chat_rendering(self):
+        html = STATIC_HTML.read_text(encoding="utf-8")
+
+        self.assertIn("function transcriptPlatform(row)", html)
+        self.assertIn('return "Claude";', html)
+        self.assertIn("function messageBlockTypes(payload)", html)
+        self.assertIn('item.type === "tool_use" || item.type === "tool_result"', html)
+        self.assertIn("function renderToolBlock(block)", html)
+        self.assertIn('type === "last-prompt"', html)
+        self.assertIn('type === "permission-mode"', html)
+        self.assertIn('type === "file-history-snapshot"', html)
+        self.assertIn('type === "attachment"', html)
+        self.assertIn('type === "ai-title"', html)
+
+    def test_claude_thinking_blocks_are_collapsed_conversation_items(self):
+        html = STATIC_HTML.read_text(encoding="utf-8")
+
+        self.assertIn("function transcriptMessages(row)", html)
+        self.assertIn('kind: "system", label: "Thinking"', html)
+        self.assertIn("flatMap((row) => transcriptMessages(row))", html)
+
+    def test_literal_think_tags_are_split_from_claude_message_text(self):
+        html = STATIC_HTML.read_text(encoding="utf-8")
+
+        self.assertIn("function splitThinkTagMessages(kind, label, text)", html)
+        self.assertIn("<think>", html)
+        self.assertIn("<\\/think>", html)
+        self.assertIn("splitThinkTagMessages(dialogueKind, dialogueLabel, text)", html)
+
+    def test_thinking_messages_render_as_standalone_collapsible_items(self):
+        html = STATIC_HTML.read_text(encoding="utf-8")
+
+        self.assertIn("function isStandaloneDetailMessage(message)", html)
+        self.assertIn('message.label === "Thinking"', html)
+        self.assertIn("renderChatMessage(message.kind, message.label, message.text)", html)
+
 
 if __name__ == "__main__":
     unittest.main()

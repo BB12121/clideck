@@ -58,3 +58,5 @@ def _attach_tmux_metadata(sessions: list[HostSession]) -> None:
         session.tmux_session = pane.session
         session.tmux_window = pane.window
         session.tmux_pane = pane.pane
+        session.status = "running"
+        session.confidence = "high"
