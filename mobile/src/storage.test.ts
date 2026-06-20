@@ -1,0 +1,31 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { loadActiveProfileId, loadProfiles, saveActiveProfileId, saveProfiles } from "./storage";
+import type { Profile } from "./types";
+
+const profile: Profile = {
+  id: "192.168.1.20:7878",
+  host: "192.168.1.20",
+  port: 7878,
+  token: "secret-token",
+  name: "Desk",
+  createdAt: 1,
+  lastUsedAt: 2,
+};
+
+describe("profile storage", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it("saves and loads profiles", async () => {
+    await saveProfiles([profile]);
+
+    await expect(loadProfiles()).resolves.toEqual([profile]);
+  });
+
+  it("saves and loads active profile id", async () => {
+    await saveActiveProfileId(profile.id);
+
+    await expect(loadActiveProfileId()).resolves.toBe(profile.id);
+  });
+});
