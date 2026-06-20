@@ -4,10 +4,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
+from fastapi.testclient import TestClient as FastAPITestClient
 
 from agent_console.config import HostConfig
 from agent_console.models import CollectorError, HostSession, HostSnapshot
+
+
+def TestClient(app, **kwargs):
+    kwargs.setdefault("client", ("127.0.0.1", 42000))
+    return FastAPITestClient(app, **kwargs)
 
 
 class AgentConsoleServerTests(unittest.TestCase):

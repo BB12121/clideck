@@ -226,7 +226,7 @@ def create_app() -> FastAPI:
         if not request.url.path.startswith("/api/"):
             return await call_next(request)
         client_host = request.client.host if request.client else None
-        if client_host in {None, "testclient"} or is_loopback_host(client_host):
+        if is_loopback_host(client_host):
             return await call_next(request)
         settings = _mobile_settings(app)
         if validate_mobile_token(settings, request.headers.get("authorization")):
