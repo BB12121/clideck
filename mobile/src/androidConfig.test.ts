@@ -21,6 +21,7 @@ describe("Android config", () => {
     expect(manifest).toContain("android.permission.ACCESS_NETWORK_STATE");
     expect(manifest).toContain("android.permission.CAMERA");
     expect(manifest).toContain('android:networkSecurityConfig="@xml/network_security_config"');
+    expect(manifest).toContain('android:usesCleartextTraffic="true"');
   });
 
   it("keeps public HTTP blocking in the TypeScript validator", () => {
