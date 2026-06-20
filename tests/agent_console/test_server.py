@@ -508,6 +508,29 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertIn('id="qr-code"', response.text)
         self.assertNotIn("secret-token", response.text)
 
+    def test_pair_page_allows_lan_browser_to_load_pairing_via_cookie_without_embedding_token(self):
+        from agent_console import server
+
+        with patch.dict(
+            "os.environ",
+            {"CLIDECK_MOBILE_TOKEN": "secret-token", "CLIDECK_SERVER_NAME": "Desk"},
+            clear=False,
+        ):
+            client = TestClient(server.create_app(), client=("192.168.1.50", 42000))
+            page_response = client.get(
+                "/pair",
+                headers={"Authorization": "Bearer secret-token"},
+            )
+            api_response = client.get("/api/mobile/pairing")
+
+        self.assertEqual(page_response.status_code, 200)
+        self.assertIn("CliDeck Mobile Pairing", page_response.text)
+        self.assertIn("/api/mobile/pairing", page_response.text)
+        self.assertNotIn("secret-token", page_response.text)
+        self.assertIn("pairing", page_response.headers.get("set-cookie", "").casefold())
+        self.assertEqual(api_response.status_code, 200)
+        self.assertEqual(api_response.json()["token"], "secret-token")
+
     def test_non_loopback_api_rejects_missing_mobile_token(self):
         from agent_console import server
 
