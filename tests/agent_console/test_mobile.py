@@ -1,0 +1,115 @@
+import unittest
+from unittest.mock import patch
+
+from agent_console.mobile import (
+    MobileSettings,
+    build_pairing_payload,
+    extract_bearer_token,
+    generate_mobile_token,
+    is_loopback_host,
+    load_mobile_settings,
+    qr_svg_data_uri,
+    redact_token,
+    validate_mobile_token,
+)
+
+
+class MobileCoreTests(unittest.TestCase):
+    def test_load_mobile_settings_reads_environment(self):
+        settings = load_mobile_settings(
+            {
+                "CLIDECK_MOBILE_TOKEN": "secret-token",
+                "CLIDECK_SERVER_HOST": "0.0.0.0",
+                "CLIDECK_SERVER_PORT": "7879",
+                "CLIDECK_UNSAFE_NO_MOBILE_TOKEN": "true",
+                "CLIDECK_SERVER_NAME": "Desk",
+                "CLIDECK_MOBILE_CORS_ORIGINS": "capacitor://localhost,http://localhost:5173",
+            }
+        )
+
+        self.assertEqual(settings.token, "secret-token")
+        self.assertEqual(settings.host, "0.0.0.0")
+        self.assertEqual(settings.port, 7879)
+        self.assertTrue(settings.unsafe_no_token)
+        self.assertEqual(settings.server_name, "Desk")
+        self.assertEqual(settings.capacitor_origins, ("capacitor://localhost", "http://localhost:5173"))
+
+    def test_load_mobile_settings_uses_safe_defaults(self):
+        settings = load_mobile_settings({})
+
+        self.assertIsNone(settings.token)
+        self.assertEqual(settings.host, "127.0.0.1")
+        self.assertEqual(settings.port, 7878)
+        self.assertFalse(settings.unsafe_no_token)
+        self.assertIn("capacitor://localhost", settings.capacitor_origins)
+
+    def test_generate_mobile_token_has_high_entropy_urlsafe_shape(self):
+        first = generate_mobile_token()
+        second = generate_mobile_token()
+
+        self.assertNotEqual(first, second)
+        self.assertGreaterEqual(len(first), 32)
+        self.assertRegex(first, r"^[A-Za-z0-9_-]+$")
+
+    def test_loopback_detection_uses_peer_host_values(self):
+        self.assertTrue(is_loopback_host("127.0.0.1"))
+        self.assertTrue(is_loopback_host("::1"))
+        self.assertTrue(is_loopback_host("localhost"))
+        self.assertFalse(is_loopback_host("192.168.1.24"))
+        self.assertFalse(is_loopback_host("10.0.0.12"))
+        self.assertFalse(is_loopback_host("example.com"))
+        self.assertFalse(is_loopback_host(None))
+
+    def test_extract_bearer_token_accepts_only_bearer_headers(self):
+        self.assertEqual(extract_bearer_token("Bearer abc123"), "abc123")
+        self.assertEqual(extract_bearer_token("bearer abc123"), "abc123")
+        self.assertIsNone(extract_bearer_token("Basic abc123"))
+        self.assertIsNone(extract_bearer_token("Bearer"))
+        self.assertIsNone(extract_bearer_token(None))
+
+    def test_validate_mobile_token_uses_configured_secret(self):
+        settings = MobileSettings(token="secret-token", host="0.0.0.0", port=7878, unsafe_no_token=False, server_name="Desk")
+
+        self.assertTrue(validate_mobile_token(settings, "Bearer secret-token"))
+        self.assertFalse(validate_mobile_token(settings, "Bearer wrong"))
+        self.assertFalse(validate_mobile_token(settings, None))
+
+    def test_validate_mobile_token_allows_explicit_unsafe_mode_only(self):
+        safe = MobileSettings(token=None, host="0.0.0.0", port=7878, unsafe_no_token=False, server_name="Desk")
+        unsafe = MobileSettings(token=None, host="0.0.0.0", port=7878, unsafe_no_token=True, server_name="Desk")
+
+        self.assertFalse(validate_mobile_token(safe, None))
+        self.assertTrue(validate_mobile_token(unsafe, None))
+
+    def test_build_pairing_payload_uses_host_port_token_and_redacted_preview(self):
+        settings = MobileSettings(token="secret-token", host="0.0.0.0", port=7878, unsafe_no_token=False, server_name="Desk PC")
+        payload = build_pairing_payload(settings, host="192.168.1.20")
+
+        self.assertEqual(payload["host"], "192.168.1.20")
+        self.assertEqual(payload["port"], 7878)
+        self.assertEqual(payload["token"], "secret-token")
+        self.assertEqual(payload["token_preview"], "secr...oken")
+        self.assertEqual(payload["name"], "Desk PC")
+        self.assertEqual(payload["uri"], "clideck://pair?host=192.168.1.20&port=7878&token=secret-token&name=Desk+PC")
+
+    def test_build_pairing_payload_selects_lan_candidate_for_wildcard_host(self):
+        settings = MobileSettings(token="secret-token", host="0.0.0.0", port=7878, unsafe_no_token=False, server_name="Desk")
+        with patch("agent_console.mobile.lan_ip_candidates", return_value=["192.168.1.20"]):
+            payload = build_pairing_payload(settings)
+
+        self.assertEqual(payload["host"], "192.168.1.20")
+
+    def test_redact_token_handles_short_and_long_values(self):
+        self.assertEqual(redact_token("abcdef123456"), "abcd...3456")
+        self.assertEqual(redact_token("short"), "*****")
+        self.assertEqual(redact_token(""), "")
+
+    def test_qr_svg_data_uri_returns_svg_data_url(self):
+        data_uri = qr_svg_data_uri("clideck://pair?host=192.168.1.20&port=7878&token=secret")
+
+        self.assertTrue(data_uri.startswith("data:image/svg+xml;base64,"))
+        self.assertGreater(len(data_uri), 200)
+
+
+if __name__ == "__main__":
+    unittest.main()
