@@ -6,6 +6,7 @@ __pycache__/
 *.output
 .DS_Store
 .worktrees/
+.superpowers/
 
 # generated demo data + public mirror clone
 fixtures/demo-home/
