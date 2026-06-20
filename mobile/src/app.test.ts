@@ -183,6 +183,7 @@ describe("CliDeck mobile app", () => {
   });
 
   it("renders only approval decisions allowed by the backend", async () => {
+    const resolveApproval = vi.fn(async () => ({ resolved: true }));
     const apiFactory = vi.fn(() => ({
       ping: async () => ({ ok: true }),
       snapshot: async () => snapshot,
@@ -195,11 +196,11 @@ describe("CliDeck mobile app", () => {
             id: "approval-1",
             title: "Command approval",
             detail: "npm test",
-            options: ["approve", "deny"],
+            options: ["accept", "decline"],
           },
         ],
       }),
-      resolveApproval: async () => ({ resolved: true }),
+      resolveApproval,
     }));
     const app = createCliDeckMobileApp(document.getElementById("app")!, {
       loadProfiles: async () => [profile],
@@ -213,9 +214,14 @@ describe("CliDeck mobile app", () => {
     document.querySelector<HTMLElement>("[data-session-key='local-codex-session']")?.click();
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    expect(document.querySelector("[data-approval-decision='approve']")).not.toBeNull();
-    expect(document.querySelector("[data-approval-decision='deny']")).not.toBeNull();
-    expect(document.querySelector("[data-approval-decision='approve_for_session']")).toBeNull();
-    expect(document.querySelector("[data-approval-decision='abort']")).toBeNull();
+    expect(document.querySelector("[data-approval-decision='accept']")).not.toBeNull();
+    expect(document.querySelector("[data-approval-decision='decline']")).not.toBeNull();
+    expect(document.querySelector("[data-approval-decision='acceptForSession']")).toBeNull();
+    expect(document.querySelector("[data-approval-decision='cancel']")).toBeNull();
+
+    document.querySelector<HTMLElement>("[data-approval-decision='accept']")?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(resolveApproval).toHaveBeenCalledWith("local-codex-session", "approval-1", "accept");
   });
 });

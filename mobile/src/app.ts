@@ -488,10 +488,10 @@ function shouldLoadApprovals(session: HostSession | undefined): boolean {
 }
 
 const APPROVAL_ACTIONS: Array<{ decision: ApprovalDecision; label: string; aliases: string[] }> = [
-  { decision: "approve", label: "Approve", aliases: ["accept", "allow"] },
-  { decision: "approve_for_session", label: "Session", aliases: ["acceptForSession", "approveForSession", "allowForSession"] },
-  { decision: "deny", label: "Deny", aliases: ["decline", "reject"] },
-  { decision: "abort", label: "Abort", aliases: ["cancel"] },
+  { decision: "accept", label: "Approve", aliases: ["approve", "allow"] },
+  { decision: "acceptForSession", label: "Session", aliases: ["approve_for_session", "approveForSession", "allowForSession"] },
+  { decision: "decline", label: "Deny", aliases: ["deny", "reject"] },
+  { decision: "cancel", label: "Abort", aliases: ["abort"] },
 ];
 
 function approvalActions(approval: ApprovalItem): Array<{ decision: ApprovalDecision; label: string }> {

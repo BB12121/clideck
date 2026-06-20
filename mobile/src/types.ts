@@ -57,4 +57,4 @@ export type TimelineResponse = {
 
 export type SendRoute = "local-codex-prompt" | "local-input" | "screen-input";
 export type ScreenKeyAction = "enter" | "escape" | "up" | "down" | "ctrl_c" | "accept" | "acceptForSession" | "decline" | "cancel";
-export type ApprovalDecision = "approve" | "approve_for_session" | "deny" | "abort";
+export type ApprovalDecision = "accept" | "acceptForSession" | "decline" | "cancel";
