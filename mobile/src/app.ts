@@ -505,7 +505,7 @@ const APPROVAL_ACTIONS: Array<{ decision: ApprovalDecision; label: string; alias
 ];
 
 function approvalActions(approval: ApprovalItem): Array<{ decision: ApprovalDecision; label: string }> {
-  if (!Array.isArray(approval.options) || approval.options.length === 0) {
+  if (!Array.isArray(approval.options)) {
     return APPROVAL_ACTIONS;
   }
   const allowed = new Set(approval.options.map((option) => option.trim()).filter(Boolean));

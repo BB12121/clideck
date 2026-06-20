@@ -232,6 +232,41 @@ describe("CliDeck mobile app", () => {
     expect(resolveApproval).toHaveBeenCalledWith("local-codex-session", "approval-1", "accept");
   });
 
+  it("does not render approval actions when the backend allows none", async () => {
+    const apiFactory = vi.fn(() => ({
+      ping: async () => ({ ok: true }),
+      snapshot: async () => snapshot,
+      timeline: async () => timeline,
+      sendText: async () => ({ sent: true }),
+      sendScreenKey: async () => ({ sent: true }),
+      approvals: async () => ({
+        approvals: [
+          {
+            id: "approval-1",
+            title: "Command approval",
+            detail: "npm test",
+            options: [],
+          },
+        ],
+      }),
+      resolveApproval: async () => ({ resolved: true }),
+    }));
+    const app = createCliDeckMobileApp(document.getElementById("app")!, {
+      loadProfiles: async () => [profile],
+      loadActiveProfileId: async () => profile.id,
+      saveProfiles: async () => undefined,
+      saveActiveProfileId: async () => undefined,
+      apiFactory,
+    });
+
+    await app.start();
+    document.querySelector<HTMLElement>("[data-session-key='local-codex-session']")?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(document.body.textContent).toContain("Command approval");
+    expect(document.querySelector("[data-approval-decision]")).toBeNull();
+  });
+
   it("does not show screen-key controls for remote hosts with actions disabled", async () => {
     const sendText = vi.fn(async () => ({ sent: true }));
     const apiFactory = vi.fn(() => ({
