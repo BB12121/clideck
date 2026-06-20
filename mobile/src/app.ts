@@ -19,6 +19,7 @@ type ApprovalItem = {
   id: string;
   status?: string | null;
   title?: string | null;
+  detail?: string | null;
   reason?: string | null;
   options?: string[] | null;
 };
@@ -412,16 +413,20 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
     return `<section class="approval-list">${state.approvals
       .map((approval) => {
         const title = approval.title || approval.reason || approval.id;
+        const actions = approvalActions(approval);
         return `<article class="approval-row">
           <div>
             <strong>${escapeHtml(title)}</strong>
+            ${approval.detail ? `<p>${escapeHtml(approval.detail)}</p>` : ""}
             ${approval.reason ? `<p>${escapeHtml(approval.reason)}</p>` : ""}
           </div>
           <div class="approval-actions">
-            <button type="button" data-approval-id="${escapeAttr(approval.id)}" data-approval-decision="approve">Approve</button>
-            <button type="button" data-approval-id="${escapeAttr(approval.id)}" data-approval-decision="approve_for_session">Session</button>
-            <button type="button" data-approval-id="${escapeAttr(approval.id)}" data-approval-decision="deny">Deny</button>
-            <button type="button" data-approval-id="${escapeAttr(approval.id)}" data-approval-decision="abort">Abort</button>
+            ${actions
+              .map(
+                (action) =>
+                  `<button type="button" data-approval-id="${escapeAttr(approval.id)}" data-approval-decision="${escapeAttr(action.decision)}">${escapeHtml(action.label)}</button>`,
+              )
+              .join("")}
           </div>
         </article>`;
       })
@@ -480,6 +485,21 @@ function mergeProfile(existing: Profile | undefined, next: Profile): Profile {
 
 function shouldLoadApprovals(session: HostSession | undefined): boolean {
   return Boolean(session && session.host_id === "local" && session.platform === "codex" && session.session_id);
+}
+
+const APPROVAL_ACTIONS: Array<{ decision: ApprovalDecision; label: string; aliases: string[] }> = [
+  { decision: "approve", label: "Approve", aliases: ["accept", "allow"] },
+  { decision: "approve_for_session", label: "Session", aliases: ["acceptForSession", "approveForSession", "allowForSession"] },
+  { decision: "deny", label: "Deny", aliases: ["decline", "reject"] },
+  { decision: "abort", label: "Abort", aliases: ["cancel"] },
+];
+
+function approvalActions(approval: ApprovalItem): Array<{ decision: ApprovalDecision; label: string }> {
+  if (!Array.isArray(approval.options) || approval.options.length === 0) {
+    return APPROVAL_ACTIONS;
+  }
+  const allowed = new Set(approval.options.map((option) => option.trim()).filter(Boolean));
+  return APPROVAL_ACTIONS.filter((action) => allowed.has(action.decision) || action.aliases.some((alias) => allowed.has(alias)));
 }
 
 function errorMessage(error: unknown): string {
