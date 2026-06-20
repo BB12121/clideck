@@ -29,8 +29,10 @@ from agent_console.collectors.ssh import (
 from agent_console.config import HostConfig, delete_host, discover_ssh_hosts, load_hosts, save_host
 from agent_console.mobile import (
     MobileSettings,
+    build_pairing_payload,
     is_loopback_host,
     load_mobile_settings,
+    qr_svg_data_uri,
     validate_mobile_token,
 )
 from agent_console.models import CollectorError, HostSnapshot, now_ms
@@ -250,6 +252,73 @@ def create_app() -> FastAPI:
     def session_page(key: str) -> HTMLResponse:
         return index()
 
+    @app.get("/pair", response_class=HTMLResponse)
+    def pair_page(request: Request) -> HTMLResponse:
+        if not _request_has_pairing_access(app, request):
+            return HTMLResponse(
+                "<!doctype html><html><head><title>CliDeck Mobile Pairing</title></head>"
+                "<body><h1>CliDeck Mobile Pairing</h1><p>Open this page from the computer running CliDeck, or authenticate first.</p></body></html>",
+                status_code=401,
+            )
+        return HTMLResponse(
+            """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CliDeck Mobile Pairing</title>
+  <style>
+    :root { color-scheme: light dark; font-family: Inter, Segoe UI, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #111827; color: #f9fafb; }
+    main { width: min(760px, calc(100vw - 32px)); display: grid; gap: 18px; }
+    .panel { border: 1px solid #374151; background: #1f2937; border-radius: 8px; padding: 20px; }
+    h1 { margin: 0; font-size: clamp(28px, 7vw, 46px); letter-spacing: 0; }
+    p { margin: 0; color: #d1d5db; line-height: 1.5; }
+    dl { display: grid; grid-template-columns: max-content 1fr; gap: 10px 14px; margin: 0; }
+    dt { color: #9ca3af; }
+    dd { margin: 0; overflow-wrap: anywhere; }
+    img { width: min(320px, 90vw); background: white; padding: 12px; border-radius: 8px; }
+    code { overflow-wrap: anywhere; }
+    .error { color: #fecaca; }
+  </style>
+</head>
+<body>
+  <main>
+    <section>
+      <h1>CliDeck Mobile Pairing</h1>
+      <p>Scan this QR code from the CliDeck Android app. Anyone with this token can control CliDeck on this LAN.</p>
+    </section>
+    <section class="panel">
+      <div id="qr-code"></div>
+      <dl>
+        <dt>Computer</dt><dd id="pair-name">-</dd>
+        <dt>LAN host</dt><dd><code id="pair-host">-</code></dd>
+        <dt>Port</dt><dd><code id="pair-port">-</code></dd>
+        <dt>Token</dt><dd><code id="pair-token">-</code></dd>
+      </dl>
+      <p id="pair-error" class="error"></p>
+    </section>
+  </main>
+  <script>
+    async function loadPairing() {
+      const response = await fetch("./api/mobile/pairing", { headers: { "Accept": "application/json" } });
+      if (!response.ok) throw new Error(`Pairing failed: ${response.status}`);
+      return response.json();
+    }
+    loadPairing().then((data) => {
+      document.getElementById("qr-code").innerHTML = `<img alt="CliDeck pairing QR code" src="${data.qr_svg}">`;
+      document.getElementById("pair-name").textContent = data.name || "CliDeck";
+      document.getElementById("pair-host").textContent = data.host;
+      document.getElementById("pair-port").textContent = data.port;
+      document.getElementById("pair-token").textContent = data.token_preview || "";
+    }).catch((error) => {
+      document.getElementById("pair-error").textContent = error.message;
+    });
+  </script>
+</body>
+</html>"""
+        )
+
     @app.get("/api/snapshot")
     def api_snapshot(refresh: bool = False) -> dict:
         hosts = refresh_snapshots(app) if refresh else _snapshots(app, collect_if_empty=True)
@@ -306,6 +375,19 @@ def create_app() -> FastAPI:
                 "approvals": True,
             },
         }
+
+    @app.get("/api/mobile/pairing")
+    def api_mobile_pairing(request: Request) -> dict:
+        if not _request_has_pairing_access(app, request):
+            status_code = 401 if request.headers.get("authorization") is None else 403
+            detail = "mobile token required" if status_code == 401 else "invalid mobile token"
+            raise HTTPException(status_code=status_code, detail=detail)
+        settings = _mobile_settings(app)
+        try:
+            payload = build_pairing_payload(settings)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return {**payload, "qr_svg": qr_svg_data_uri(str(payload["uri"]))}
 
     @app.post("/api/settings")
     def api_save_settings(payload: dict[str, Any] = Body(...)) -> dict:
@@ -626,6 +708,13 @@ def _mobile_settings(app: FastAPI) -> MobileSettings:
     settings = load_mobile_settings()
     app.state.mobile_settings = settings
     return settings
+
+
+def _request_has_pairing_access(app: FastAPI, request: Request) -> bool:
+    client_host = request.client.host if request.client else None
+    if is_loopback_host(client_host):
+        return True
+    return validate_mobile_token(_mobile_settings(app), request.headers.get("authorization"))
 
 
 def _snapshots(app: FastAPI, *, collect_if_empty: bool) -> list[HostSnapshot]:

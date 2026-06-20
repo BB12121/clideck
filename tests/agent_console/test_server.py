@@ -418,6 +418,80 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(response.json()["server_name"], "Desk")
         self.assertEqual(response.json()["mobile_auth"], "token")
 
+    def test_mobile_pairing_returns_qr_payload_for_loopback(self):
+        from agent_console import server
+
+        with patch.dict(
+            "os.environ",
+            {
+                "CLIDECK_MOBILE_TOKEN": "secret-token",
+                "CLIDECK_SERVER_HOST": "0.0.0.0",
+                "CLIDECK_SERVER_PORT": "7878",
+                "CLIDECK_SERVER_NAME": "Desk",
+            },
+            clear=False,
+        ):
+            with patch("agent_console.mobile.lan_ip_candidates", return_value=["192.168.1.20"]):
+                response = TestClient(server.create_app(), client=("127.0.0.1", 42000)).get("/api/mobile/pairing")
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["host"], "192.168.1.20")
+        self.assertEqual(data["port"], 7878)
+        self.assertEqual(data["token"], "secret-token")
+        self.assertEqual(data["token_preview"], "secr...oken")
+        self.assertIn("clideck://pair?", data["uri"])
+        self.assertTrue(data["qr_svg"].startswith("data:image/svg+xml;base64,"))
+
+    def test_mobile_pairing_rejects_unpaired_lan_browser(self):
+        from agent_console import server
+
+        with patch.dict("os.environ", {"CLIDECK_MOBILE_TOKEN": "secret-token"}, clear=False):
+            response = TestClient(server.create_app(), client=("192.168.1.50", 42000)).get("/api/mobile/pairing")
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["detail"], "mobile token required")
+
+    def test_mobile_pairing_allows_lan_browser_with_existing_token(self):
+        from agent_console import server
+
+        with patch.dict("os.environ", {"CLIDECK_MOBILE_TOKEN": "secret-token"}, clear=False):
+            response = TestClient(server.create_app(), client=("192.168.1.50", 42000)).get(
+                "/api/mobile/pairing",
+                headers={"Authorization": "Bearer secret-token"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+
+    def test_mobile_pairing_returns_clear_server_error_when_no_lan_host_is_available(self):
+        from agent_console import server
+
+        with patch.dict(
+            "os.environ",
+            {
+                "CLIDECK_MOBILE_TOKEN": "secret-token",
+                "CLIDECK_SERVER_HOST": "0.0.0.0",
+            },
+            clear=False,
+        ):
+            with patch("agent_console.mobile.lan_ip_candidates", return_value=[]):
+                response = TestClient(server.create_app()).get("/api/mobile/pairing")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("no LAN IP address was found for mobile pairing", response.json()["detail"])
+
+    def test_pair_page_contains_qr_mount_and_never_embeds_raw_token(self):
+        from agent_console import server
+
+        with patch.dict("os.environ", {"CLIDECK_MOBILE_TOKEN": "secret-token", "CLIDECK_SERVER_NAME": "Desk"}, clear=False):
+            response = TestClient(server.create_app(), client=("127.0.0.1", 42000)).get("/pair")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("CliDeck Mobile Pairing", response.text)
+        self.assertIn("/api/mobile/pairing", response.text)
+        self.assertIn('id="qr-code"', response.text)
+        self.assertNotIn("secret-token", response.text)
+
     def test_non_loopback_api_rejects_missing_mobile_token(self):
         from agent_console import server
 
