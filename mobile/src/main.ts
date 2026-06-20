@@ -1,5 +1,10 @@
-const app = document.querySelector<HTMLDivElement>("#app");
+import { createCliDeckMobileApp } from "./app";
+import "./styles.css";
 
-if (app) {
-  app.textContent = "CliDeck mobile scaffold";
+const root = document.getElementById("app");
+
+if (!root) {
+  throw new Error("Missing #app root");
 }
+
+void createCliDeckMobileApp(root).start();
