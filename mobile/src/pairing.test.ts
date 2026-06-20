@@ -23,10 +23,12 @@ describe("pairing utilities", () => {
     expect(isAllowedLanHttpHost("172.16.0.2")).toBe(true);
     expect(isAllowedLanHttpHost("localhost")).toBe(true);
     expect(isAllowedLanHttpHost("my-pc")).toBe(true);
+    expect(isAllowedLanHttpHost("agent-console")).toBe(true);
+    expect(isAllowedLanHttpHost("nas")).toBe(true);
+    expect(isAllowedLanHttpHost("workstation7")).toBe(true);
     expect(isAllowedLanHttpHost("office-pc.local")).toBe(true);
     expect(isAllowedLanHttpHost("8.8.8.8")).toBe(false);
     expect(isAllowedLanHttpHost("example.com")).toBe(false);
-    expect(isAllowedLanHttpHost("corp-proxy")).toBe(false);
   });
 
   it("normalizes profile ids and timestamps", () => {

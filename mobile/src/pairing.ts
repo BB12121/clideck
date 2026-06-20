@@ -36,7 +36,7 @@ export function isAllowedLanHttpHost(host: string): boolean {
   const value = host.trim().toLowerCase();
   if (!value) return false;
   if (value === "localhost" || value === "127.0.0.1" || value.endsWith(".local")) return true;
-  if (isCommonLocalDeviceName(value)) return true;
+  if (isSingleLabelHostname(value)) return true;
 
   const octets = parseIpv4(value);
   if (!octets) return false;
@@ -87,6 +87,6 @@ function parseIpv4(value: string): [number, number, number, number] | null {
   return octets as [number, number, number, number];
 }
 
-function isCommonLocalDeviceName(value: string): boolean {
-  return /^(my|home|office|desk|desktop|laptop|pc)(-[a-z0-9]+)*$/.test(value);
+function isSingleLabelHostname(value: string): boolean {
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(value);
 }

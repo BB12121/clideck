@@ -12,6 +12,13 @@ const profile: Profile = {
   lastUsedAt: 2,
 };
 
+const hostnameProfile: Profile = {
+  ...profile,
+  id: "agent-console:7878",
+  host: "agent-console",
+  name: "Agent Console",
+};
+
 describe("profile storage", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -36,8 +43,8 @@ describe("profile storage", () => {
   });
 
   it("filters malformed stored profile entries", async () => {
-    localStorage.setItem("clideck.profiles", JSON.stringify([profile, { ...profile, token: "" }, { host: "8.8.8.8", port: 7878 }]));
+    localStorage.setItem("clideck.profiles", JSON.stringify([profile, hostnameProfile, { ...profile, token: "" }, { host: "8.8.8.8", port: 7878 }]));
 
-    await expect(loadProfiles()).resolves.toEqual([profile]);
+    await expect(loadProfiles()).resolves.toEqual([profile, hostnameProfile]);
   });
 });
