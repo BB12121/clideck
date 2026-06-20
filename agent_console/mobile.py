@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import io
 import ipaddress
-import hashlib
 import os
 import platform
 import secrets
@@ -118,17 +117,14 @@ def build_pairing_payload(settings: MobileSettings, *, host: str | None = None) 
 
 
 def qr_svg_data_uri(value: str) -> str:
-    try:
-        import qrcode
-        import qrcode.image.svg
+    import qrcode
+    import qrcode.image.svg
 
-        image = qrcode.make(value, image_factory=qrcode.image.svg.SvgPathImage, border=2)
-        stream = io.BytesIO()
-        image.save(stream)
-        encoded = base64.b64encode(stream.getvalue()).decode("ascii")
-        return f"data:image/svg+xml;base64,{encoded}"
-    except ModuleNotFoundError:
-        return _fallback_qr_svg_data_uri(value)
+    image = qrcode.make(value, image_factory=qrcode.image.svg.SvgPathImage, border=2)
+    stream = io.BytesIO()
+    image.save(stream)
+    encoded = base64.b64encode(stream.getvalue()).decode("ascii")
+    return f"data:image/svg+xml;base64,{encoded}"
 
 
 def redact_token(value: str) -> str:
@@ -186,40 +182,3 @@ def _is_lan_address(value: str) -> bool:
         and not address.is_multicast
         and not address.is_unspecified
     )
-
-
-def _fallback_qr_svg_data_uri(value: str) -> str:
-    digest = hashlib.sha256(value.encode("utf-8")).digest()
-    size = 21
-    cell = 10
-    margin = 2
-    dim = (size + margin * 2) * cell
-    squares: list[str] = []
-
-    def bit_at(index: int) -> bool:
-        byte = digest[index % len(digest)]
-        return bool(byte & (1 << (index % 8)))
-
-    for row in range(size):
-        for col in range(size):
-            in_finder = (
-                (row < 7 and col < 7)
-                or (row < 7 and col >= size - 7)
-                or (row >= size - 7 and col < 7)
-            )
-            dark = in_finder or bit_at(row * size + col)
-            if dark:
-                x = (col + margin) * cell
-                y = (row + margin) * cell
-                squares.append(f'<rect x="{x}" y="{y}" width="{cell}" height="{cell}" fill="#111827"/>')
-
-    svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {dim} {dim}" '
-        f'width="{dim}" height="{dim}" shape-rendering="crispEdges">'
-        f'<rect width="100%" height="100%" fill="#ffffff"/>'
-        f'<rect x="{margin * cell}" y="{margin * cell}" width="{size * cell}" height="{size * cell}" fill="#ffffff" stroke="#111827" stroke-width="2"/>'
-        + "".join(squares)
-        + "</svg>"
-    )
-    encoded = base64.b64encode(svg.encode("utf-8")).decode("ascii")
-    return f"data:image/svg+xml;base64,{encoded}"

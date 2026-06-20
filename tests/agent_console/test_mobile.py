@@ -1,4 +1,5 @@
 import unittest
+import sys
 from unittest.mock import patch
 
 from agent_console.mobile import (
@@ -109,6 +110,11 @@ class MobileCoreTests(unittest.TestCase):
 
         self.assertTrue(data_uri.startswith("data:image/svg+xml;base64,"))
         self.assertGreater(len(data_uri), 200)
+
+    def test_qr_svg_data_uri_requires_qrcode_dependency(self):
+        with patch.dict(sys.modules, {"qrcode": None}, clear=False):
+            with self.assertRaises(ModuleNotFoundError):
+                qr_svg_data_uri("clideck://pair?host=192.168.1.20&port=7878&token=secret")
 
 
 if __name__ == "__main__":
