@@ -463,6 +463,22 @@ class AgentConsoleServerTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
 
+    def test_mobile_pairing_rejects_unsafe_no_token_from_non_loopback_peer(self):
+        from agent_console import server
+
+        with patch.dict(
+            "os.environ",
+            {"CLIDECK_MOBILE_TOKEN": "", "CLIDECK_UNSAFE_NO_MOBILE_TOKEN": "true"},
+            clear=False,
+        ):
+            client = TestClient(server.create_app(), client=("192.168.1.50", 42000))
+            api_response = client.get("/api/mobile/pairing")
+            page_response = client.get("/pair")
+
+        self.assertEqual(api_response.status_code, 401)
+        self.assertEqual(api_response.json()["detail"], "mobile token required")
+        self.assertEqual(page_response.status_code, 401)
+
     def test_mobile_pairing_returns_clear_server_error_when_no_lan_host_is_available(self):
         from agent_console import server
 

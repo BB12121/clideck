@@ -714,7 +714,8 @@ def _request_has_pairing_access(app: FastAPI, request: Request) -> bool:
     client_host = request.client.host if request.client else None
     if is_loopback_host(client_host):
         return True
-    return validate_mobile_token(_mobile_settings(app), request.headers.get("authorization"))
+    settings = _mobile_settings(app)
+    return bool(settings.token) and validate_mobile_token(settings, request.headers.get("authorization"))
 
 
 def _snapshots(app: FastAPI, *, collect_if_empty: bool) -> list[HostSnapshot]:
