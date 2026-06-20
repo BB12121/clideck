@@ -1,5 +1,6 @@
 import { Capacitor } from "@capacitor/core";
 import { Preferences } from "@capacitor/preferences";
+import { isAllowedLanHttpHost } from "./pairing";
 import type { Profile } from "./types";
 
 const PROFILES_KEY = "clideck.profiles";
@@ -8,8 +9,13 @@ const ACTIVE_PROFILE_KEY = "clideck.activeProfileId";
 export async function loadProfiles(): Promise<Profile[]> {
   const value = await readValue(PROFILES_KEY);
   if (!value) return [];
-  const parsed = JSON.parse(value) as unknown;
-  return Array.isArray(parsed) ? (parsed as Profile[]) : [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value) as unknown;
+  } catch {
+    return [];
+  }
+  return Array.isArray(parsed) ? parsed.filter(isProfile) : [];
 }
 
 export async function saveProfiles(profiles: Profile[]): Promise<void> {
@@ -54,4 +60,27 @@ async function removeValue(key: string): Promise<void> {
 
 function hasCapacitorPreferences(): boolean {
   return Capacitor.isNativePlatform();
+}
+
+function isProfile(value: unknown): value is Profile {
+  if (!value || typeof value !== "object") return false;
+  const row = value as Record<string, unknown>;
+  return (
+    typeof row.id === "string" &&
+    row.id.trim().length > 0 &&
+    typeof row.name === "string" &&
+    row.name.trim().length > 0 &&
+    typeof row.host === "string" &&
+    isAllowedLanHttpHost(row.host) &&
+    typeof row.port === "number" &&
+    Number.isInteger(row.port) &&
+    row.port >= 1 &&
+    row.port <= 65535 &&
+    typeof row.token === "string" &&
+    row.token.trim().length > 0 &&
+    typeof row.createdAt === "number" &&
+    Number.isFinite(row.createdAt) &&
+    typeof row.lastUsedAt === "number" &&
+    Number.isFinite(row.lastUsedAt)
+  );
 }

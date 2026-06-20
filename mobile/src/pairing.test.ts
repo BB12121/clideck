@@ -26,6 +26,7 @@ describe("pairing utilities", () => {
     expect(isAllowedLanHttpHost("office-pc.local")).toBe(true);
     expect(isAllowedLanHttpHost("8.8.8.8")).toBe(false);
     expect(isAllowedLanHttpHost("example.com")).toBe(false);
+    expect(isAllowedLanHttpHost("corp-proxy")).toBe(false);
   });
 
   it("normalizes profile ids and timestamps", () => {

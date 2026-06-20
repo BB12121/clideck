@@ -28,4 +28,16 @@ describe("profile storage", () => {
 
     await expect(loadActiveProfileId()).resolves.toBe(profile.id);
   });
+
+  it("returns no profiles for malformed persisted JSON", async () => {
+    localStorage.setItem("clideck.profiles", "{not-json");
+
+    await expect(loadProfiles()).resolves.toEqual([]);
+  });
+
+  it("filters malformed stored profile entries", async () => {
+    localStorage.setItem("clideck.profiles", JSON.stringify([profile, { ...profile, token: "" }, { host: "8.8.8.8", port: 7878 }]));
+
+    await expect(loadProfiles()).resolves.toEqual([profile]);
+  });
 });

@@ -55,4 +55,12 @@ describe("CliDeckApi", () => {
     expect(() => new CliDeckApi(publicProfile, fetchMock)).toThrow("Only private LAN HTTP hosts are allowed");
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it("rejects ambiguous bare hostnames before sending requests", () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    const publicProfile: Profile = { ...profile, id: "corp-proxy:7878", host: "corp-proxy" };
+
+    expect(() => new CliDeckApi(publicProfile, fetchMock)).toThrow("Only private LAN HTTP hosts are allowed");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
