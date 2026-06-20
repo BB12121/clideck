@@ -167,7 +167,9 @@ def _pairing_host(settings: MobileSettings) -> str:
     if settings.host not in {"0.0.0.0", "::"}:
         return settings.host
     candidates = lan_ip_candidates()
-    return candidates[0] if candidates else "127.0.0.1"
+    if not candidates:
+        raise RuntimeError("no LAN IP address was found for mobile pairing; pass an explicit host")
+    return candidates[0]
 
 
 def _is_lan_address(value: str) -> bool:

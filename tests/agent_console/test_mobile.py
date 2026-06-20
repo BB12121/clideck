@@ -100,6 +100,12 @@ class MobileCoreTests(unittest.TestCase):
 
         self.assertEqual(payload["host"], "192.168.1.20")
 
+    def test_build_pairing_payload_rejects_wildcard_without_lan_candidate(self):
+        settings = MobileSettings(token="secret-token", host="0.0.0.0", port=7878, unsafe_no_token=False, server_name="Desk")
+        with patch("agent_console.mobile.lan_ip_candidates", return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, "no LAN IP address was found"):
+                build_pairing_payload(settings)
+
     def test_redact_token_handles_short_and_long_values(self):
         self.assertEqual(redact_token("abcdef123456"), "abcd...3456")
         self.assertEqual(redact_token("short"), "*****")
