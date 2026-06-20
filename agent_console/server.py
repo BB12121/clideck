@@ -12,8 +12,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Body, FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from agent_console.app_server import AppServerResult, CodexAppServerClient
@@ -26,6 +27,12 @@ from agent_console.collectors.ssh import (
     start_ssh_screen_session,
 )
 from agent_console.config import HostConfig, delete_host, discover_ssh_hosts, load_hosts, save_host
+from agent_console.mobile import (
+    MobileSettings,
+    is_loopback_host,
+    load_mobile_settings,
+    validate_mobile_token,
+)
 from agent_console.models import CollectorError, HostSnapshot, now_ms
 
 
@@ -198,10 +205,37 @@ def create_app() -> FastAPI:
             client.close()
 
     app = FastAPI(title="CliDeck", lifespan=lifespan)
+    mobile_settings = load_mobile_settings()
+    app.state.mobile_settings = mobile_settings
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(mobile_settings.capacitor_origins),
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Accept", "Authorization", "Content-Type"],
+        allow_credentials=False,
+    )
     app.state.agent_console = SnapshotState()
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="agent-console-static")
+
+    @app.middleware("http")
+    async def mobile_api_auth(request: Request, call_next):
+        if request.method == "OPTIONS":
+            return await call_next(request)
+        if not request.url.path.startswith("/api/"):
+            return await call_next(request)
+        client_host = request.client.host if request.client else None
+        if client_host in {None, "testclient"} or is_loopback_host(client_host):
+            return await call_next(request)
+        settings = _mobile_settings(app)
+        if validate_mobile_token(settings, request.headers.get("authorization")):
+            return await call_next(request)
+        if settings.token:
+            detail = "mobile token required" if request.headers.get("authorization") is None else "invalid mobile token"
+            status_code = 401 if request.headers.get("authorization") is None else 403
+            return JSONResponse({"detail": detail}, status_code=status_code)
+        return JSONResponse({"detail": "mobile auth is not enabled"}, status_code=403)
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
@@ -242,6 +276,36 @@ def create_app() -> FastAPI:
     @app.get("/api/settings")
     def api_settings() -> dict:
         return {"desktop_notifications_enabled": _load_desktop_notifications_enabled()}
+
+    @app.get("/api/mobile/ping")
+    def api_mobile_ping() -> dict:
+        settings = _mobile_settings(app)
+        return {
+            "ok": True,
+            "app": "CliDeck",
+            "server_name": settings.server_name,
+            "mobile_auth": "token" if settings.token else "unsafe-disabled",
+            "host": settings.host,
+            "port": settings.port,
+        }
+
+    @app.get("/api/mobile/config")
+    def api_mobile_config() -> dict:
+        settings = _mobile_settings(app)
+        return {
+            "app": "CliDeck",
+            "server_name": settings.server_name,
+            "features": {
+                "manual_pairing": True,
+                "qr_pairing": True,
+                "snapshot": True,
+                "timeline": True,
+                "local_codex_prompt": True,
+                "local_tmux_input": True,
+                "remote_screen_input": True,
+                "approvals": True,
+            },
+        }
 
     @app.post("/api/settings")
     def api_save_settings(payload: dict[str, Any] = Body(...)) -> dict:
@@ -553,6 +617,15 @@ def _state(app: FastAPI) -> SnapshotState:
     state = SnapshotState()
     app.state.agent_console = state
     return state
+
+
+def _mobile_settings(app: FastAPI) -> MobileSettings:
+    settings = getattr(app.state, "mobile_settings", None)
+    if isinstance(settings, MobileSettings):
+        return settings
+    settings = load_mobile_settings()
+    app.state.mobile_settings = settings
+    return settings
 
 
 def _snapshots(app: FastAPI, *, collect_if_empty: bool) -> list[HostSnapshot]:

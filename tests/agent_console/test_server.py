@@ -390,6 +390,89 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(data["matches"][0]["host"]["id"], "local")
         self.assertEqual(data["matches"][0]["host"]["label"], "Local")
 
+    def test_mobile_ping_accepts_valid_token_from_non_loopback_peer(self):
+        from agent_console import server
+
+        with patch.dict(
+            "os.environ",
+            {
+                "CLIDECK_MOBILE_TOKEN": "secret-token",
+                "CLIDECK_SERVER_HOST": "0.0.0.0",
+                "CLIDECK_SERVER_PORT": "7878",
+                "CLIDECK_SERVER_NAME": "Desk",
+            },
+            clear=False,
+        ):
+            response = TestClient(server.create_app(), client=("192.168.1.50", 42000)).get(
+                "/api/mobile/ping",
+                headers={"Authorization": "Bearer secret-token"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["app"], "CliDeck")
+        self.assertEqual(response.json()["server_name"], "Desk")
+        self.assertEqual(response.json()["mobile_auth"], "token")
+
+    def test_non_loopback_api_rejects_missing_mobile_token(self):
+        from agent_console import server
+
+        with patch.dict("os.environ", {"CLIDECK_MOBILE_TOKEN": "secret-token"}, clear=False):
+            response = TestClient(server.create_app(), client=("192.168.1.50", 42000)).get("/api/mobile/ping")
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["detail"], "mobile token required")
+
+    def test_non_loopback_api_rejects_wrong_mobile_token(self):
+        from agent_console import server
+
+        with patch.dict("os.environ", {"CLIDECK_MOBILE_TOKEN": "secret-token"}, clear=False):
+            response = TestClient(server.create_app(), client=("192.168.1.50", 42000)).get(
+                "/api/mobile/ping",
+                headers={"Authorization": "Bearer wrong"},
+            )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()["detail"], "invalid mobile token")
+
+    def test_loopback_snapshot_stays_compatible_without_mobile_token(self):
+        from agent_console import server
+
+        snapshot = self.make_snapshot()
+        with patch.object(server, "collect_all_hosts_once", return_value=[snapshot]):
+            with patch.dict("os.environ", {"CLIDECK_MOBILE_TOKEN": "secret-token"}, clear=False):
+                response = TestClient(server.create_app(), client=("127.0.0.1", 42000)).get("/api/snapshot")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["counts"]["total"], 1)
+
+    def test_forwarded_headers_do_not_bypass_mobile_auth(self):
+        from agent_console import server
+
+        with patch.dict("os.environ", {"CLIDECK_MOBILE_TOKEN": "secret-token"}, clear=False):
+            response = TestClient(server.create_app(), client=("192.168.1.50", 42000)).get(
+                "/api/mobile/ping",
+                headers={"X-Forwarded-For": "127.0.0.1", "Forwarded": "for=127.0.0.1"},
+            )
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_mobile_config_exposes_feature_flags(self):
+        from agent_console import server
+
+        with patch.dict("os.environ", {"CLIDECK_MOBILE_TOKEN": "secret-token", "CLIDECK_SERVER_NAME": "Desk"}, clear=False):
+            response = TestClient(server.create_app(), client=("192.168.1.50", 42000)).get(
+                "/api/mobile/config",
+                headers={"Authorization": "Bearer secret-token"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["app"], "CliDeck")
+        self.assertTrue(data["features"]["manual_pairing"])
+        self.assertTrue(data["features"]["qr_pairing"])
+        self.assertTrue(data["features"]["local_codex_prompt"])
+        self.assertTrue(data["features"]["remote_screen_input"])
+
     def test_api_search_without_query_returns_empty_matches_without_collecting(self):
         from agent_console import server
 
