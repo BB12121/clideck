@@ -152,9 +152,10 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
     state.loadingSession = true;
     renderShell();
     try {
+      const session = findSession(key)?.session;
       const [timelineResponse, approvalsResponse] = await Promise.all([
         api.timeline(key, 120),
-        api.approvals(key) as Promise<{ approvals?: ApprovalItem[] }>,
+        shouldLoadApprovals(session) ? (api.approvals(key) as Promise<{ approvals?: ApprovalItem[] }>) : Promise.resolve({ approvals: [] }),
       ]);
       state.timeline = timelineResponse;
       state.approvals = Array.isArray(approvalsResponse.approvals) ? approvalsResponse.approvals : [];
@@ -378,6 +379,15 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
 
   function renderDetail(session: HostSession): string {
     const route = chooseSendRoute(session);
+    const screenKeys = session.screen_session
+      ? `<div class="keybar">
+        <button type="button" data-screen-action="enter">Enter</button>
+        <button type="button" data-screen-action="escape">Esc</button>
+        <button type="button" data-screen-action="up">Up</button>
+        <button type="button" data-screen-action="down">Down</button>
+        <button type="button" data-screen-action="ctrl_c">Ctrl-C</button>
+      </div>`
+      : "";
     return `<section class="detail">
       <div class="detail-header">
         <button type="button" data-back>Back</button>
@@ -388,13 +398,7 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
       </div>
       ${renderApprovals()}
       ${renderTimeline()}
-      <div class="keybar">
-        <button type="button" data-screen-action="enter">Enter</button>
-        <button type="button" data-screen-action="escape">Esc</button>
-        <button type="button" data-screen-action="up">Up</button>
-        <button type="button" data-screen-action="down">Down</button>
-        <button type="button" data-screen-action="ctrl_c">Ctrl-C</button>
-      </div>
+      ${screenKeys}
       <footer class="composer">
         <textarea data-compose ${route ? "" : "disabled"} placeholder="${route ? "Send prompt" : "This session cannot accept input"}"></textarea>
         <button type="button" data-send ${route ? "" : "disabled"}>Send</button>
@@ -472,6 +476,10 @@ function mergeProfile(existing: Profile | undefined, next: Profile): Profile {
     ...next,
     createdAt: existing.createdAt,
   };
+}
+
+function shouldLoadApprovals(session: HostSession | undefined): boolean {
+  return Boolean(session && session.host_id === "local" && session.platform === "codex" && session.session_id);
 }
 
 function errorMessage(error: unknown): string {

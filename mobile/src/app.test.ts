@@ -38,6 +38,32 @@ const snapshot: SnapshotResponse = {
   last_refresh_ms: 1,
 };
 
+const remoteScreenSnapshot: SnapshotResponse = {
+  hosts: [
+    {
+      host_id: "gpu",
+      host_label: "GPU",
+      collected_at_ms: 2,
+      errors: [],
+      sessions: [
+        {
+          key: "remote-screen-session",
+          host_id: "gpu",
+          platform: "codex",
+          source: "screen",
+          status: "running",
+          confidence: "high",
+          session_id: "abc",
+          screen_session: "codex-a",
+          project_name: "remote-repo",
+        },
+      ],
+    },
+  ],
+  counts: { total: 1, running: 1 },
+  last_refresh_ms: 2,
+};
+
 const timeline: TimelineResponse = {
   session: snapshot.hosts[0].sessions[0],
   host: { id: "local", label: "Local" },
@@ -89,5 +115,70 @@ describe("CliDeck mobile app", () => {
     expect(apiFactory).toHaveBeenCalledWith(profile);
     expect(document.body.textContent).toContain("repo");
     expect(document.body.textContent).toContain("running");
+  });
+
+  it("opens remote screen sessions without loading local Codex approvals", async () => {
+    const approvals = vi.fn(async () => {
+      throw new Error("approvals should not be requested for remote screen sessions");
+    });
+    const apiFactory = vi.fn(() => ({
+      ping: async () => ({ ok: true }),
+      snapshot: async () => remoteScreenSnapshot,
+      timeline: async () => ({
+        session: remoteScreenSnapshot.hosts[0].sessions[0],
+        host: { id: "gpu", label: "GPU" },
+        timeline: [],
+        error: null,
+        next_before: null,
+        has_more: false,
+        terminal_capture: "remote terminal",
+        terminal_error: null,
+      }),
+      sendText: async () => ({ sent: true }),
+      sendScreenKey: async () => ({ sent: true }),
+      approvals,
+      resolveApproval: async () => ({ resolved: true }),
+    }));
+    const app = createCliDeckMobileApp(document.getElementById("app")!, {
+      loadProfiles: async () => [profile],
+      loadActiveProfileId: async () => profile.id,
+      saveProfiles: async () => undefined,
+      saveActiveProfileId: async () => undefined,
+      apiFactory,
+    });
+
+    await app.start();
+    document.querySelector<HTMLElement>("[data-session-key='remote-screen-session']")?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(approvals).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("remote terminal");
+    expect(document.querySelector("[data-screen-action='enter']")).not.toBeNull();
+  });
+
+  it("does not show screen-key controls for local Codex sessions", async () => {
+    const apiFactory = vi.fn(() => ({
+      ping: async () => ({ ok: true }),
+      snapshot: async () => snapshot,
+      timeline: async () => timeline,
+      sendText: async () => ({ sent: true }),
+      sendScreenKey: async () => ({ sent: true }),
+      approvals: async () => ({ approvals: [] }),
+      resolveApproval: async () => ({ resolved: true }),
+    }));
+    const app = createCliDeckMobileApp(document.getElementById("app")!, {
+      loadProfiles: async () => [profile],
+      loadActiveProfileId: async () => profile.id,
+      saveProfiles: async () => undefined,
+      saveActiveProfileId: async () => undefined,
+      apiFactory,
+    });
+
+    await app.start();
+    document.querySelector<HTMLElement>("[data-session-key='local-codex-session']")?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(document.body.textContent).toContain("No transcript rows.");
+    expect(document.querySelector("[data-screen-action='enter']")).toBeNull();
   });
 });
