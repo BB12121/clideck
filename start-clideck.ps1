@@ -122,6 +122,7 @@ if (($HostName -eq "0.0.0.0" -or $Lan) -and [string]::IsNullOrWhiteSpace($Resolv
 $BindHost = $HostName
 $BrowserHost = if ($HostName -eq "0.0.0.0") { "127.0.0.1" } else { $HostName }
 $Url = "http://${BrowserHost}:${Port}/agent-console/"
+$MobileLanMode = ($HostName -eq "0.0.0.0" -or $Lan)
 
 $UnsafeValue = if ($UnsafeNoMobileToken) { "true" } else { "false" }
 $env:CLIDECK_MOBILE_TOKEN = $ResolvedMobileToken
@@ -132,7 +133,7 @@ if ($env:COMPUTERNAME) {
     $env:CLIDECK_SERVER_NAME = $env:COMPUTERNAME
 }
 
-if (Test-CliDeckReady $Url) {
+if (-not $MobileLanMode -and (Test-CliDeckReady $Url)) {
     Write-Host "CliDeck is already running at $Url"
     if (-not $NoBrowser) {
         Start-Process $Url
@@ -155,7 +156,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "Starting CliDeck at $Url"
-if ($HostName -eq "0.0.0.0" -or $Lan) {
+if ($MobileLanMode) {
     Write-Host ""
     Write-Host "Mobile LAN mode is enabled."
     Write-Host "Desktop pairing page: ${Url}pair"

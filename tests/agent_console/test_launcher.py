@@ -41,6 +41,13 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("$Url = \"http://${BrowserHost}:${Port}/agent-console/\"", text)
         self.assertIn("& $VenvPython -m uvicorn app:app --host $BindHost --port $Port", text)
 
+    def test_launcher_does_not_reuse_existing_local_server_for_lan_mode(self):
+        text = LAUNCHER.read_text(encoding="utf-8")
+
+        self.assertIn("$MobileLanMode = ($HostName -eq \"0.0.0.0\" -or $Lan)", text)
+        self.assertIn("if (-not $MobileLanMode -and (Test-CliDeckReady $Url))", text)
+        self.assertIn("if ($MobileLanMode) {", text)
+
 
 if __name__ == "__main__":
     unittest.main()
