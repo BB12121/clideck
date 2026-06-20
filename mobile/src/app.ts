@@ -5,6 +5,7 @@ import { chooseSendRoute, sortSessions } from "./sessionActions";
 import { loadActiveProfileId, loadProfiles, saveActiveProfileId, saveProfiles } from "./storage";
 import type {
   ApprovalDecision,
+  HostSnapshot,
   HostSession,
   Profile,
   ProfileDraft,
@@ -153,7 +154,8 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
     state.loadingSession = true;
     renderShell();
     try {
-      const session = findSession(key)?.session;
+      const row = findSession(key);
+      const session = row?.session;
       const [timelineResponse, approvalsResponse] = await Promise.all([
         api.timeline(key, 120),
         shouldLoadApprovals(session) ? (api.approvals(key) as Promise<{ approvals?: ApprovalItem[] }>) : Promise.resolve({ approvals: [] }),
@@ -272,7 +274,7 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
       return;
     }
 
-    const selected = state.selectedKey ? findSession(state.selectedKey)?.session ?? null : null;
+    const selected = state.selectedKey ? findSession(state.selectedKey) : null;
     root.innerHTML = `
       <main class="app-shell">
         <header class="topbar">
@@ -287,7 +289,7 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
         </header>
         ${renderCounts()}
         ${state.error ? `<p class="error" role="alert">${escapeHtml(state.error)}</p>` : ""}
-        ${selected ? renderDetail(selected) : renderSessionList()}
+        ${selected ? renderDetail(selected.session, selected.host) : renderSessionList()}
       </main>`;
 
     root.querySelector("#refresh")?.addEventListener("click", () => void refresh(true));
@@ -378,9 +380,9 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
       .join("")}</section>`;
   }
 
-  function renderDetail(session: HostSession): string {
+  function renderDetail(session: HostSession, host: HostSnapshot): string {
     const route = chooseSendRoute(session);
-    const screenKeys = session.screen_session
+    const screenKeys = session.screen_session && host.enable_actions === true
       ? `<div class="keybar">
         <button type="button" data-screen-action="enter">Enter</button>
         <button type="button" data-screen-action="escape">Esc</button>
@@ -462,11 +464,11 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
       .join("")}</section>`;
   }
 
-  function findSession(key: string): { session: HostSession } | null {
+  function findSession(key: string): { host: HostSnapshot; session: HostSession } | null {
     for (const host of state.snapshot?.hosts ?? []) {
       const session = host.sessions.find((row) => row.key === key);
       if (session) {
-        return { session };
+        return { host, session };
       }
     }
     return null;

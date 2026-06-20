@@ -52,6 +52,26 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(data["counts"]["total"], 1)
         self.assertEqual(data["counts"]["running"], 1)
 
+    def test_snapshot_includes_host_action_capability(self):
+        from agent_console import server
+
+        snapshot = HostSnapshot(
+            host_id="gpu-a",
+            host_label="GPU A",
+            collected_at_ms=123,
+            sessions=[],
+        )
+        hosts = [HostConfig(id="gpu-a", label="GPU A", type="ssh", ssh="user@gpu-a", enable_actions=True)]
+
+        with (
+            patch.object(server, "collect_all_hosts_once", return_value=[snapshot]),
+            patch.object(server, "load_hosts", return_value=hosts),
+        ):
+            response = TestClient(server.create_app()).get("/api/snapshot")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["hosts"][0]["enable_actions"])
+
     def test_snapshot_uses_cache_after_first_collection(self):
         from agent_console import server
 

@@ -44,6 +44,7 @@ const remoteScreenSnapshot: SnapshotResponse = {
       host_id: "gpu",
       host_label: "GPU",
       collected_at_ms: 2,
+      enable_actions: true,
       errors: [],
       sessions: [
         {
@@ -62,6 +63,12 @@ const remoteScreenSnapshot: SnapshotResponse = {
   ],
   counts: { total: 1, running: 1 },
   last_refresh_ms: 2,
+};
+
+const disabledRemoteScreenSnapshot: SnapshotResponse = {
+  hosts: [{ ...remoteScreenSnapshot.hosts[0], enable_actions: false }],
+  counts: remoteScreenSnapshot.counts,
+  last_refresh_ms: remoteScreenSnapshot.last_refresh_ms,
 };
 
 const timeline: TimelineResponse = {
@@ -223,5 +230,40 @@ describe("CliDeck mobile app", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(resolveApproval).toHaveBeenCalledWith("local-codex-session", "approval-1", "accept");
+  });
+
+  it("does not show screen-key controls for remote hosts with actions disabled", async () => {
+    const apiFactory = vi.fn(() => ({
+      ping: async () => ({ ok: true }),
+      snapshot: async () => disabledRemoteScreenSnapshot,
+      timeline: async () => ({
+        session: disabledRemoteScreenSnapshot.hosts[0].sessions[0],
+        host: { id: "gpu", label: "GPU" },
+        timeline: [],
+        error: null,
+        next_before: null,
+        has_more: false,
+        terminal_capture: "remote terminal",
+        terminal_error: null,
+      }),
+      sendText: async () => ({ sent: true }),
+      sendScreenKey: async () => ({ sent: true }),
+      approvals: async () => ({ approvals: [] }),
+      resolveApproval: async () => ({ resolved: true }),
+    }));
+    const app = createCliDeckMobileApp(document.getElementById("app")!, {
+      loadProfiles: async () => [profile],
+      loadActiveProfileId: async () => profile.id,
+      saveProfiles: async () => undefined,
+      saveActiveProfileId: async () => undefined,
+      apiFactory,
+    });
+
+    await app.start();
+    document.querySelector<HTMLElement>("[data-session-key='remote-screen-session']")?.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(document.body.textContent).toContain("remote terminal");
+    expect(document.querySelector("[data-screen-action='enter']")).toBeNull();
   });
 });

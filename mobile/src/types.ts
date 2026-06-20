@@ -34,6 +34,7 @@ export type HostSnapshot = {
   host_id: string;
   host_label: string;
   collected_at_ms: number;
+  enable_actions?: boolean;
   sessions: HostSession[];
   errors: Array<{ host_id: string; message: string; kind: string }>;
 };

@@ -340,7 +340,7 @@ def create_app() -> FastAPI:
     def api_snapshot(refresh: bool = False) -> dict:
         hosts = refresh_snapshots(app) if refresh else _snapshots(app, collect_if_empty=True)
         return {
-            "hosts": [host.to_dict() for host in hosts],
+            "hosts": [_host_snapshot_dict(host) for host in hosts],
             "counts": _counts(hosts),
             "last_refresh_ms": _state(app).last_refresh_ms,
         }
@@ -1137,6 +1137,13 @@ def _snapshot_host_context(host: HostSnapshot) -> dict[str, Any]:
         "id": host.host_id,
         "label": host.host_label,
     }
+
+
+def _host_snapshot_dict(host: HostSnapshot) -> dict[str, Any]:
+    data = host.to_dict()
+    host_config = _host_config_by_id(host.host_id)
+    data["enable_actions"] = bool(host_config and host_config.enable_actions)
+    return data
 
 
 def _host_config_by_id(host_id: str) -> HostConfig | None:
