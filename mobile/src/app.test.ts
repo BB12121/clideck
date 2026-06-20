@@ -233,6 +233,7 @@ describe("CliDeck mobile app", () => {
   });
 
   it("does not show screen-key controls for remote hosts with actions disabled", async () => {
+    const sendText = vi.fn(async () => ({ sent: true }));
     const apiFactory = vi.fn(() => ({
       ping: async () => ({ ok: true }),
       snapshot: async () => disabledRemoteScreenSnapshot,
@@ -246,7 +247,7 @@ describe("CliDeck mobile app", () => {
         terminal_capture: "remote terminal",
         terminal_error: null,
       }),
-      sendText: async () => ({ sent: true }),
+      sendText,
       sendScreenKey: async () => ({ sent: true }),
       approvals: async () => ({ approvals: [] }),
       resolveApproval: async () => ({ resolved: true }),
@@ -265,5 +266,8 @@ describe("CliDeck mobile app", () => {
 
     expect(document.body.textContent).toContain("remote terminal");
     expect(document.querySelector("[data-screen-action='enter']")).toBeNull();
+    expect(document.querySelector<HTMLTextAreaElement>("[data-compose]")?.disabled).toBe(true);
+    expect(document.querySelector<HTMLButtonElement>("[data-send]")?.disabled).toBe(true);
+    expect(sendText).not.toHaveBeenCalled();
   });
 });

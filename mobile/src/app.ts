@@ -175,7 +175,7 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
     if (!api || !state.snapshot) return;
     const row = findSession(key);
     if (!row) return;
-    const route = chooseSendRoute(row.session);
+    const route = enabledSendRoute(row.session, row.host);
     const textarea = root.querySelector<HTMLTextAreaElement>("[data-compose]");
     const text = textarea?.value.trim() ?? "";
     if (!route || !text) return;
@@ -381,8 +381,8 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
   }
 
   function renderDetail(session: HostSession, host: HostSnapshot): string {
-    const route = chooseSendRoute(session);
-    const screenKeys = session.screen_session && host.enable_actions === true
+    const route = enabledSendRoute(session, host);
+    const screenKeys = route === "screen-input"
       ? `<div class="keybar">
         <button type="button" data-screen-action="enter">Enter</button>
         <button type="button" data-screen-action="escape">Esc</button>
@@ -487,6 +487,14 @@ function mergeProfile(existing: Profile | undefined, next: Profile): Profile {
 
 function shouldLoadApprovals(session: HostSession | undefined): boolean {
   return Boolean(session && session.host_id === "local" && session.platform === "codex" && session.session_id);
+}
+
+function enabledSendRoute(session: HostSession, host: HostSnapshot): ReturnType<typeof chooseSendRoute> {
+  const route = chooseSendRoute(session);
+  if (route === "screen-input" && host.enable_actions !== true) {
+    return null;
+  }
+  return route;
 }
 
 const APPROVAL_ACTIONS: Array<{ decision: ApprovalDecision; label: string; aliases: string[] }> = [
