@@ -41,11 +41,37 @@ describe("CliDeckApi", () => {
     });
   });
 
+  it("requests older timeline pages with a before cursor", async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ timeline: [] }), { status: 200 }));
+    const api = new CliDeckApi(profile, fetchMock);
+
+    await api.timeline("session key", 120, 42);
+
+    expect(fetchMock).toHaveBeenCalledWith("http://192.168.1.20:7878/agent-console/api/sessions/session%20key/timeline?limit=120&before=42", {
+      headers: { Accept: "application/json", Authorization: "Bearer secret-token" },
+    });
+  });
+
   it("throws helpful errors for auth failures", async () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ detail: "invalid mobile token" }), { status: 403 }));
     const api = new CliDeckApi(profile, fetchMock);
 
     await expect(api.ping()).rejects.toThrow("invalid mobile token");
+  });
+
+  it("calls the default browser fetch with the global receiver", async () => {
+    const fetchMock = vi.fn(function (this: unknown) {
+      if (this !== globalThis) throw new TypeError("Illegal invocation");
+      return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    }) as unknown as typeof fetch;
+    vi.stubGlobal("fetch", fetchMock);
+    const api = new CliDeckApi(profile);
+
+    await api.ping();
+
+    expect(fetchMock).toHaveBeenCalledWith("http://192.168.1.20:7878/agent-console/api/mobile/ping", {
+      headers: { Accept: "application/json", Authorization: "Bearer secret-token" },
+    });
   });
 
   it("rejects public HTTP targets before sending requests", async () => {

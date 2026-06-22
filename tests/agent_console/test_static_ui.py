@@ -74,6 +74,19 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn('message.label === "Thinking"', html)
         self.assertIn("renderChatMessage(message.kind, message.label, message.text)", html)
 
+    def test_mobile_pairing_qr_opens_inside_main_app(self):
+        html = STATIC_HTML.read_text(encoding="utf-8")
+
+        self.assertIn('id="open-mobile-pairing"', html)
+        self.assertIn('id="mobile-pairing-panel"', html)
+        self.assertIn('id="mobile-pairing-qr"', html)
+        self.assertIn('aria-label="Mobile pairing QR"', html)
+        self.assertIn('apiUrl(false, "/api/mobile/pairing")', html)
+        self.assertIn("async function openMobilePairing()", html)
+        self.assertIn("function closeMobilePairing()", html)
+        self.assertIn('els.openMobilePairing.addEventListener("click", openMobilePairing)', html)
+        self.assertIn('els.mobilePairingClose.addEventListener("click", closeMobilePairing)', html)
+
 
 if __name__ == "__main__":
     unittest.main()

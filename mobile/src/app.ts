@@ -30,6 +30,19 @@ type QrReaderLike = {
   reset?: () => void;
 };
 
+type JsonRecord = Record<string, unknown>;
+
+type TranscriptMessage = {
+  kind: "user" | "assistant" | "tool" | "system";
+  label: string;
+  text: string;
+};
+
+type TranscriptScrollSnapshot = {
+  previousHeight: number;
+  previousTop: number;
+};
+
 type AppDeps = {
   loadProfiles: typeof loadProfiles;
   saveProfiles: typeof saveProfiles;
@@ -50,7 +63,12 @@ type AppState = {
   error: string | null;
   busy: boolean;
   loadingSession: boolean;
+  loadingOlder: boolean;
+  olderError: string | null;
 };
+
+const TIMELINE_LIMIT = 120;
+const SESSION_SUMMARY_LIMIT = 116;
 
 const defaultDeps: AppDeps = {
   loadProfiles,
@@ -74,9 +92,12 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
     error: null,
     busy: false,
     loadingSession: false,
+    loadingOlder: false,
+    olderError: null,
   };
   let api: ApiLike | null = null;
   let qrReader: QrReaderLike | null = null;
+  let pendingTranscriptScroll: "latest" | TranscriptScrollSnapshot | null = null;
 
   async function start(): Promise<void> {
     state.profiles = await deps.loadProfiles();
@@ -106,6 +127,8 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
     state.selectedKey = null;
     state.timeline = null;
     state.approvals = [];
+    state.loadingOlder = false;
+    state.olderError = null;
     await deps.saveProfiles(state.profiles);
     await deps.saveActiveProfileId(profile.id);
     api = deps.apiFactory(profile);
@@ -120,6 +143,8 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
     state.selectedKey = null;
     state.timeline = null;
     state.approvals = [];
+    state.loadingOlder = false;
+    state.olderError = null;
     await deps.saveActiveProfileId(profile.id);
     api = deps.apiFactory(profile);
     await api.ping();
@@ -137,6 +162,8 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
         state.selectedKey = null;
         state.timeline = null;
         state.approvals = [];
+        state.loadingOlder = false;
+        state.olderError = null;
       }
     } catch (error) {
       state.error = errorMessage(error);
@@ -151,23 +178,59 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
     state.selectedKey = key;
     state.timeline = null;
     state.approvals = [];
+    state.loadingOlder = false;
+    state.olderError = null;
     state.loadingSession = true;
     renderShell();
     try {
       const row = findSession(key);
       const session = row?.session;
       const [timelineResponse, approvalsResponse] = await Promise.all([
-        api.timeline(key, 120),
+        api.timeline(key, TIMELINE_LIMIT),
         shouldLoadApprovals(session) ? (api.approvals(key) as Promise<{ approvals?: ApprovalItem[] }>) : Promise.resolve({ approvals: [] }),
       ]);
       state.timeline = timelineResponse;
       state.approvals = Array.isArray(approvalsResponse.approvals) ? approvalsResponse.approvals : [];
       state.error = null;
+      pendingTranscriptScroll = "latest";
     } catch (error) {
       state.error = errorMessage(error);
     } finally {
       state.loadingSession = false;
       renderShell();
+    }
+  }
+
+  async function loadOlderTimeline(): Promise<void> {
+    if (!api || !state.selectedKey || !state.timeline || state.loadingSession || state.loadingOlder) return;
+    if (!state.timeline.has_more || state.timeline.next_before === null) return;
+    const key = state.selectedKey;
+    const before = state.timeline.next_before;
+    const previousScroll = transcriptScrollSnapshot();
+    state.loadingOlder = true;
+    state.olderError = null;
+    renderShell();
+    try {
+      const olderTimeline = await api.timeline(key, TIMELINE_LIMIT, before);
+      if (state.selectedKey !== key || !state.timeline) return;
+      state.timeline = {
+        ...state.timeline,
+        timeline: [...olderTimeline.timeline, ...state.timeline.timeline],
+        next_before: olderTimeline.next_before,
+        has_more: olderTimeline.has_more,
+        error: olderTimeline.error ?? state.timeline.error,
+      };
+      state.error = null;
+      pendingTranscriptScroll = previousScroll;
+    } catch (error) {
+      if (state.selectedKey === key) {
+        state.olderError = errorMessage(error);
+      }
+    } finally {
+      state.loadingOlder = false;
+      if (state.selectedKey === key) {
+        renderShell();
+      }
     }
   }
 
@@ -275,19 +338,12 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
     }
 
     const selected = state.selectedKey ? findSession(state.selectedKey) : null;
+    const scrollAfterRender = selected && state.timeline && !state.loadingSession ? pendingTranscriptScroll : null;
+    pendingTranscriptScroll = null;
     root.innerHTML = `
-      <main class="app-shell">
-        <header class="topbar">
-          <div class="topbar-meta">
-            <strong>${escapeHtml(state.activeProfile.name)}</strong>
-            <span>${escapeHtml(state.activeProfile.host)}:${state.activeProfile.port}</span>
-          </div>
-          <div class="topbar-actions">
-            <button id="change-profile" type="button">Hosts</button>
-            <button id="refresh" type="button">${state.busy ? "Refreshing" : "Refresh"}</button>
-          </div>
-        </header>
-        ${renderCounts()}
+      <main class="app-shell ${selected ? "chat-page" : "home-page"}">
+        ${selected ? "" : renderTopbar()}
+        ${selected ? "" : renderCounts()}
         ${state.error ? `<p class="error" role="alert">${escapeHtml(state.error)}</p>` : ""}
         ${selected ? renderDetail(selected.session, selected.host) : renderSessionList()}
       </main>`;
@@ -297,6 +353,8 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
       state.selectedKey = null;
       state.timeline = null;
       state.approvals = [];
+      state.loadingOlder = false;
+      state.olderError = null;
       renderSetup();
     });
     root.querySelectorAll<HTMLElement>("[data-session-key]").forEach((button) => {
@@ -310,6 +368,8 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
       state.selectedKey = null;
       state.timeline = null;
       state.approvals = [];
+      state.loadingOlder = false;
+      state.olderError = null;
       renderShell();
     });
     root.querySelector("[data-send]")?.addEventListener("click", () => {
@@ -341,6 +401,34 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
         });
       });
     });
+    root.querySelector("[data-load-older]")?.addEventListener("click", () => void loadOlderTimeline());
+    const transcript = root.querySelector<HTMLElement>("[data-transcript]");
+    transcript?.addEventListener("scroll", () => {
+      if (transcript.scrollTop <= 48) {
+        void loadOlderTimeline();
+      }
+    });
+    if (selected && state.timeline && !state.loadingSession) {
+      if (scrollAfterRender === "latest") {
+        scrollTranscriptToLatest();
+      } else if (scrollAfterRender) {
+        restoreTranscriptScroll(scrollAfterRender);
+      }
+    }
+  }
+
+  function renderTopbar(): string {
+    if (!state.activeProfile) return "";
+    return `<header class="topbar">
+      <div class="topbar-meta">
+        <strong>${escapeHtml(state.activeProfile.name)}</strong>
+        <span>${escapeHtml(state.activeProfile.host)}:${state.activeProfile.port}</span>
+      </div>
+      <div class="topbar-actions">
+        <button id="change-profile" type="button">Hosts</button>
+        <button id="refresh" type="button">${state.busy ? "Refreshing" : "Refresh"}</button>
+      </div>
+    </header>`;
   }
 
   function renderCounts(): string {
@@ -366,7 +454,8 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
       .map(({ host, session }) => {
         const title = session.project_name || session.cwd || session.session_id || session.key;
         const subtitle = `${host.host_label} / ${session.platform}`;
-        const summary = session.last_prompt || session.last_response || session.last_event || "No recent activity";
+        const summary = sessionSummary(session);
+        const compactSummary = truncateText(summary, SESSION_SUMMARY_LIMIT);
         return `<button class="session-row" type="button" data-session-key="${escapeAttr(session.key)}">
           <div class="row-head">
             <span class="status ${escapeAttr(session.status)}">${escapeHtml(session.status)}</span>
@@ -374,7 +463,7 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
           </div>
           <strong>${escapeHtml(title)}</strong>
           <small>${escapeHtml(subtitle)}</small>
-          <span class="summary">${escapeHtml(summary)}</span>
+          <span class="summary" title="${escapeAttr(summary)}">${escapeHtml(compactSummary)}</span>
         </button>`;
       })
       .join("")}</section>`;
@@ -437,18 +526,30 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
 
   function renderTimeline(): string {
     if (state.loadingSession) {
-      return `<section class="transcript">Loading transcript...</section>`;
+      return `<section class="transcript" data-transcript>Loading transcript...</section>`;
     }
     if (!state.timeline) {
-      return `<section class="transcript">No transcript loaded.</section>`;
+      return `<section class="transcript" data-transcript>No transcript loaded.</section>`;
     }
 
-    const capture = state.timeline.terminal_capture ? `<pre>${escapeHtml(state.timeline.terminal_capture)}</pre>` : "";
-    const rows = state.timeline.timeline
-      .map((row) => `<article>${escapeHtml(typeof row === "string" ? row : JSON.stringify(row))}</article>`)
-      .join("");
+    const messages = dedupeMessages(state.timeline.timeline.flatMap(transcriptMessages).filter((message) => message.text.trim()));
+    const capture = !messages.length && state.timeline.terminal_capture ? `<pre class="terminal-capture">${escapeHtml(state.timeline.terminal_capture)}</pre>` : "";
+    const rows = messages.map(renderChatMessage).join("");
     const terminalError = state.timeline.terminal_error ? `<p class="hint">${escapeHtml(state.timeline.terminal_error)}</p>` : "";
-    return `<section class="transcript">${capture}${rows || "<p>No transcript rows.</p>"}${terminalError}</section>`;
+    return `<section class="transcript" data-transcript>${renderOlderControl()}${capture}${rows || "<p>No transcript rows.</p>"}${terminalError}</section>`;
+  }
+
+  function renderOlderControl(): string {
+    if (state.loadingOlder) {
+      return `<div class="load-older-status">Loading earlier messages...</div>`;
+    }
+    if (state.olderError) {
+      return `<button class="load-older" type="button" data-load-older>Retry earlier messages</button>`;
+    }
+    if (state.timeline?.has_more && state.timeline.next_before !== null) {
+      return `<button class="load-older" type="button" data-load-older>Load earlier messages</button>`;
+    }
+    return "";
   }
 
   function renderProfiles(): string {
@@ -474,6 +575,44 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
     return null;
   }
 
+  function scrollTranscriptToLatest(): void {
+    scheduleAfterLayout(() => {
+      const transcript = root.querySelector<HTMLElement>("[data-transcript]");
+      if (!transcript) return;
+      const top = transcript.scrollHeight;
+      transcript.scrollTop = top;
+      if (typeof transcript.scrollTo === "function") {
+        transcript.scrollTo({ top, behavior: "auto" });
+      }
+    });
+  }
+
+  function restoreTranscriptScroll(snapshot: TranscriptScrollSnapshot): void {
+    scheduleAfterLayout(() => {
+      const transcript = root.querySelector<HTMLElement>("[data-transcript]");
+      if (!transcript) return;
+      const heightDelta = transcript.scrollHeight - snapshot.previousHeight;
+      transcript.scrollTop = snapshot.previousTop + Math.max(0, heightDelta);
+    });
+  }
+
+  function transcriptScrollSnapshot(): TranscriptScrollSnapshot {
+    const transcript = root.querySelector<HTMLElement>("[data-transcript]");
+    return {
+      previousHeight: transcript?.scrollHeight ?? 0,
+      previousTop: transcript?.scrollTop ?? 0,
+    };
+  }
+
+  function scheduleAfterLayout(callback: () => void): void {
+    setTimeout(() => {
+      callback();
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(callback);
+      }
+    }, 0);
+  }
+
   return { start };
 }
 
@@ -495,6 +634,371 @@ function enabledSendRoute(session: HostSession, host: HostSnapshot): ReturnType<
     return null;
   }
   return route;
+}
+
+function sessionSummary(session: HostSession): string {
+  return normalizeWhitespace(session.last_prompt || session.last_response || session.last_event || "No recent activity");
+}
+
+function normalizeWhitespace(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function transcriptMessages(row: unknown): TranscriptMessage[] {
+  if (isInternalTranscriptRow(row)) return [];
+  const payload = rowPayload(row);
+  const content = messageContent(payload);
+  if (!Array.isArray(content)) {
+    return splitThinkTagMessages(messageKind(row), messageLabel(row), messageText(row));
+  }
+
+  const message = messageObject(payload);
+  const role = textValue(payload.role) || textValue(message?.role);
+  const rowKind = messageKind(row);
+  const dialogueKind: TranscriptMessage["kind"] = role === "user" || rowKind === "user" ? "user" : "assistant";
+  const dialogueLabel = dialogueKind === "user" ? "You" : transcriptPlatform(row);
+  const messages: TranscriptMessage[] = [];
+
+  for (const block of content) {
+    if (typeof block === "string") {
+      messages.push(...splitThinkTagMessages(dialogueKind, dialogueLabel, block));
+      continue;
+    }
+    if (!isRecord(block)) continue;
+    const blockType = textValue(block.type);
+    if (blockType === "thinking") {
+      const text = contentText(block.thinking ?? block.content ?? block.text).trim();
+      if (text) messages.push({ kind: "system", label: "Thinking", text });
+      continue;
+    }
+    if (blockType === "tool_use" || blockType === "tool_result") {
+      const text = renderToolBlock(block).trim();
+      if (text) messages.push({ kind: "tool", label: "Tool", text });
+      continue;
+    }
+    const text = contentText(block.text ?? block.content ?? block.output ?? block.input).trim();
+    if (text) messages.push(...splitThinkTagMessages(dialogueKind, dialogueLabel, text));
+  }
+
+  return messages;
+}
+
+function dedupeMessages(messages: TranscriptMessage[]): TranscriptMessage[] {
+  const seenDialogueText = new Set<string>();
+  return messages.filter((message) => {
+    if (message.kind !== "assistant" && message.kind !== "user") return true;
+    const key = normalizeWhitespace(message.text);
+    if (!key) return false;
+    const scopedKey = `${message.kind}:${key}`;
+    if (seenDialogueText.has(scopedKey)) return false;
+    seenDialogueText.add(scopedKey);
+    return true;
+  });
+}
+
+function rowPayload(row: unknown): JsonRecord {
+  if (!isRecord(row)) return {};
+  const payload = row.payload;
+  if (!isRecord(payload)) return row;
+  return isRecord(payload.item) ? payload.item : payload;
+}
+
+function messageObject(payload: JsonRecord): JsonRecord | null {
+  return isRecord(payload.message) ? payload.message : null;
+}
+
+function messageContent(payload: JsonRecord): unknown {
+  const message = messageObject(payload);
+  return message ? message.content : payload.content;
+}
+
+function messageBlockTypes(payload: JsonRecord): string[] {
+  const content = messageContent(payload);
+  if (!Array.isArray(content)) return [];
+  return content.map((item) => (isRecord(item) ? textValue(item.type) : "")).filter(Boolean);
+}
+
+function messageText(row: unknown): string {
+  const payload = rowPayload(row);
+  const type = textValue(payload.type);
+  if (type === "token_count") return "";
+  if (type === "reasoning") return contentText(payload.summary).trim();
+  if (typeof payload.message === "string") return payload.message.trim();
+  if (typeof payload.last_agent_message === "string") return payload.last_agent_message.trim();
+  if (typeof payload.codex_error_info === "string") return payload.codex_error_info.trim();
+  const directContent = contentText(messageContent(payload)).trim();
+  if (directContent) return directContent;
+  if (typeof payload.arguments === "string") return payload.arguments.trim();
+  if (typeof payload.output === "string") return payload.output.trim();
+  if (isRecord(payload.action)) {
+    return contentText(payload.action.command ?? payload.action.input ?? payload.action).trim();
+  }
+  return (typeof row === "string" ? row : JSON.stringify(row, null, 2) ?? "").trim();
+}
+
+function messageKind(row: unknown): TranscriptMessage["kind"] {
+  const payload = rowPayload(row);
+  const rowType = isRecord(row) ? textValue(row.type) : "";
+  const type = textValue(payload.type) || rowType;
+  const message = messageObject(payload);
+  const role = textValue(payload.role) || textValue(message?.role);
+  const blockTypes = messageBlockTypes(payload);
+  if (blockTypes.some((item) => item === "tool_use" || item === "tool_result")) return "tool";
+  if (type === "user_message" || role === "user") return "user";
+  if (type === "agent_message" || type === "task_complete" || role === "assistant") return "assistant";
+  if (type.includes("function") || type.includes("tool") || type.includes("shell") || type.includes("exec")) return "tool";
+  return "system";
+}
+
+function messageLabel(row: unknown): string {
+  const kind = messageKind(row);
+  if (kind === "user") return "You";
+  if (kind === "assistant") return transcriptPlatform(row);
+  if (kind === "tool") return "Tool";
+  const payload = rowPayload(row);
+  const rowType = isRecord(row) ? textValue(row.type) : "";
+  return textValue(payload.type) || rowType || "System";
+}
+
+function transcriptPlatform(row: unknown): string {
+  const payload = rowPayload(row);
+  const rowType = isRecord(row) ? textValue(row.type) : "";
+  return rowType === "assistant" || rowType === "user" || payload.sessionId || payload.uuid || payload.parentUuid ? "Claude" : "Codex";
+}
+
+function splitThinkTagMessages(kind: TranscriptMessage["kind"], label: string, text: string): TranscriptMessage[] {
+  const value = String(text || "");
+  const messages: TranscriptMessage[] = [];
+  let cursor = 0;
+  const pattern = /<think>([\s\S]*?)<\/think>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(value)) !== null) {
+    const before = value.slice(cursor, match.index).trim();
+    if (before) messages.push({ kind, label, text: before });
+    const thinking = String(match[1] || "").trim();
+    if (thinking) messages.push({ kind: "system", label: "Thinking", text: thinking });
+    cursor = match.index + match[0].length;
+  }
+  const after = value.slice(cursor).trim();
+  if (after) messages.push({ kind, label, text: after });
+  return messages.length ? messages : value.trim() ? [{ kind, label, text: value.trim() }] : [];
+}
+
+function isInternalTranscriptRow(row: unknown): boolean {
+  const payload = rowPayload(row);
+  const rowType = isRecord(row) ? textValue(row.type) : "";
+  const type = textValue(payload.type) || rowType;
+  const message = messageObject(payload);
+  const role = textValue(payload.role) || textValue(message?.role);
+  if (["last-prompt", "permission-mode", "file-history-snapshot", "attachment", "ai-title", "turn_context"].includes(type)) return true;
+  if (role === "developer" || role === "system") return true;
+  const text = messageText(row);
+  return [
+    "<environment_context>",
+    "<permissions instructions>",
+    "<app-context>",
+    "<personality_spec>",
+    "<collaboration_mode>",
+    "<skills_instructions>",
+    "<plugins_instructions>",
+    "<environment_context",
+    "<filesystem>",
+    "<workspace_roots>",
+  ].some((marker) => text.includes(marker));
+}
+
+function renderChatMessage(message: TranscriptMessage): string {
+  const isDialogue = message.kind === "user" || message.kind === "assistant";
+  if (!isDialogue) {
+    const summary = truncateText(message.text.replace(/\s+/g, " "), 96);
+    return `<details class="chat-message ${escapeAttr(message.kind)}">
+      <summary>
+        <span class="chat-role">${escapeHtml(message.label)}</span>
+        <span class="chat-summary">${escapeHtml(summary || "event")}</span>
+      </summary>
+      <div class="chat-bubble raw">${escapeHtml(message.text)}</div>
+    </details>`;
+  }
+
+  return `<article class="chat-message ${escapeAttr(message.kind)}">
+    <div class="chat-role">${escapeHtml(message.label)}</div>
+    <div class="chat-bubble markdown">${renderMarkdown(message.text)}</div>
+  </article>`;
+}
+
+function truncateText(text: string, limit: number): string {
+  const value = text.trim();
+  if (value.length <= limit) return value;
+  return `${value.slice(0, limit)}...`;
+}
+
+function renderMarkdown(text: string): string {
+  const lines = String(text || "").replaceAll("\r\n", "\n").split("\n");
+  const html: string[] = [];
+  let plain: string[] = [];
+  let code: string[] = [];
+  let inCode = false;
+
+  const flushPlain = () => {
+    if (!plain.length) return;
+    html.push(renderMarkdownBlocks(plain));
+    plain = [];
+  };
+  const flushCode = () => {
+    html.push(`<pre><code>${escapeHtml(code.join("\n"))}</code></pre>`);
+    code = [];
+  };
+
+  for (const line of lines) {
+    if (line.trim().startsWith("```")) {
+      if (inCode) {
+        flushCode();
+        inCode = false;
+      } else {
+        flushPlain();
+        inCode = true;
+      }
+      continue;
+    }
+    if (inCode) {
+      code.push(line);
+    } else {
+      plain.push(line);
+    }
+  }
+  if (inCode) flushCode();
+  flushPlain();
+  return html.join("") || escapeHtml(text);
+}
+
+function renderMarkdownBlocks(lines: string[]): string {
+  const html: string[] = [];
+  let paragraph: string[] = [];
+  let listOpen = false;
+
+  const closeParagraph = () => {
+    if (!paragraph.length) return;
+    html.push(`<p>${paragraph.join("<br>")}</p>`);
+    paragraph = [];
+  };
+  const closeList = () => {
+    if (!listOpen) return;
+    html.push("</ul>");
+    listOpen = false;
+  };
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const trimmed = line.trim();
+    if (!trimmed) {
+      closeParagraph();
+      closeList();
+      continue;
+    }
+    if (isMarkdownTableRow(line) && index + 1 < lines.length && isMarkdownTableSeparator(lines[index + 1])) {
+      closeParagraph();
+      closeList();
+      const tableRows = [line, lines[index + 1]];
+      index += 2;
+      while (index < lines.length && isMarkdownTableRow(lines[index])) {
+        tableRows.push(lines[index]);
+        index += 1;
+      }
+      index -= 1;
+      html.push(renderMarkdownTable(tableRows));
+      continue;
+    }
+    const heading = trimmed.match(/^(#{1,3})\s+(.+)$/);
+    if (heading) {
+      closeParagraph();
+      closeList();
+      const level = Math.min(3, heading[1].length);
+      html.push(`<h${level}>${renderInlineMarkdown(escapeHtml(heading[2]))}</h${level}>`);
+      continue;
+    }
+    const bullet = trimmed.match(/^[-*]\s+(.+)$/);
+    if (bullet) {
+      closeParagraph();
+      if (!listOpen) {
+        html.push("<ul>");
+        listOpen = true;
+      }
+      html.push(`<li>${renderInlineMarkdown(escapeHtml(bullet[1]))}</li>`);
+      continue;
+    }
+    closeList();
+    paragraph.push(renderInlineMarkdown(escapeHtml(line)));
+  }
+
+  closeParagraph();
+  closeList();
+  return html.join("");
+}
+
+function renderInlineMarkdown(escapedText: string): string {
+  return escapedText
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/\*([^*]+)\*/g, "<em>$1</em>")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>')
+    .replace(/\[([^\]]+)\]\((\/[^)\s]+)\)/g, '<span class="markdown-path" title="$2">$1</span>');
+}
+
+function markdownTableCells(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return trimmed.split("|").map((cell) => renderInlineMarkdown(escapeHtml(cell.trim())));
+}
+
+function isMarkdownTableSeparator(line: string): boolean {
+  return /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(line.trim());
+}
+
+function isMarkdownTableRow(line: string): boolean {
+  return line.trim().includes("|") && !isMarkdownTableSeparator(line);
+}
+
+function renderMarkdownTable(rows: string[]): string {
+  const header = markdownTableCells(rows[0]);
+  const bodyRows = rows.slice(2).map(markdownTableCells);
+  const head = `<thead><tr>${header.map((cell) => `<th>${cell}</th>`).join("")}</tr></thead>`;
+  const body = bodyRows.length
+    ? `<tbody>${bodyRows.map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join("")}</tr>`).join("")}</tbody>`
+    : "";
+  return `<table>${head}${body}</table>`;
+}
+
+function renderToolBlock(block: JsonRecord): string {
+  const name = textValue(block.name) || textValue(block.tool_name) || textValue(block.type) || "tool";
+  const body = block.input ?? block.content ?? block.output ?? block.result ?? block.error;
+  const rendered = contentText(body).trim();
+  return `${name}${rendered ? `\n${rendered}` : ""}`;
+}
+
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (content === null || content === undefined) return "";
+  if (Array.isArray(content)) {
+    return content.map(contentBlockText).filter(Boolean).join("\n");
+  }
+  if (isRecord(content)) return JSON.stringify(content, null, 2);
+  return String(content);
+}
+
+function contentBlockText(block: unknown): string {
+  if (typeof block === "string") return block;
+  if (!isRecord(block)) return "";
+  const type = textValue(block.type);
+  if (type === "thinking" && !block.thinking) return "";
+  if (type === "tool_use" || type === "tool_result") return renderToolBlock(block);
+  return contentText(block.text ?? block.content ?? block.output ?? block.input ?? block.thinking);
+}
+
+function isRecord(value: unknown): value is JsonRecord {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function textValue(value: unknown): string {
+  return typeof value === "string" ? value : "";
 }
 
 const APPROVAL_ACTIONS: Array<{ decision: ApprovalDecision; label: string; aliases: string[] }> = [

@@ -2,7 +2,7 @@
 setlocal
 
 cd /d "%~dp0"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start-clideck.ps1" %*
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0start-clideck-desktop.ps1" %*
 set CLI_DECK_EXIT=%ERRORLEVEL%
 
 if not "%CLI_DECK_EXIT%"=="0" (

@@ -281,6 +281,107 @@
       overflow-wrap: anywhere;
     }
 
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      display: grid;
+      place-items: center;
+      padding: 18px;
+      background: rgba(0, 0, 0, .58);
+    }
+
+    .modal-panel {
+      width: min(720px, 100%);
+      max-height: calc(100vh - 36px);
+      overflow: auto;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #171717;
+      color: var(--text);
+      box-shadow: 0 24px 70px rgba(0, 0, 0, .46);
+    }
+
+    .modal-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      padding: 16px 18px;
+      border-bottom: 1px solid var(--line-soft);
+    }
+
+    .modal-title {
+      font-size: 18px;
+      font-weight: 700;
+      line-height: 1.2;
+    }
+
+    .modal-subtitle {
+      margin-top: 5px;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .pairing-body {
+      display: grid;
+      grid-template-columns: minmax(240px, 320px) minmax(0, 1fr);
+      gap: 16px;
+      padding: 18px;
+      align-items: start;
+    }
+
+    .pairing-qr {
+      display: grid;
+      place-items: center;
+      min-height: 280px;
+      border: 1px solid var(--line-soft);
+      border-radius: 8px;
+      background: #101010;
+      color: var(--muted);
+      text-align: center;
+      padding: 14px;
+    }
+
+    .pairing-qr img {
+      width: min(260px, 100%);
+      background: white;
+      border-radius: 7px;
+      padding: 10px;
+    }
+
+    .pairing-details {
+      display: grid;
+      gap: 10px;
+      margin: 0;
+    }
+
+    .pairing-details div {
+      display: grid;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .pairing-details dt {
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+
+    .pairing-details dd {
+      margin: 0;
+      overflow-wrap: anywhere;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+    }
+
+    .pairing-error {
+      color: #f2c7b9;
+      line-height: 1.45;
+    }
+
     .add-panel {
       display: none;
       border: 1px solid var(--line);
@@ -1127,6 +1228,10 @@
         width: calc(100vw - 24px);
       }
 
+      .pairing-body {
+        grid-template-columns: 1fr;
+      }
+
       .counts {
         grid-template-columns: repeat(2, minmax(0, 1fr));
       }
@@ -1176,6 +1281,7 @@
           Notify done
         </label>
         <button class="button compact" id="test-notify" type="button">Test</button>
+        <button class="button" id="open-mobile-pairing" type="button">Mobile QR</button>
         <button class="button" id="toggle-add" type="button">Servers</button>
         <button class="button" id="refresh" type="button">Refresh</button>
       </div>
@@ -1271,6 +1377,42 @@
       </div>
       <div class="completion-popup-body" id="completion-popup-body"></div>
     </aside>
+    <section class="modal-backdrop" id="mobile-pairing-panel" aria-label="Mobile pairing QR" hidden>
+      <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="mobile-pairing-title">
+        <div class="modal-head">
+          <div>
+            <div class="modal-title" id="mobile-pairing-title">Mobile QR</div>
+            <div class="modal-subtitle">Scan from the CliDeck Android app to connect to this computer.</div>
+          </div>
+          <button class="button compact" id="mobile-pairing-close" type="button">Close</button>
+        </div>
+        <div class="pairing-body">
+          <div class="pairing-qr" id="mobile-pairing-qr">Loading QR...</div>
+          <dl class="pairing-details">
+            <div>
+              <dt>Computer</dt>
+              <dd id="mobile-pairing-name">-</dd>
+            </div>
+            <div>
+              <dt>LAN host</dt>
+              <dd id="mobile-pairing-host">-</dd>
+            </div>
+            <div>
+              <dt>Port</dt>
+              <dd id="mobile-pairing-port">-</dd>
+            </div>
+            <div>
+              <dt>Token</dt>
+              <dd id="mobile-pairing-token">-</dd>
+            </div>
+            <div>
+              <dt>Status</dt>
+              <dd class="pairing-error" id="mobile-pairing-error"></dd>
+            </div>
+          </dl>
+        </div>
+      </div>
+    </section>
   </main>
 
   <script>
@@ -1323,6 +1465,8 @@
       knownSessionStatuses: new Map(),
       notifiedCompletedKeys: new Set(),
       completionPopupTimer: null,
+      mobilePairingOpen: false,
+      mobilePairingLoading: false,
     };
 
     const els = {
@@ -1343,6 +1487,7 @@
       updated: document.getElementById("updated"),
       notifyCompleted: document.getElementById("notify-completed"),
       testNotify: document.getElementById("test-notify"),
+      openMobilePairing: document.getElementById("open-mobile-pairing"),
       toggleAdd: document.getElementById("toggle-add"),
       addPanel: document.getElementById("add-panel"),
       hostList: document.getElementById("host-list"),
@@ -1360,6 +1505,14 @@
       completionPopupTitle: document.getElementById("completion-popup-title"),
       completionPopupBody: document.getElementById("completion-popup-body"),
       completionPopupClose: document.getElementById("completion-popup-close"),
+      mobilePairingPanel: document.getElementById("mobile-pairing-panel"),
+      mobilePairingClose: document.getElementById("mobile-pairing-close"),
+      mobilePairingQr: document.getElementById("mobile-pairing-qr"),
+      mobilePairingName: document.getElementById("mobile-pairing-name"),
+      mobilePairingHost: document.getElementById("mobile-pairing-host"),
+      mobilePairingPort: document.getElementById("mobile-pairing-port"),
+      mobilePairingToken: document.getElementById("mobile-pairing-token"),
+      mobilePairingError: document.getElementById("mobile-pairing-error"),
       sessionPage: document.getElementById("session-page"),
       sessionHead: document.getElementById("session-head"),
       sessionChat: document.getElementById("session-chat"),
@@ -1538,6 +1691,54 @@
         state.error = `Unable to send test notification. ${error.message}`;
       }
       render();
+    }
+
+    function renderMobilePairing(data = null) {
+      els.mobilePairingPanel.hidden = !state.mobilePairingOpen;
+      if (!state.mobilePairingOpen) return;
+
+      if (state.mobilePairingLoading) {
+        els.mobilePairingQr.textContent = "Loading QR...";
+      }
+      if (data) {
+        els.mobilePairingQr.innerHTML = `<img alt="CliDeck pairing QR code" src="${data.qr_svg}">`;
+        els.mobilePairingName.textContent = data.name || "CliDeck";
+        els.mobilePairingHost.textContent = data.host || "-";
+        els.mobilePairingPort.textContent = data.port || "-";
+        els.mobilePairingToken.textContent = data.token_preview || "";
+        els.mobilePairingError.textContent = "";
+      }
+    }
+
+    function closeMobilePairing() {
+      state.mobilePairingOpen = false;
+      state.mobilePairingLoading = false;
+      renderMobilePairing();
+    }
+
+    async function openMobilePairing() {
+      state.mobilePairingOpen = true;
+      state.mobilePairingLoading = true;
+      els.mobilePairingName.textContent = "-";
+      els.mobilePairingHost.textContent = "-";
+      els.mobilePairingPort.textContent = "-";
+      els.mobilePairingToken.textContent = "-";
+      els.mobilePairingError.textContent = "";
+      renderMobilePairing();
+      try {
+        const response = await fetch(apiUrl(false, "/api/mobile/pairing"), { headers: { "Accept": "application/json" } });
+        if (!response.ok) {
+          const detail = await response.json().catch(() => ({}));
+          throw new Error(detail.detail || `Pairing request failed with HTTP ${response.status}`);
+        }
+        const data = await response.json();
+        state.mobilePairingLoading = false;
+        renderMobilePairing(data);
+      } catch (error) {
+        state.mobilePairingLoading = false;
+        els.mobilePairingQr.textContent = "QR unavailable";
+        els.mobilePairingError.textContent = error.message;
+      }
     }
 
     function hostAccent(hostId) {
@@ -3303,6 +3504,11 @@
     els.newSession.addEventListener("click", startRemoteCodexSession);
     els.notifyCompleted.addEventListener("change", (event) => setNotifyCompleted(event.target.checked));
     els.testNotify.addEventListener("click", testNotification);
+    els.openMobilePairing.addEventListener("click", openMobilePairing);
+    els.mobilePairingClose.addEventListener("click", closeMobilePairing);
+    els.mobilePairingPanel.addEventListener("click", (event) => {
+      if (event.target === els.mobilePairingPanel) closeMobilePairing();
+    });
     els.completionPopupClose.addEventListener("click", () => {
       window.clearTimeout(state.completionPopupTimer);
       els.completionPopup.classList.remove("show");
@@ -3470,6 +3676,10 @@
       if (els.sessionChat.scrollTop <= 48) {
         loadOlderDetails(state.routeSessionKey);
       }
+    });
+
+    window.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && state.mobilePairingOpen) closeMobilePairing();
     });
 
     els.sessionPage.addEventListener("change", (event) => {

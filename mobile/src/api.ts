@@ -3,12 +3,14 @@ import type { ApprovalDecision, Profile, ScreenKeyAction, SendRoute, SnapshotRes
 
 type FetchLike = typeof fetch;
 
+const defaultFetch: FetchLike = (input, init) => globalThis.fetch(input, init);
+
 export class CliDeckApi {
   private readonly baseUrl: string;
 
   constructor(
     private readonly profile: Profile,
-    private readonly fetcher: FetchLike = fetch,
+    private readonly fetcher: FetchLike = defaultFetch,
   ) {
     if (!isAllowedLanHttpHost(profile.host)) {
       throw new Error("Only private LAN HTTP hosts are allowed");
@@ -28,8 +30,12 @@ export class CliDeckApi {
     return this.get(`/api/snapshot${refresh ? "?refresh=1" : ""}`) as Promise<SnapshotResponse>;
   }
 
-  timeline(key: string, limit = 120): Promise<TimelineResponse> {
-    return this.get(`/api/sessions/${encodeURIComponent(key)}/timeline?limit=${limit}`) as Promise<TimelineResponse>;
+  timeline(key: string, limit = 120, before: number | null = null): Promise<TimelineResponse> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (before !== null) {
+      params.set("before", String(before));
+    }
+    return this.get(`/api/sessions/${encodeURIComponent(key)}/timeline?${params.toString()}`) as Promise<TimelineResponse>;
   }
 
   sendText(key: string, route: SendRoute, text: string): Promise<unknown> {

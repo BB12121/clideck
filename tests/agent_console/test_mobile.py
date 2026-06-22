@@ -112,6 +112,11 @@ class MobileCoreTests(unittest.TestCase):
         self.assertEqual(redact_token(""), "")
 
     def test_qr_svg_data_uri_returns_svg_data_url(self):
+        try:
+            import qrcode  # noqa: F401
+        except ModuleNotFoundError:
+            self.skipTest("qrcode is not installed in this environment")
+
         data_uri = qr_svg_data_uri("clideck://pair?host=192.168.1.20&port=7878&token=secret")
 
         self.assertTrue(data_uri.startswith("data:image/svg+xml;base64,"))

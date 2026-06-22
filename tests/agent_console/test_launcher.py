@@ -4,9 +4,47 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER = ROOT / "start-clideck.ps1"
+DESKTOP_LAUNCHER = ROOT / "start-clideck-desktop.ps1"
+CMD_LAUNCHER = ROOT / "CliDeck.cmd"
 
 
 class LauncherTests(unittest.TestCase):
+    def test_primary_cmd_launcher_opens_desktop_app(self):
+        text = CMD_LAUNCHER.read_text(encoding="utf-8")
+
+        self.assertIn('start-clideck-desktop.ps1', text)
+        self.assertNotIn('start-clideck.ps1" %*', text)
+
+    def test_desktop_launcher_exposes_lan_and_mobile_token_parameters(self):
+        text = DESKTOP_LAUNCHER.read_text(encoding="utf-8")
+
+        self.assertIn("[switch]$Lan", text)
+        self.assertIn("[string]$MobileToken", text)
+        self.assertIn("[switch]$UnsafeNoMobileToken", text)
+        self.assertIn(".\\CliDeck.cmd [-Lan]", text)
+        self.assertIn("-MobileToken auto", text)
+
+    def test_desktop_launcher_generates_token_and_sets_mobile_environment(self):
+        text = DESKTOP_LAUNCHER.read_text(encoding="utf-8")
+
+        self.assertIn("function New-MobileToken", text)
+        self.assertIn("$bytes = New-Object 'byte[]' 24", text)
+        self.assertIn("[System.Security.Cryptography.RandomNumberGenerator]::Create()", text)
+        self.assertIn("$rng.GetBytes($bytes)", text)
+        self.assertNotIn("RandomNumberGenerator]::Fill", text)
+        self.assertIn("$MobileToken -eq \"auto\"", text)
+        self.assertIn("$env:CLIDECK_MOBILE_TOKEN = $ResolvedMobileToken", text)
+        self.assertIn("$env:CLIDECK_SERVER_HOST = $HostName", text)
+        self.assertIn("$env:CLIDECK_SERVER_PORT = [string]$Port", text)
+        self.assertIn("$env:CLIDECK_UNSAFE_NO_MOBILE_TOKEN = $UnsafeValue", text)
+
+    def test_desktop_launcher_starts_desktop_module_not_browser_script(self):
+        text = DESKTOP_LAUNCHER.read_text(encoding="utf-8")
+
+        self.assertIn("& $VenvPython -m agent_console.desktop --host $HostName --port $Port", text)
+        self.assertNotIn("Start-Process $TargetUrl", text)
+        self.assertNotIn("-m uvicorn app:app", text)
+
     def test_launcher_exposes_lan_and_mobile_token_parameters(self):
         text = LAUNCHER.read_text(encoding="utf-8")
 
@@ -20,7 +58,10 @@ class LauncherTests(unittest.TestCase):
         text = LAUNCHER.read_text(encoding="utf-8")
 
         self.assertIn("function New-MobileToken", text)
-        self.assertIn("[System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)", text)
+        self.assertIn("$bytes = New-Object 'byte[]' 24", text)
+        self.assertIn("[System.Security.Cryptography.RandomNumberGenerator]::Create()", text)
+        self.assertIn("$rng.GetBytes($bytes)", text)
+        self.assertNotIn("RandomNumberGenerator]::Fill", text)
         self.assertIn("$MobileToken -eq \"auto\"", text)
         self.assertIn("LAN mode requires -MobileToken auto, -MobileToken <value>, or -UnsafeNoMobileToken.", text)
 
