@@ -91,6 +91,52 @@ class LocalCollectorTests(unittest.TestCase):
             self.assertEqual(sessions[0].transcript_path, str(transcript))
             self.assertIn("transcript", sessions[0].evidence)
 
+    def test_discover_claude_sessions_extracts_latest_activity_from_transcript(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            write_json(
+                home / ".claude" / "sessions" / "activity.json",
+                {
+                    "pid": 123,
+                    "sessionId": "claude-activity",
+                    "cwd": "/repo",
+                    "status": "idle",
+                },
+            )
+            transcript = home / ".claude" / "projects" / "-repo" / "claude-activity.jsonl"
+            write_jsonl(
+                transcript,
+                [
+                    {
+                        "type": "user",
+                        "message": {"content": "Why is latest activity blank?"},
+                    },
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "model": "claude-sonnet-4",
+                            "content": [
+                                {"type": "text", "text": "I'll trace the activity fields."},
+                                {
+                                    "type": "tool_use",
+                                    "name": "Read",
+                                    "input": {"file_path": "agent_console/collectors/claude.py"},
+                                },
+                            ],
+                        },
+                    },
+                ],
+            )
+
+            with patch("agent_console.collectors.claude.pid_alive", return_value=False):
+                sessions = discover_claude_sessions(home, "local")
+
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(sessions[0].last_prompt, "Why is latest activity blank?")
+            self.assertEqual(sessions[0].last_response, "I'll trace the activity fields.")
+            self.assertEqual(sessions[0].last_event, "tool_use:Read")
+            self.assertEqual(sessions[0].model, "claude-sonnet-4")
+
     def test_discover_claude_sessions_skips_malformed_session_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -156,6 +202,38 @@ class LocalCollectorTests(unittest.TestCase):
         ):
             self.assertFalse(pid_alive(123))
             self.assertIsNone(pid_tty(123))
+
+    def test_pid_alive_uses_non_signaling_windows_api_on_windows(self):
+        from agent_console.collectors import processes
+
+        class FakeKernel32:
+            def __init__(self):
+                self.opened = []
+                self.closed = []
+
+            def OpenProcess(self, access, inherit, pid):
+                self.opened.append((access, inherit, pid))
+                return 55
+
+            def GetExitCodeProcess(self, handle, exit_code_ptr):
+                exit_code_ptr._obj.value = 259
+                return True
+
+            def CloseHandle(self, handle):
+                self.closed.append(handle)
+                return True
+
+        fake_kernel32 = FakeKernel32()
+        with (
+            patch.object(processes.os, "name", "nt"),
+            patch.object(processes.ctypes, "WinDLL", return_value=fake_kernel32),
+            patch.object(processes.os, "kill") as kill,
+        ):
+            self.assertTrue(processes.pid_alive(123))
+
+        kill.assert_not_called()
+        self.assertEqual(fake_kernel32.opened, [(0x1000, False, 123)])
+        self.assertEqual(fake_kernel32.closed, [55])
 
     def test_collect_local_snapshot_includes_codex_sessions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -234,7 +312,7 @@ class LocalCollectorTests(unittest.TestCase):
             self.assertEqual(session.tmux_window, "1")
             self.assertEqual(session.tmux_pane, "%5")
 
-    def test_tmux_attached_session_is_marked_running(self):
+    def test_tmux_attached_non_terminal_session_is_marked_running(self):
         from agent_console.collectors.local import _attach_tmux_metadata
 
         session = SimpleNamespace(
@@ -242,7 +320,7 @@ class LocalCollectorTests(unittest.TestCase):
             tmux_session=None,
             tmux_window=None,
             tmux_pane=None,
-            status="completed",
+            status="idle",
             confidence="low",
         )
 
@@ -261,6 +339,34 @@ class LocalCollectorTests(unittest.TestCase):
 
         self.assertEqual(session.status, "running")
         self.assertEqual(session.confidence, "high")
+
+    def test_tmux_metadata_does_not_overwrite_completed_status(self):
+        from agent_console.collectors.local import _attach_tmux_metadata
+
+        session = SimpleNamespace(
+            tty="/dev/pts/4",
+            tmux_session=None,
+            tmux_window=None,
+            tmux_pane=None,
+            status="completed",
+            confidence="medium",
+        )
+
+        with patch(
+            "agent_console.collectors.local.list_tmux_panes",
+            return_value={
+                "/dev/pts/4": TmuxPane(
+                    tty="/dev/pts/4",
+                    session="dev",
+                    window="1",
+                    pane="%5",
+                )
+            },
+        ):
+            _attach_tmux_metadata([session])
+
+        self.assertEqual(session.status, "completed")
+        self.assertEqual(session.confidence, "medium")
 
 
 if __name__ == "__main__":

@@ -246,6 +246,11 @@ class ConfigAndSshCollectorTests(unittest.TestCase):
     def test_remote_probe_marks_attached_screen_session_running(self):
         self.assertIn('matched["status"] = "running"', REMOTE_PROBE)
         self.assertIn('matched["confidence"] = "high"', REMOTE_PROBE)
+        self.assertIn('if matched.get("status") not in TERMINAL_ATTACH_STATUSES:', REMOTE_PROBE)
+
+    def test_remote_probe_keeps_terminal_status_when_screen_is_attached(self):
+        self.assertIn('TERMINAL_ATTACH_STATUSES = {"completed", "waiting", "stale"}', REMOTE_PROBE)
+        self.assertIn('matched["status"] = "running"', REMOTE_PROBE)
 
     def test_remote_timeline_probe_reads_transcript_path(self):
         self.assertIn("__PATH_JSON__", REMOTE_TIMELINE_PROBE)

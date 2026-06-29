@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import json
 import os
 import platform
@@ -12,8 +13,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Body, FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from agent_console.app_server import AppServerResult, CodexAppServerClient
@@ -26,6 +28,14 @@ from agent_console.collectors.ssh import (
     start_ssh_screen_session,
 )
 from agent_console.config import HostConfig, delete_host, discover_ssh_hosts, load_hosts, save_host
+from agent_console.mobile import (
+    MobileSettings,
+    build_pairing_payload,
+    is_loopback_host,
+    load_mobile_settings,
+    qr_svg_data_uri,
+    validate_mobile_token,
+)
 from agent_console.models import CollectorError, HostSnapshot, now_ms
 
 
@@ -37,6 +47,8 @@ SCREEN_ASSIGNMENTS_FILE = Path("agent-console-state.json")
 NOTIFICATION_POLL_SECONDS = 15
 COMPLETED_STATUS = "completed"
 LOCAL_CODEX_EXEC_TIMEOUT_SECONDS = 900
+PAIRING_COOKIE_NAME = "clideck_pairing"
+PAIRING_COOKIE_MAX_AGE_SECONDS = 120
 
 
 class SnapshotState:
@@ -47,6 +59,7 @@ class SnapshotState:
         self.known_session_statuses: dict[str, str] = {}
         self.notified_completed_keys: set[str] = set()
         self.codex_app_server: CodexAppServerClient | None = None
+        self.pairing_nonces: dict[str, tuple[str, int]] = {}
 
 
 def collect_host(host: HostConfig) -> HostSnapshot:
@@ -65,13 +78,19 @@ def collect_host(host: HostConfig) -> HostSnapshot:
 
 
 def collect_all_hosts_once() -> list[HostSnapshot]:
-    snapshots: list[HostSnapshot] = []
-    for host in load_hosts():
+    hosts = load_hosts()
+    if not hosts:
+        return []
+
+    def collect_one(host: HostConfig) -> HostSnapshot:
         try:
-            snapshots.append(collect_host(host))
+            return collect_host(host)
         except Exception as exc:
-            snapshots.append(_error_snapshot(host, exc))
-    return snapshots
+            return _error_snapshot(host, exc)
+
+    max_workers = min(len(hosts), 8)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="clideck-host") as executor:
+        return list(executor.map(collect_one, hosts))
 
 
 def refresh_snapshots(app: FastAPI) -> list[HostSnapshot]:
@@ -198,10 +217,39 @@ def create_app() -> FastAPI:
             client.close()
 
     app = FastAPI(title="CliDeck", lifespan=lifespan)
+    mobile_settings = load_mobile_settings()
+    app.state.mobile_settings = mobile_settings
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(mobile_settings.capacitor_origins),
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Accept", "Authorization", "Content-Type"],
+        allow_credentials=False,
+    )
     app.state.agent_console = SnapshotState()
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="agent-console-static")
+
+    @app.middleware("http")
+    async def mobile_api_auth(request: Request, call_next):
+        if request.method == "OPTIONS":
+            return await call_next(request)
+        if not request.url.path.startswith("/api/"):
+            return await call_next(request)
+        client_host = request.client.host if request.client else None
+        if is_loopback_host(client_host):
+            return await call_next(request)
+        settings = _mobile_settings(app)
+        if validate_mobile_token(settings, request.headers.get("authorization")):
+            return await call_next(request)
+        if request.url.path == "/api/mobile/pairing" and _request_has_pairing_cookie_access(app, request):
+            return await call_next(request)
+        if settings.token:
+            detail = "mobile token required" if request.headers.get("authorization") is None else "invalid mobile token"
+            status_code = 401 if request.headers.get("authorization") is None else 403
+            return JSONResponse({"detail": detail}, status_code=status_code)
+        return JSONResponse({"detail": "mobile auth is not enabled"}, status_code=403)
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
@@ -216,11 +264,90 @@ def create_app() -> FastAPI:
     def session_page(key: str) -> HTMLResponse:
         return index()
 
+    @app.get("/pair", response_class=HTMLResponse)
+    def pair_page(request: Request) -> HTMLResponse:
+        if not _request_has_pairing_access(app, request):
+            return HTMLResponse(
+                "<!doctype html><html><head><title>CliDeck Mobile Pairing</title></head>"
+                "<body><h1>CliDeck Mobile Pairing</h1><p>Open this page from the computer running CliDeck, or authenticate first.</p></body></html>",
+                status_code=401,
+            )
+        response = HTMLResponse(
+            """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CliDeck Mobile Pairing</title>
+  <style>
+    :root { color-scheme: light dark; font-family: Inter, Segoe UI, sans-serif; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #111827; color: #f9fafb; }
+    main { width: min(760px, calc(100vw - 32px)); display: grid; gap: 18px; }
+    .panel { border: 1px solid #374151; background: #1f2937; border-radius: 8px; padding: 20px; }
+    h1 { margin: 0; font-size: clamp(28px, 7vw, 46px); letter-spacing: 0; }
+    p { margin: 0; color: #d1d5db; line-height: 1.5; }
+    dl { display: grid; grid-template-columns: max-content 1fr; gap: 10px 14px; margin: 0; }
+    dt { color: #9ca3af; }
+    dd { margin: 0; overflow-wrap: anywhere; }
+    img { width: min(320px, 90vw); background: white; padding: 12px; border-radius: 8px; }
+    code { overflow-wrap: anywhere; }
+    .error { color: #fecaca; }
+  </style>
+</head>
+<body>
+  <main>
+    <section>
+      <h1>CliDeck Mobile Pairing</h1>
+      <p>Scan this QR code from the CliDeck Android app. Anyone with this token can control CliDeck on this LAN.</p>
+    </section>
+    <section class="panel">
+      <div id="qr-code"></div>
+      <dl>
+        <dt>Computer</dt><dd id="pair-name">-</dd>
+        <dt>LAN host</dt><dd><code id="pair-host">-</code></dd>
+        <dt>Port</dt><dd><code id="pair-port">-</code></dd>
+        <dt>Token</dt><dd><code id="pair-token">-</code></dd>
+      </dl>
+      <p id="pair-error" class="error"></p>
+    </section>
+  </main>
+  <script>
+    async function loadPairing() {
+      const response = await fetch("./api/mobile/pairing", { headers: { "Accept": "application/json" } });
+      if (!response.ok) {
+        let detail = "";
+        try {
+          const payload = await response.json();
+          detail = typeof payload.detail === "string" ? payload.detail : "";
+        } catch (error) {
+          detail = "";
+        }
+        throw new Error(detail ? `Pairing failed: ${response.status} ${detail}` : `Pairing failed: ${response.status}`);
+      }
+      return response.json();
+    }
+    loadPairing().then((data) => {
+      document.getElementById("qr-code").innerHTML = `<img alt="CliDeck pairing QR code" src="${data.qr_svg}">`;
+      document.getElementById("pair-name").textContent = data.name || "CliDeck";
+      document.getElementById("pair-host").textContent = data.host;
+      document.getElementById("pair-port").textContent = data.port;
+      document.getElementById("pair-token").textContent = data.token_preview || "";
+    }).catch((error) => {
+      document.getElementById("pair-error").textContent = error.message;
+    });
+  </script>
+</body>
+</html>"""
+        )
+        if not is_loopback_host(request.client.host if request.client else None):
+            _set_pairing_cookie(app, request, response)
+        return response
+
     @app.get("/api/snapshot")
     def api_snapshot(refresh: bool = False) -> dict:
         hosts = refresh_snapshots(app) if refresh else _snapshots(app, collect_if_empty=True)
         return {
-            "hosts": [host.to_dict() for host in hosts],
+            "hosts": [_host_snapshot_dict(host) for host in hosts],
             "counts": _counts(hosts),
             "last_refresh_ms": _state(app).last_refresh_ms,
         }
@@ -242,6 +369,49 @@ def create_app() -> FastAPI:
     @app.get("/api/settings")
     def api_settings() -> dict:
         return {"desktop_notifications_enabled": _load_desktop_notifications_enabled()}
+
+    @app.get("/api/mobile/ping")
+    def api_mobile_ping() -> dict:
+        settings = _mobile_settings(app)
+        return {
+            "ok": True,
+            "app": "CliDeck",
+            "server_name": settings.server_name,
+            "mobile_auth": "token" if settings.token else "unsafe-disabled",
+            "host": settings.host,
+            "port": settings.port,
+        }
+
+    @app.get("/api/mobile/config")
+    def api_mobile_config() -> dict:
+        settings = _mobile_settings(app)
+        return {
+            "app": "CliDeck",
+            "server_name": settings.server_name,
+            "features": {
+                "manual_pairing": True,
+                "qr_pairing": True,
+                "snapshot": True,
+                "timeline": True,
+                "local_codex_prompt": True,
+                "local_tmux_input": True,
+                "remote_screen_input": True,
+                "approvals": True,
+            },
+        }
+
+    @app.get("/api/mobile/pairing")
+    def api_mobile_pairing(request: Request) -> dict:
+        if not (_request_has_pairing_access(app, request) or _request_has_pairing_cookie_access(app, request)):
+            status_code = 401 if request.headers.get("authorization") is None else 403
+            detail = "mobile token required" if status_code == 401 else "invalid mobile token"
+            raise HTTPException(status_code=status_code, detail=detail)
+        settings = _mobile_settings(app)
+        try:
+            payload = build_pairing_payload(settings)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return {**payload, "qr_svg": qr_svg_data_uri(str(payload["uri"]))}
 
     @app.post("/api/settings")
     def api_save_settings(payload: dict[str, Any] = Body(...)) -> dict:
@@ -553,6 +723,67 @@ def _state(app: FastAPI) -> SnapshotState:
     state = SnapshotState()
     app.state.agent_console = state
     return state
+
+
+def _mobile_settings(app: FastAPI) -> MobileSettings:
+    settings = getattr(app.state, "mobile_settings", None)
+    if isinstance(settings, MobileSettings):
+        return settings
+    settings = load_mobile_settings()
+    app.state.mobile_settings = settings
+    return settings
+
+
+def _request_has_pairing_access(app: FastAPI, request: Request) -> bool:
+    client_host = request.client.host if request.client else None
+    if is_loopback_host(client_host):
+        return True
+    settings = _mobile_settings(app)
+    return bool(settings.token) and validate_mobile_token(settings, request.headers.get("authorization"))
+
+
+def _request_has_pairing_cookie_access(app: FastAPI, request: Request) -> bool:
+    client_host = request.client.host if request.client else None
+    if not client_host:
+        return False
+    nonce = request.cookies.get(PAIRING_COOKIE_NAME)
+    if not nonce:
+        return False
+    _prune_pairing_nonces(app)
+    pairing = _state(app).pairing_nonces.get(nonce)
+    if pairing is None:
+        return False
+    allowed_host, expires_at_ms = pairing
+    if expires_at_ms <= now_ms():
+        _state(app).pairing_nonces.pop(nonce, None)
+        return False
+    return allowed_host == client_host
+
+
+def _set_pairing_cookie(app: FastAPI, request: Request, response: HTMLResponse) -> None:
+    client_host = request.client.host if request.client else None
+    if not client_host:
+        return
+    _prune_pairing_nonces(app)
+    nonce = base64.urlsafe_b64encode(os.urandom(24)).decode("ascii").rstrip("=")
+    expires_at_ms = now_ms() + (PAIRING_COOKIE_MAX_AGE_SECONDS * 1000)
+    _state(app).pairing_nonces[nonce] = (client_host, expires_at_ms)
+    response.set_cookie(
+        PAIRING_COOKIE_NAME,
+        nonce,
+        max_age=PAIRING_COOKIE_MAX_AGE_SECONDS,
+        httponly=True,
+        samesite="strict",
+        path="/api/mobile/pairing",
+    )
+
+
+def _prune_pairing_nonces(app: FastAPI) -> None:
+    cutoff_ms = now_ms()
+    state = _state(app)
+    expired = [nonce for nonce, (_, expires_at_ms) in state.pairing_nonces.items() if expires_at_ms <= cutoff_ms]
+    for nonce in expired:
+        state.pairing_nonces.pop(nonce, None)
 
 
 def _snapshots(app: FastAPI, *, collect_if_empty: bool) -> list[HostSnapshot]:
@@ -913,6 +1144,13 @@ def _snapshot_host_context(host: HostSnapshot) -> dict[str, Any]:
         "id": host.host_id,
         "label": host.host_label,
     }
+
+
+def _host_snapshot_dict(host: HostSnapshot) -> dict[str, Any]:
+    data = host.to_dict()
+    host_config = _host_config_by_id(host.host_id)
+    data["enable_actions"] = bool(host_config and host_config.enable_actions)
+    return data
 
 
 def _host_config_by_id(host_id: str) -> HostConfig | None:

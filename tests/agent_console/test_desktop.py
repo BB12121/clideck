@@ -1,5 +1,6 @@
 import socket
 import unittest
+import os
 from unittest.mock import patch
 
 from agent_console import desktop
@@ -33,6 +34,24 @@ class DesktopLauncherTests(unittest.TestCase):
         self.assertIsNone(server)
         self.assertIsNone(thread)
 
+    def test_run_server_does_not_reuse_loopback_service_for_lan_mode(self):
+        target = desktop.ServerTarget(host="0.0.0.0", port=7878)
+        fake_server = type("FakeServer", (), {"run": lambda self: None})()
+        fake_thread = type("FakeThread", (), {"start": lambda self: None})()
+
+        with (
+            patch.object(desktop, "is_ready", return_value=True) as is_ready,
+            patch.object(desktop.uvicorn, "Server", return_value=fake_server) as server_class,
+            patch.object(desktop.threading, "Thread", return_value=fake_thread) as thread_class,
+        ):
+            server, thread = desktop.run_server(target)
+
+        self.assertIs(server, fake_server)
+        self.assertIs(thread, fake_thread)
+        is_ready.assert_not_called()
+        server_class.assert_called_once()
+        thread_class.assert_called_once()
+
     def test_main_reuses_existing_preferred_service(self):
         opened_urls = []
 
@@ -51,6 +70,54 @@ class DesktopLauncherTests(unittest.TestCase):
         self.assertEqual(result, 0)
         choose_port.assert_not_called()
         self.assertEqual(opened_urls, ["http://127.0.0.1:7878/agent-console/"])
+
+    def test_main_opens_loopback_window_when_binding_to_lan(self):
+        opened_urls = []
+        run_targets = []
+
+        def fake_run_server(target):
+            run_targets.append(target)
+            return None, None
+
+        with (
+            patch.object(desktop, "is_ready", return_value=False),
+            patch.object(desktop, "choose_port", return_value=7878),
+            patch.object(desktop, "run_server", side_effect=fake_run_server),
+            patch.object(desktop, "wait_until_ready", return_value=True),
+            patch.object(desktop, "open_window", side_effect=opened_urls.append),
+        ):
+            result = desktop.main(["--host", "0.0.0.0", "--port", "7878"])
+
+        self.assertEqual(result, 0)
+        self.assertEqual(run_targets, [desktop.ServerTarget(host="0.0.0.0", port=7878)])
+        self.assertEqual(opened_urls, ["http://127.0.0.1:7878/agent-console/"])
+
+    def test_main_lan_mode_chooses_bindable_port_and_updates_mobile_environment(self):
+        opened_urls = []
+        run_targets = []
+
+        def fake_run_server(target):
+            run_targets.append(target)
+            return None, None
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(desktop, "is_ready", return_value=True),
+            patch.object(desktop, "choose_port", return_value=9000) as choose_port,
+            patch.object(desktop, "run_server", side_effect=fake_run_server),
+            patch.object(desktop, "wait_until_ready", return_value=True),
+            patch.object(desktop, "open_window", side_effect=opened_urls.append),
+        ):
+            result = desktop.main(["--host", "0.0.0.0", "--port", "7878"])
+            server_host = os.environ.get("CLIDECK_SERVER_HOST")
+            server_port = os.environ.get("CLIDECK_SERVER_PORT")
+
+        self.assertEqual(result, 0)
+        choose_port.assert_called_once_with("0.0.0.0", 7878)
+        self.assertEqual(run_targets, [desktop.ServerTarget(host="0.0.0.0", port=9000)])
+        self.assertEqual(opened_urls, ["http://127.0.0.1:9000/agent-console/"])
+        self.assertEqual(server_host, "0.0.0.0")
+        self.assertEqual(server_port, "9000")
 
     def test_main_stops_started_server_after_window_closes(self):
         fake_server = type("FakeServer", (), {"should_exit": False})()

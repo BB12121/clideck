@@ -1,13 +1,19 @@
 import json
+import threading
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
+from fastapi.testclient import TestClient as FastAPITestClient
 
 from agent_console.config import HostConfig
 from agent_console.models import CollectorError, HostSession, HostSnapshot
+
+
+def TestClient(app, **kwargs):
+    kwargs.setdefault("client", ("127.0.0.1", 42000))
+    return FastAPITestClient(app, **kwargs)
 
 
 class AgentConsoleServerTests(unittest.TestCase):
@@ -46,6 +52,26 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(data["hosts"][0]["host_id"], "local")
         self.assertEqual(data["counts"]["total"], 1)
         self.assertEqual(data["counts"]["running"], 1)
+
+    def test_snapshot_includes_host_action_capability(self):
+        from agent_console import server
+
+        snapshot = HostSnapshot(
+            host_id="gpu-a",
+            host_label="GPU A",
+            collected_at_ms=123,
+            sessions=[],
+        )
+        hosts = [HostConfig(id="gpu-a", label="GPU A", type="ssh", ssh="user@gpu-a", enable_actions=True)]
+
+        with (
+            patch.object(server, "collect_all_hosts_once", return_value=[snapshot]),
+            patch.object(server, "load_hosts", return_value=hosts),
+        ):
+            response = TestClient(server.create_app()).get("/api/snapshot")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["hosts"][0]["enable_actions"])
 
     def test_snapshot_uses_cache_after_first_collection(self):
         from agent_console import server
@@ -219,6 +245,10 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertIn("seenDialogueText", html)
         self.assertIn('const scopedKey = `${message.kind}:${key}`', html)
         self.assertIn("function renderChatMessage(kind, label, text, options = {})", html)
+        self.assertIn("data-copy-message", html)
+        self.assertIn("copyMessageText", html)
+        self.assertIn("-webkit-user-select: text", html)
+        self.assertIn("user-select: text", html)
         self.assertIn("function isInternalTranscriptRow(row)", html)
         self.assertIn('role === "developer" || role === "system"', html)
         self.assertIn('!isInternalTranscriptRow(row)', html)
@@ -389,6 +419,202 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(data["matches"][0]["session"]["key"], "local-codex-session")
         self.assertEqual(data["matches"][0]["host"]["id"], "local")
         self.assertEqual(data["matches"][0]["host"]["label"], "Local")
+
+    def test_mobile_ping_accepts_valid_token_from_non_loopback_peer(self):
+        from agent_console import server
+
+        with patch.dict(
+            "os.environ",
+            {
+                "CLIDECK_MOBILE_TOKEN": "secret-token",
+                "CLIDECK_SERVER_HOST": "0.0.0.0",
+                "CLIDECK_SERVER_PORT": "7878",
+                "CLIDECK_SERVER_NAME": "Desk",
+            },
+            clear=False,
+        ):
+            response = TestClient(server.create_app(), client=("192.168.1.50", 42000)).get(
+                "/api/mobile/ping",
+                headers={"Authorization": "Bearer secret-token"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["app"], "CliDeck")
+        self.assertEqual(response.json()["server_name"], "Desk")
+        self.assertEqual(response.json()["mobile_auth"], "token")
+
+    def test_mobile_pairing_returns_qr_payload_for_loopback(self):
+        from agent_console import server
+
+        with patch.dict(
+            "os.environ",
+            {
+                "CLIDECK_MOBILE_TOKEN": "secret-token",
+                "CLIDECK_SERVER_HOST": "0.0.0.0",
+                "CLIDECK_SERVER_PORT": "7878",
+                "CLIDECK_SERVER_NAME": "Desk",
+            },
+            clear=False,
+        ):
+            with patch("agent_console.mobile.lan_ip_candidates", return_value=["192.168.1.20"]):
+                response = TestClient(server.create_app(), client=("127.0.0.1", 42000)).get("/api/mobile/pairing")
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["host"], "192.168.1.20")
+        self.assertEqual(data["port"], 7878)
+        self.assertEqual(data["token"], "secret-token")
+        self.assertEqual(data["token_preview"], "secr...oken")
+        self.assertIn("clideck://pair?", data["uri"])
+        self.assertTrue(data["qr_svg"].startswith("data:image/svg+xml;base64,"))
+
+    def test_mobile_pairing_rejects_unpaired_lan_browser(self):
+        from agent_console import server
+
+        with patch.dict("os.environ", {"CLIDECK_MOBILE_TOKEN": "secret-token"}, clear=False):
+            response = TestClient(server.create_app(), client=("192.168.1.50", 42000)).get("/api/mobile/pairing")
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["detail"], "mobile token required")
+
+    def test_mobile_pairing_allows_lan_browser_with_existing_token(self):
+        from agent_console import server
+
+        with patch.dict("os.environ", {"CLIDECK_MOBILE_TOKEN": "secret-token"}, clear=False):
+            response = TestClient(server.create_app(), client=("192.168.1.50", 42000)).get(
+                "/api/mobile/pairing",
+                headers={"Authorization": "Bearer secret-token"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+
+    def test_mobile_pairing_rejects_unsafe_no_token_from_non_loopback_peer(self):
+        from agent_console import server
+
+        with patch.dict(
+            "os.environ",
+            {"CLIDECK_MOBILE_TOKEN": "", "CLIDECK_UNSAFE_NO_MOBILE_TOKEN": "true"},
+            clear=False,
+        ):
+            client = TestClient(server.create_app(), client=("192.168.1.50", 42000))
+            api_response = client.get("/api/mobile/pairing")
+            page_response = client.get("/pair")
+
+        self.assertEqual(api_response.status_code, 401)
+        self.assertEqual(api_response.json()["detail"], "mobile token required")
+        self.assertEqual(page_response.status_code, 401)
+
+    def test_mobile_pairing_returns_clear_server_error_when_no_lan_host_is_available(self):
+        from agent_console import server
+
+        with patch.dict(
+            "os.environ",
+            {
+                "CLIDECK_MOBILE_TOKEN": "secret-token",
+                "CLIDECK_SERVER_HOST": "0.0.0.0",
+            },
+            clear=False,
+        ):
+            with patch("agent_console.mobile.lan_ip_candidates", return_value=[]):
+                response = TestClient(server.create_app()).get("/api/mobile/pairing")
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("no LAN IP address was found for mobile pairing", response.json()["detail"])
+
+    def test_pair_page_contains_qr_mount_and_never_embeds_raw_token(self):
+        from agent_console import server
+
+        with patch.dict("os.environ", {"CLIDECK_MOBILE_TOKEN": "secret-token", "CLIDECK_SERVER_NAME": "Desk"}, clear=False):
+            response = TestClient(server.create_app(), client=("127.0.0.1", 42000)).get("/pair")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("CliDeck Mobile Pairing", response.text)
+        self.assertIn("/api/mobile/pairing", response.text)
+        self.assertIn('id="qr-code"', response.text)
+        self.assertNotIn("secret-token", response.text)
+
+    def test_pair_page_allows_lan_browser_to_load_pairing_via_cookie_without_embedding_token(self):
+        from agent_console import server
+
+        with patch.dict(
+            "os.environ",
+            {"CLIDECK_MOBILE_TOKEN": "secret-token", "CLIDECK_SERVER_NAME": "Desk"},
+            clear=False,
+        ):
+            client = TestClient(server.create_app(), client=("192.168.1.50", 42000))
+            page_response = client.get(
+                "/pair",
+                headers={"Authorization": "Bearer secret-token"},
+            )
+            api_response = client.get("/api/mobile/pairing")
+
+        self.assertEqual(page_response.status_code, 200)
+        self.assertIn("CliDeck Mobile Pairing", page_response.text)
+        self.assertIn("/api/mobile/pairing", page_response.text)
+        self.assertNotIn("secret-token", page_response.text)
+        self.assertIn("pairing", page_response.headers.get("set-cookie", "").casefold())
+        self.assertEqual(api_response.status_code, 200)
+        self.assertEqual(api_response.json()["token"], "secret-token")
+
+    def test_non_loopback_api_rejects_missing_mobile_token(self):
+        from agent_console import server
+
+        with patch.dict("os.environ", {"CLIDECK_MOBILE_TOKEN": "secret-token"}, clear=False):
+            response = TestClient(server.create_app(), client=("192.168.1.50", 42000)).get("/api/mobile/ping")
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["detail"], "mobile token required")
+
+    def test_non_loopback_api_rejects_wrong_mobile_token(self):
+        from agent_console import server
+
+        with patch.dict("os.environ", {"CLIDECK_MOBILE_TOKEN": "secret-token"}, clear=False):
+            response = TestClient(server.create_app(), client=("192.168.1.50", 42000)).get(
+                "/api/mobile/ping",
+                headers={"Authorization": "Bearer wrong"},
+            )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()["detail"], "invalid mobile token")
+
+    def test_loopback_snapshot_stays_compatible_without_mobile_token(self):
+        from agent_console import server
+
+        snapshot = self.make_snapshot()
+        with patch.object(server, "collect_all_hosts_once", return_value=[snapshot]):
+            with patch.dict("os.environ", {"CLIDECK_MOBILE_TOKEN": "secret-token"}, clear=False):
+                response = TestClient(server.create_app(), client=("127.0.0.1", 42000)).get("/api/snapshot")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["counts"]["total"], 1)
+
+    def test_forwarded_headers_do_not_bypass_mobile_auth(self):
+        from agent_console import server
+
+        with patch.dict("os.environ", {"CLIDECK_MOBILE_TOKEN": "secret-token"}, clear=False):
+            response = TestClient(server.create_app(), client=("192.168.1.50", 42000)).get(
+                "/api/mobile/ping",
+                headers={"X-Forwarded-For": "127.0.0.1", "Forwarded": "for=127.0.0.1"},
+            )
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_mobile_config_exposes_feature_flags(self):
+        from agent_console import server
+
+        with patch.dict("os.environ", {"CLIDECK_MOBILE_TOKEN": "secret-token", "CLIDECK_SERVER_NAME": "Desk"}, clear=False):
+            response = TestClient(server.create_app(), client=("192.168.1.50", 42000)).get(
+                "/api/mobile/config",
+                headers={"Authorization": "Bearer secret-token"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["app"], "CliDeck")
+        self.assertTrue(data["features"]["manual_pairing"])
+        self.assertTrue(data["features"]["qr_pairing"])
+        self.assertTrue(data["features"]["local_codex_prompt"])
+        self.assertTrue(data["features"]["remote_screen_input"])
 
     def test_api_search_without_query_returns_empty_matches_without_collecting(self):
         from agent_console import server
@@ -1368,6 +1594,35 @@ class AgentConsoleServerTests(unittest.TestCase):
 
         load.assert_called_once_with()
         collect.assert_called_once_with(host)
+
+    def test_collect_all_hosts_once_collects_configured_hosts_concurrently(self):
+        from agent_console import server
+
+        hosts = [
+            HostConfig(id="gpu-a", label="GPU A", type="ssh", ssh="user@gpu-a"),
+            HostConfig(id="gpu-b", label="GPU B", type="ssh", ssh="user@gpu-b"),
+        ]
+        started: set[str] = set()
+        lock = threading.Lock()
+        both_started = threading.Event()
+
+        def collect(host: HostConfig) -> HostSnapshot:
+            with lock:
+                started.add(host.id)
+                if len(started) == len(hosts):
+                    both_started.set()
+            if not both_started.wait(timeout=1):
+                raise AssertionError("host collection did not run concurrently")
+            return HostSnapshot(host_id=host.id, host_label=host.label, collected_at_ms=123)
+
+        with (
+            patch.object(server, "load_hosts", return_value=hosts),
+            patch.object(server, "collect_host", side_effect=collect),
+        ):
+            snapshots = server.collect_all_hosts_once()
+
+        self.assertEqual([snapshot.host_id for snapshot in snapshots], ["gpu-a", "gpu-b"])
+        self.assertEqual([snapshot.errors for snapshot in snapshots], [[], []])
 
     def test_snapshot_isolates_malformed_host_errors(self):
         from agent_console import server

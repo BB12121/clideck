@@ -8,6 +8,9 @@ from agent_console.collectors.tmux import list_tmux_panes
 from agent_console.models import CollectorError, HostSnapshot, HostSession, now_ms
 
 
+TERMINAL_ATTACH_STATUSES = {"completed", "waiting", "stale"}
+
+
 def collect_local_snapshot(
     host_id: str,
     host_label: str,
@@ -58,5 +61,6 @@ def _attach_tmux_metadata(sessions: list[HostSession]) -> None:
         session.tmux_session = pane.session
         session.tmux_window = pane.window
         session.tmux_pane = pane.pane
-        session.status = "running"
-        session.confidence = "high"
+        if session.status not in TERMINAL_ATTACH_STATUSES:
+            session.status = "running"
+            session.confidence = "high"
