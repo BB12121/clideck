@@ -56,6 +56,7 @@ from agent_console.research import (
     load_research_servers,
     load_research_shards,
     render_shard_prompt,
+    research_project_run_from_chat_payload,
     research_run_from_payload,
     research_screen_name,
     research_server_from_payload,
@@ -581,6 +582,41 @@ def create_app() -> FastAPI:
             "run": run.to_dict(),
             "messages": load_research_messages(run.id, _research_runs_dir(app)),
             "preview": preview,
+        }
+
+    @app.post("/api/research/projects/chat")
+    def api_research_project_chat(payload: dict[str, Any] = Body(...)) -> dict:
+        project_id = _payload_optional_text(payload, "project_id") or "current"
+        run_id = _payload_optional_text(payload, "run_id")
+        message = _screen_input_text({"text": payload.get("message")})
+        if run_id:
+            run = _research_run_or_404(app, run_id)
+        else:
+            try:
+                run = save_research_run(research_project_run_from_chat_payload(payload), _research_state_path(app))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            append_research_message(run.id, "user", message, _research_runs_dir(app))
+            preview = build_research_plan_preview(run, load_research_servers(_research_servers_path(app)), _aris_inventory())
+            append_research_message(
+                run.id,
+                "assistant",
+                f"Updated the project research plan with {len(preview['shards'])} ARIS shards. Review the preview before dispatch.",
+                _research_runs_dir(app),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "project": {
+                "id": project_id,
+                "title": _payload_optional_text(payload, "title") or run.title,
+                "active_run_id": run.id,
+            },
+            "run": run.to_dict(),
+            "messages": load_research_messages(run.id, _research_runs_dir(app)),
+            "preview": preview,
+            "shards": [shard.to_dict() for shard in load_research_shards(run.id, _research_state_path(app))],
         }
 
     @app.post("/api/research/runs/{run_id}/plan")

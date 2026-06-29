@@ -599,6 +599,71 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("Research Run Summary", response.json()["summary"])
 
+    def test_research_project_chat_creates_run_and_preview_without_dispatch(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={
+                    "id": "gpu-a",
+                    "label": "GPU A",
+                    "ssh": "alice@gpu-a",
+                    "remote_cwd": "/repo",
+                    "tags": ["idea", "experiment"],
+                },
+            )
+            with patch.object(server, "start_ssh_screen_session") as start:
+                response = client.post(
+                    "/api/research/projects/chat",
+                    json={
+                        "project_id": "current",
+                        "title": "Compression project",
+                        "message": "Explore this project toward LLM inference compression.",
+                        "permission_profile": "ask_before_dispatch",
+                    },
+                )
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["project"]["id"], "current")
+        self.assertEqual(data["project"]["active_run_id"], data["run"]["id"])
+        self.assertIn("LLM inference compression", data["run"]["objective"])
+        self.assertEqual(data["messages"][0]["role"], "user")
+        self.assertEqual(len(data["preview"]["shards"]), 3)
+        self.assertEqual(data["shards"], [])
+        start.assert_not_called()
+
+    def test_research_project_chat_appends_to_existing_run(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post("/api/research/runs", json={"id": "rt-existing", "title": "Existing", "objective": "Explore"})
+            first = client.post(
+                "/api/research/projects/chat",
+                json={"project_id": "current", "run_id": "rt-existing", "message": "Add a systems direction."},
+            )
+            second = client.post(
+                "/api/research/projects/chat",
+                json={"project_id": "current", "run_id": "rt-existing", "message": "Also consider algorithm compression."},
+            )
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.json()["run"]["id"], "rt-existing")
+        self.assertEqual([row["role"] for row in second.json()["messages"]], ["user", "assistant", "user", "assistant"])
+        self.assertIn("algorithm compression", second.json()["messages"][2]["text"])
+
     def test_api_hosts_returns_configured_metadata_without_password(self):
         from agent_console import server
 

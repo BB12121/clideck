@@ -610,6 +610,19 @@ def research_run_from_payload(payload: dict[str, Any]) -> ResearchRun:
     )
 
 
+def research_project_run_from_chat_payload(payload: dict[str, Any]) -> ResearchRun:
+    message = _required_text(payload.get("message"), "message")
+    title = _text(payload.get("title"), "Research Project")
+    return research_run_from_payload(
+        {
+            "id": payload.get("run_id") or payload.get("id"),
+            "title": title,
+            "objective": message,
+            "permission_profile": payload.get("permission_profile", "ask_before_dispatch"),
+        }
+    )
+
+
 def import_research_server_from_host(host: HostConfig, payload: dict[str, Any] | None = None) -> ResearchServer:
     if host.type != "ssh" or not host.ssh:
         raise ValueError("only SSH hosts can be imported as Research Servers")
