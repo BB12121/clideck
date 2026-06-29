@@ -550,6 +550,30 @@ class ConfigAndSshCollectorTests(unittest.TestCase):
         self.assertEqual(args[2], "secret")
         self.assertEqual(args[3], 9)
 
+    def test_collect_ssh_artifacts_probe_constrains_paths_to_remote_cwd(self):
+        payload = {"files": [], "skipped": [], "error": None}
+        with patch(
+            "agent_console.collectors.ssh._run_probe",
+            return_value=SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr=""),
+        ) as run_probe:
+            files, skipped, error = collect_ssh_artifacts(
+                "user@gpu-a",
+                "/repo",
+                ["**/*"],
+                [],
+                password="secret",
+                timeout_seconds=9,
+            )
+
+        self.assertEqual(files, [])
+        self.assertEqual(skipped, [])
+        self.assertIsNone(error)
+        probe = run_probe.call_args.args[1]
+        self.assertIn("os.path.realpath(root)", probe)
+        self.assertIn("candidate_real = os.path.realpath(path)", probe)
+        self.assertIn("os.path.commonpath([root_real, candidate_real])", probe)
+        self.assertIn("outside_remote_cwd", probe)
+
 
 if __name__ == "__main__":
     unittest.main()

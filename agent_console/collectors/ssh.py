@@ -831,6 +831,7 @@ import json
 import os
 
 root = os.path.expanduser(__REMOTE_CWD_JSON__)
+root_real = os.path.realpath(root)
 patterns = __PATTERNS_JSON__
 exclude_patterns = __EXCLUDE_PATTERNS_JSON__
 max_file_bytes = __MAX_FILE_BYTES_JSON__
@@ -862,6 +863,10 @@ def main():
                 continue
             seen.add(path)
             relative = rel(path)
+            candidate_real = os.path.realpath(path)
+            if os.path.commonpath([root_real, candidate_real]) != root_real:
+                skipped.append({"path": relative, "size": None, "reason": "outside_remote_cwd"})
+                continue
             try:
                 size = os.path.getsize(path)
             except OSError as exc:
