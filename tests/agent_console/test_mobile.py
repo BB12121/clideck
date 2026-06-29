@@ -5,6 +5,7 @@ from unittest.mock import patch
 from agent_console.mobile import (
     MobileSettings,
     _is_lan_address,
+    _prioritize_lan_addresses,
     build_pairing_payload,
     extract_bearer_token,
     generate_mobile_token,
@@ -101,6 +102,22 @@ class MobileCoreTests(unittest.TestCase):
 
         self.assertEqual(payload["host"], "192.168.1.20")
 
+    def test_lan_candidates_prefer_routable_wifi_over_virtual_adapters(self):
+        addresses = [
+            "172.27.224.1",
+            "192.168.1.15",
+            "192.168.131.1",
+            "192.168.179.1",
+            "192.168.56.1",
+            "198.18.0.1",
+        ]
+
+        ordered = _prioritize_lan_addresses(addresses, default_route_address="192.168.1.15")
+
+        self.assertEqual(ordered[0], "192.168.1.15")
+        self.assertLess(ordered.index("192.168.1.15"), ordered.index("172.27.224.1"))
+        self.assertNotIn("198.18.0.1", ordered)
+
     def test_build_pairing_payload_rejects_wildcard_without_lan_candidate(self):
         settings = MobileSettings(token="secret-token", host="0.0.0.0", port=7878, unsafe_no_token=False, server_name="Desk")
         with patch("agent_console.mobile.lan_ip_candidates", return_value=[]):
@@ -111,6 +128,10 @@ class MobileCoreTests(unittest.TestCase):
         self.assertTrue(_is_lan_address("100.64.0.1"))
         self.assertTrue(_is_lan_address("100.127.255.254"))
         self.assertFalse(_is_lan_address("100.128.0.1"))
+
+    def test_benchmark_and_tunnel_addresses_are_not_pairing_candidates(self):
+        self.assertFalse(_is_lan_address("198.18.0.1"))
+        self.assertFalse(_is_lan_address("198.19.255.254"))
 
     def test_redact_token_handles_short_and_long_values(self):
         self.assertEqual(redact_token("abcdef123456"), "abcd...3456")

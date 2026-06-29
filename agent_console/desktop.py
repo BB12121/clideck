@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import socket
 import sys
 import threading
@@ -21,6 +22,10 @@ READY_TIMEOUT_SECONDS = 30
 class ServerTarget:
     host: str
     port: int
+
+    @property
+    def is_lan_bind(self) -> bool:
+        return self.host in {"0.0.0.0", "::"}
 
     @property
     def app_url(self) -> str:
@@ -69,7 +74,7 @@ def wait_until_ready(url: str, timeout_seconds: int = READY_TIMEOUT_SECONDS) -> 
 
 
 def run_server(target: ServerTarget) -> tuple[uvicorn.Server | None, threading.Thread | None]:
-    if is_ready(target.window_url):
+    if not target.is_lan_bind and is_ready(target.window_url):
         return None, None
 
     config = uvicorn.Config(
@@ -122,8 +127,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     preferred_target = ServerTarget(host=args.host, port=args.port)
     target = preferred_target
-    if not is_ready(preferred_target.window_url):
+    if preferred_target.is_lan_bind or not is_ready(preferred_target.window_url):
         target = ServerTarget(host=args.host, port=choose_port(args.host, args.port))
+    os.environ["CLIDECK_SERVER_HOST"] = target.host
+    os.environ["CLIDECK_SERVER_PORT"] = str(target.port)
 
     server, thread = run_server(target)
     try:

@@ -90,15 +90,10 @@ def lan_ip_candidates() -> list[str]:
             address = info[4][0]
             if _is_lan_address(address):
                 candidates.add(address)
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.connect(("8.8.8.8", 80))
-            address = probe.getsockname()[0]
-            if _is_lan_address(address):
-                candidates.add(address)
-    except OSError:
-        pass
-    return sorted(candidates)
+    default_route_address = _default_route_lan_address()
+    if default_route_address:
+        candidates.add(default_route_address)
+    return _prioritize_lan_addresses(candidates, default_route_address=default_route_address)
 
 
 def build_pairing_payload(settings: MobileSettings, *, host: str | None = None) -> dict[str, str | int]:
@@ -172,14 +167,59 @@ def _pairing_host(settings: MobileSettings) -> str:
     return candidates[0]
 
 
+def _default_route_lan_address() -> str | None:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("8.8.8.8", 80))
+            address = probe.getsockname()[0]
+            return address if _is_lan_address(address) else None
+    except OSError:
+        return None
+
+
+def _prioritize_lan_addresses(
+    addresses,
+    *,
+    default_route_address: str | None = None,
+) -> list[str]:
+    unique = {address for address in addresses if _is_lan_address(address)}
+    return sorted(unique, key=lambda address: _lan_address_priority(address, default_route_address))
+
+
+def _lan_address_priority(address: str, default_route_address: str | None) -> tuple[int, int, str]:
+    if default_route_address and address == default_route_address:
+        return (0, 0, address)
+    return (1, _virtual_adapter_penalty(address), address)
+
+
+def _virtual_adapter_penalty(address: str) -> int:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return 99
+    virtual_networks = (
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.56.0/24"),
+        ipaddress.ip_network("192.168.131.0/24"),
+        ipaddress.ip_network("192.168.179.0/24"),
+        ipaddress.ip_network("198.18.0.0/15"),
+    )
+    return 10 if any(ip in network for network in virtual_networks) else 0
+
+
 def _is_lan_address(value: str) -> bool:
     try:
         address = ipaddress.ip_address(value)
     except ValueError:
         return False
+    private_lan_networks = (
+        ipaddress.ip_network("10.0.0.0/8"),
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.0.0/16"),
+    )
     tailscale_cgnat = ipaddress.ip_network("100.64.0.0/10")
     return (
-        (address.is_private or address in tailscale_cgnat)
+        (any(address in network for network in private_lan_networks) or address in tailscale_cgnat)
         and not address.is_loopback
         and not address.is_link_local
         and not address.is_multicast
