@@ -326,6 +326,128 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertIn("CliDeck", response.text)
         self.assertIn('id="session-page"', response.text)
 
+    def test_research_servers_crud_does_not_return_password(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            servers_path = Path(tmp) / "servers.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = servers_path
+            client = TestClient(app)
+
+            created = client.post(
+                "/api/research/servers",
+                json={
+                    "id": "gpu-a",
+                    "label": "GPU A",
+                    "ssh": "alice@gpu-a",
+                    "password": "secret",
+                    "remote_cwd": "/repo",
+                    "tags": ["idea"],
+                },
+            )
+            listed = client.get("/api/research/servers")
+            deleted = client.delete("/api/research/servers/gpu-a")
+
+        self.assertEqual(created.status_code, 200)
+        self.assertTrue(created.json()["server"]["has_password"])
+        self.assertNotIn("password", created.json()["server"])
+        self.assertEqual(listed.json()["servers"][0]["id"], "gpu-a")
+        self.assertEqual(deleted.json()["servers"], [])
+
+    def test_research_import_host_copies_host_without_linking_to_hosts_config(self):
+        from agent_console import server
+
+        hosts = [
+            HostConfig(
+                id="gpu-a",
+                label="GPU A",
+                type="ssh",
+                ssh="alice@gpu-a",
+                password="secret",
+                root="/repo",
+            )
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            with patch.object(server, "load_hosts", return_value=hosts) as load:
+                response = TestClient(app).post(
+                    "/api/research/servers/import-host",
+                    json={"host_id": "gpu-a", "tags": ["experiment"], "remote_cwd": "/aris"},
+                )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["server"]["imported_from_host_id"], "gpu-a")
+        self.assertEqual(response.json()["server"]["remote_cwd"], "/aris")
+        load.assert_called_once_with()
+
+    def test_research_run_chat_generates_plan_preview(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={
+                    "id": "gpu-a",
+                    "label": "GPU A",
+                    "ssh": "alice@gpu-a",
+                    "remote_cwd": "/repo",
+                    "tags": ["idea", "experiment"],
+                },
+            )
+            run_response = client.post(
+                "/api/research/runs",
+                json={
+                    "id": "rt-test",
+                    "title": "Test",
+                    "objective": "Explore an ARIS idea",
+                    "permission_profile": "auto_safe_tasks",
+                },
+            )
+            chat_response = client.post("/api/research/runs/rt-test/chat", json={"text": "Please plan three ARIS shards."})
+
+        self.assertEqual(run_response.status_code, 200)
+        self.assertEqual(chat_response.status_code, 200)
+        self.assertEqual(chat_response.json()["messages"][-1]["role"], "assistant")
+        self.assertEqual(len(chat_response.json()["preview"]["shards"]), 3)
+
+    def test_research_plan_endpoint_persists_planned_shards(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={
+                    "id": "gpu-a",
+                    "label": "GPU A",
+                    "ssh": "alice@gpu-a",
+                    "remote_cwd": "/repo",
+                    "tags": ["idea", "experiment"],
+                },
+            )
+            client.post(
+                "/api/research/runs",
+                json={"id": "rt-test", "title": "Test", "objective": "Explore an ARIS idea"},
+            )
+
+            response = client.post("/api/research/runs/rt-test/plan")
+            detail = client.get("/api/research/runs/rt-test")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(detail.json()["run"]["status"], "planned")
+        self.assertEqual(len(detail.json()["shards"]), 3)
+
     def test_api_hosts_returns_configured_metadata_without_password(self):
         from agent_console import server
 

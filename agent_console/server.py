@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,23 @@ from agent_console.mobile import (
     validate_mobile_token,
 )
 from agent_console.models import CollectorError, HostSnapshot, now_ms
+from agent_console.research import (
+    ResearchRun,
+    ResearchShard,
+    append_research_message,
+    build_research_plan_preview,
+    delete_research_server,
+    import_research_server_from_host,
+    load_research_messages,
+    load_research_runs,
+    load_research_servers,
+    load_research_shards,
+    research_run_from_payload,
+    research_server_from_payload,
+    save_research_run,
+    save_research_server,
+    save_research_shards,
+)
 
 
 HERE = Path(__file__).parent
@@ -60,6 +78,9 @@ class SnapshotState:
         self.notified_completed_keys: set[str] = set()
         self.codex_app_server: CodexAppServerClient | None = None
         self.pairing_nonces: dict[str, tuple[str, int]] = {}
+        self.research_servers_path: Path | None = None
+        self.research_state_path: Path | None = None
+        self.research_runs_dir: Path | None = None
 
 
 def collect_host(host: HostConfig) -> HostSnapshot:
@@ -473,6 +494,101 @@ def create_app() -> FastAPI:
         _state(app).last_refresh_ms = None
         return {"started": True, "host": _host_metadata(host_config), "screen": result}
 
+    @app.get("/api/research/servers")
+    def api_research_servers() -> dict:
+        return {"servers": [row.to_public_dict() for row in load_research_servers(_research_servers_path(app))]}
+
+    @app.post("/api/research/servers")
+    def api_save_research_server(payload: dict[str, Any] = Body(...)) -> dict:
+        existing = _research_server_by_id(app, str(payload.get("id", "")))
+        try:
+            research_server = research_server_from_payload(payload, existing=existing)
+            servers = save_research_server(research_server, _research_servers_path(app))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"server": research_server.to_public_dict(), "servers": [row.to_public_dict() for row in servers]}
+
+    @app.delete("/api/research/servers/{server_id}")
+    def api_delete_research_server(server_id: str) -> dict:
+        servers = delete_research_server(server_id, _research_servers_path(app))
+        return {"servers": [row.to_public_dict() for row in servers]}
+
+    @app.post("/api/research/servers/import-host")
+    def api_import_research_server(payload: dict[str, Any] = Body(...)) -> dict:
+        host_id = _payload_text(payload, "host_id")
+        host = _host_config_by_id(host_id)
+        if host is None:
+            raise HTTPException(status_code=404, detail="host not found")
+        try:
+            research_server = import_research_server_from_host(host, payload)
+            servers = save_research_server(research_server, _research_servers_path(app))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"server": research_server.to_public_dict(), "servers": [row.to_public_dict() for row in servers]}
+
+    @app.get("/api/research/runs")
+    def api_research_runs() -> dict:
+        return {"runs": [run.to_dict() for run in load_research_runs(_research_state_path(app))]}
+
+    @app.post("/api/research/runs")
+    def api_create_research_run(payload: dict[str, Any] = Body(...)) -> dict:
+        try:
+            run = research_run_from_payload(payload)
+            saved = save_research_run(run, _research_state_path(app))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "run": saved.to_dict(),
+            "messages": load_research_messages(saved.id, _research_runs_dir(app)),
+            "shards": [],
+        }
+
+    @app.get("/api/research/runs/{run_id}")
+    def api_research_run_detail(run_id: str) -> dict:
+        run = _research_run_or_404(app, run_id)
+        return {
+            "run": run.to_dict(),
+            "messages": load_research_messages(run.id, _research_runs_dir(app)),
+            "shards": [shard.to_dict() for shard in load_research_shards(run.id, _research_state_path(app))],
+        }
+
+    @app.post("/api/research/runs/{run_id}/chat")
+    def api_research_chat(run_id: str, payload: dict[str, Any] = Body(...)) -> dict:
+        run = _research_run_or_404(app, run_id)
+        text = _screen_input_text(payload)
+        try:
+            append_research_message(run.id, "user", text, _research_runs_dir(app))
+            preview = build_research_plan_preview(run, load_research_servers(_research_servers_path(app)), _aris_inventory())
+            append_research_message(
+                run.id,
+                "assistant",
+                f"Drafted {len(preview['shards'])} Research Terminal shards. Review the plan preview before dispatch.",
+                _research_runs_dir(app),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "run": run.to_dict(),
+            "messages": load_research_messages(run.id, _research_runs_dir(app)),
+            "preview": preview,
+        }
+
+    @app.post("/api/research/runs/{run_id}/plan")
+    def api_research_plan(run_id: str) -> dict:
+        run = _research_run_or_404(app, run_id)
+        try:
+            preview = build_research_plan_preview(run, load_research_servers(_research_servers_path(app)), _aris_inventory())
+            shards = [ResearchShard.from_dict(row) for row in preview["shards"]]
+            saved_shards = save_research_shards(run.id, shards, _research_state_path(app))
+            saved_run = save_research_run(replace(run, status="planned"), _research_state_path(app))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "run": saved_run.to_dict(),
+            "preview": preview,
+            "shards": [shard.to_dict() for shard in saved_shards],
+        }
+
     @app.get("/api/search")
     def api_search(q: str = "") -> dict:
         query = q.strip()
@@ -723,6 +839,18 @@ def _state(app: FastAPI) -> SnapshotState:
     state = SnapshotState()
     app.state.agent_console = state
     return state
+
+
+def _research_servers_path(app: FastAPI) -> Path | None:
+    return _state(app).research_servers_path
+
+
+def _research_state_path(app: FastAPI) -> Path | None:
+    return _state(app).research_state_path
+
+
+def _research_runs_dir(app: FastAPI) -> Path | None:
+    return _state(app).research_runs_dir
 
 
 def _mobile_settings(app: FastAPI) -> MobileSettings:
@@ -1158,6 +1286,42 @@ def _host_config_by_id(host_id: str) -> HostConfig | None:
         if host.id == host_id:
             return host
     return None
+
+
+def _research_server_by_id(app: FastAPI, server_id: str):
+    for server in load_research_servers(_research_servers_path(app)):
+        if server.id == server_id:
+            return server
+    return None
+
+
+def _research_run_or_404(app: FastAPI, run_id: str) -> ResearchRun:
+    for run in load_research_runs(_research_state_path(app)):
+        if run.id == run_id:
+            return run
+    raise HTTPException(status_code=404, detail="research run not found")
+
+
+def _aris_inventory(root: Path | None = None) -> list[str]:
+    base = root or Path.cwd()
+    candidates = [
+        "RESEARCH_BRIEF.md",
+        "idea-stage/IDEA_REPORT.md",
+        "idea-stage/IDEA_CANDIDATES.md",
+        "refine-logs/FINAL_PROPOSAL.md",
+        "refine-logs/EXPERIMENT_PLAN.md",
+        "refine-logs/EXPERIMENT_TRACKER.md",
+        "refine-logs/EXPERIMENT_RESULTS.md",
+        "EXPERIMENT_LOG.md",
+        "NARRATIVE_REPORT.md",
+        "review-stage/AUTO_REVIEW.md",
+        "research-wiki/query_pack.md",
+    ]
+    found = [path for path in candidates if (base / path).exists()]
+    aris_dir = base / ".aris" / "runs"
+    if aris_dir.exists():
+        found.extend(str(path.relative_to(base)).replace("\\", "/") for path in aris_dir.glob("*.json"))
+    return sorted(found)
 
 
 def _find_session_or_404(app: FastAPI, key: str):
