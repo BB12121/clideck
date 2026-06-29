@@ -11,6 +11,7 @@ from agent_console.collectors.ssh import (
     REMOTE_SCREEN_INPUT_PROBE,
     REMOTE_START_SCREEN_PROBE,
     REMOTE_TIMELINE_PROBE,
+    collect_ssh_artifacts,
     collect_ssh_snapshot,
     read_ssh_screen_capture,
     read_ssh_timeline,
@@ -378,6 +379,26 @@ class ConfigAndSshCollectorTests(unittest.TestCase):
         self.assertEqual(args[2], "secret")
         self.assertEqual(args[3], 8)
 
+    def test_start_ssh_screen_session_can_start_safe_codex_without_full_access(self):
+        payload = {"started": True, "screen_session": "rt-safe", "cwd": "/repo", "command": "codex"}
+        with patch(
+            "agent_console.collectors.ssh._run_probe",
+            return_value=SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr=""),
+        ) as run_probe:
+            result, error = start_ssh_screen_session(
+                "user@gpu-a",
+                cwd="/repo",
+                screen_name="rt-safe",
+                initial_prompt="hello",
+                full_access=False,
+            )
+
+        self.assertIsNone(error)
+        self.assertEqual(result["screen_session"], "rt-safe")
+        probe = run_probe.call_args.args[1]
+        self.assertIn('"codex"', probe)
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", probe)
+
     def test_start_screen_probe_waits_for_screen_before_initial_prompt(self):
         self.assertIn("def screen_exists", REMOTE_START_SCREEN_PROBE)
         self.assertIn("def wait_for_screen", REMOTE_START_SCREEN_PROBE)
@@ -478,6 +499,48 @@ class ConfigAndSshCollectorTests(unittest.TestCase):
         self.assertEqual(snapshot.host_id, "gpu-a")
         run_paramiko.assert_called_once()
         args = run_paramiko.call_args.args
+        self.assertEqual(args[0], "user@gpu-a")
+        self.assertEqual(args[2], "secret")
+        self.assertEqual(args[3], 9)
+
+    def test_collect_ssh_artifacts_decodes_small_files_and_reports_skips(self):
+        payload = {
+            "files": [
+                {
+                    "path": "RESEARCH_BRIEF.md",
+                    "size": 11,
+                    "content_b64": "SGVsbG8gd29ybGQ=",
+                }
+            ],
+            "skipped": [
+                {
+                    "path": "checkpoints/model.pt",
+                    "size": 9000000,
+                    "reason": "excluded",
+                }
+            ],
+            "error": None,
+        }
+        with patch(
+            "agent_console.collectors.ssh._run_probe",
+            return_value=SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr=""),
+        ) as run_probe:
+            files, skipped, error = collect_ssh_artifacts(
+                "user@gpu-a",
+                "/repo",
+                ["RESEARCH_BRIEF.md"],
+                ["checkpoints/**"],
+                max_file_bytes=1024,
+                max_total_bytes=2048,
+                password="secret",
+                timeout_seconds=9,
+            )
+
+        self.assertIsNone(error)
+        self.assertEqual(files[0]["path"], "RESEARCH_BRIEF.md")
+        self.assertEqual(files[0]["content"], "Hello world")
+        self.assertEqual(skipped[0]["reason"], "excluded")
+        args = run_probe.call_args.args
         self.assertEqual(args[0], "user@gpu-a")
         self.assertEqual(args[2], "secret")
         self.assertEqual(args[3], 9)

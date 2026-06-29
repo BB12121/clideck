@@ -819,6 +819,74 @@ main()
 """
 
 
+REMOTE_ARTIFACT_COLLECT_PROBE = r"""
+import base64
+import fnmatch
+import glob
+import json
+import os
+
+root = os.path.expanduser(__REMOTE_CWD_JSON__)
+patterns = __PATTERNS_JSON__
+exclude_patterns = __EXCLUDE_PATTERNS_JSON__
+max_file_bytes = __MAX_FILE_BYTES_JSON__
+max_total_bytes = __MAX_TOTAL_BYTES_JSON__
+
+
+def rel(path):
+    return os.path.relpath(path, root).replace(os.sep, "/")
+
+
+def excluded(path):
+    return any(
+        fnmatch.fnmatch(path, pattern) or path.startswith(pattern.rstrip("/") + "/")
+        for pattern in exclude_patterns
+    )
+
+
+def main():
+    if not os.path.isdir(root):
+        print(json.dumps({"files": [], "skipped": [], "error": "remote_cwd does not exist: " + root}))
+        return
+    files = []
+    skipped = []
+    seen = set()
+    total = 0
+    for pattern in patterns:
+        for path in sorted(glob.glob(os.path.join(root, pattern), recursive=True)):
+            if path in seen or not os.path.isfile(path):
+                continue
+            seen.add(path)
+            relative = rel(path)
+            try:
+                size = os.path.getsize(path)
+            except OSError as exc:
+                skipped.append({"path": relative, "size": None, "reason": str(exc)})
+                continue
+            if excluded(relative):
+                skipped.append({"path": relative, "size": size, "reason": "excluded"})
+                continue
+            if size > max_file_bytes:
+                skipped.append({"path": relative, "size": size, "reason": "file_too_large"})
+                continue
+            if total + size > max_total_bytes:
+                skipped.append({"path": relative, "size": size, "reason": "total_limit_exceeded"})
+                continue
+            try:
+                with open(path, "rb") as handle:
+                    content = base64.b64encode(handle.read()).decode("ascii")
+            except OSError as exc:
+                skipped.append({"path": relative, "size": size, "reason": str(exc)})
+                continue
+            total += size
+            files.append({"path": relative, "size": size, "content_b64": content})
+    print(json.dumps({"files": files, "skipped": skipped, "error": None}))
+
+
+main()
+"""
+
+
 REMOTE_START_SCREEN_PROBE = r"""
 import base64
 import json
@@ -1088,10 +1156,11 @@ def start_ssh_screen_session(
     initial_prompt: str | None = DEFAULT_REMOTE_CODEX_START_PROMPT,
     password: str | None = None,
     timeout_seconds: int = 15,
+    full_access: bool = True,
 ) -> tuple[dict[str, Any] | None, str | None]:
     if command not in {"codex"}:
         return None, "unsupported command"
-    remote_command = CODEX_FULL_ACCESS_COMMAND if command == "codex" else command
+    remote_command = CODEX_FULL_ACCESS_COMMAND if full_access else command
     if screen_name and not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", screen_name):
         return None, "screen name may only contain letters, numbers, dot, underscore, and dash"
     probe = (
@@ -1115,6 +1184,52 @@ def start_ssh_screen_session(
     if payload.get("started") is not True:
         return None, _text(payload.get("error"), "remote screen did not start")
     return payload, None
+
+
+def collect_ssh_artifacts(
+    ssh_target: str,
+    remote_cwd: str,
+    patterns: list[str],
+    exclude_patterns: list[str],
+    max_file_bytes: int = 262144,
+    max_total_bytes: int = 1048576,
+    password: str | None = None,
+    timeout_seconds: int = 15,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
+    probe = (
+        REMOTE_ARTIFACT_COLLECT_PROBE.replace("__REMOTE_CWD_JSON__", json.dumps(remote_cwd or "~"))
+        .replace("__PATTERNS_JSON__", json.dumps(patterns))
+        .replace("__EXCLUDE_PATTERNS_JSON__", json.dumps(exclude_patterns))
+        .replace("__MAX_FILE_BYTES_JSON__", json.dumps(max(1, max_file_bytes)))
+        .replace("__MAX_TOTAL_BYTES_JSON__", json.dumps(max(1, max_total_bytes)))
+    )
+    try:
+        result = _run_probe(ssh_target, probe, password, timeout_seconds)
+    except Exception as exc:
+        return [], [], str(exc)
+    if result.returncode != 0:
+        return [], [], (result.stderr or result.stdout or f"ssh exited with code {result.returncode}").strip()
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        return [], [], f"invalid artifact JSON: {exc}"
+    if not isinstance(payload, dict):
+        return [], [], "remote artifact collector returned non-object JSON"
+    files: list[dict[str, Any]] = []
+    for item in payload.get("files", []):
+        if not isinstance(item, dict):
+            continue
+        path = _optional_text(item.get("path"))
+        content_b64 = _optional_text(item.get("content_b64"))
+        if not path or content_b64 is None:
+            continue
+        try:
+            content = base64.b64decode(content_b64).decode("utf-8", errors="replace")
+        except Exception:
+            continue
+        files.append({"path": path, "size": _optional_int(item.get("size")), "content": content})
+    skipped = [item for item in payload.get("skipped", []) if isinstance(item, dict)]
+    return files, skipped, _text(payload.get("error"), None)
 
 
 def _run_probe(ssh_target: str, probe: str, password: str | None, timeout_seconds: int):
