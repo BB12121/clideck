@@ -278,6 +278,9 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertIn("function loadResearchState", html)
         self.assertIn('"/api/research/servers"', html)
         self.assertIn('"/api/research/runs"', html)
+        self.assertIn('id="research-project-chat"', html)
+        self.assertIn("function sendResearchProjectMessage", html)
+        self.assertIn('"/api/research/projects/chat"', html)
 
     def test_mobile_pairing_route_returns_qr_payload_from_loopback(self):
         from agent_console import server

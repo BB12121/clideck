@@ -312,6 +312,21 @@
       font-size: 15px;
     }
 
+    .research-project-header {
+      display: grid;
+      gap: 4px;
+      margin-bottom: 10px;
+    }
+
+    .research-project-title {
+      font-size: 16px;
+      font-weight: 700;
+    }
+
+    .research-operations {
+      margin-top: 14px;
+    }
+
     .research-card {
       border: 1px solid var(--line-soft);
       border-radius: 8px;
@@ -1515,51 +1530,61 @@
         </div>
         <button class="button compact" type="button" data-research-back>Dashboard</button>
       </div>
-      <div class="research-grid">
-        <section class="research-pane">
-          <h3>Research Servers</h3>
-          <div id="research-server-list" class="stack"></div>
-          <div class="form-grid">
-            <input class="field" id="research-server-id" placeholder="server id">
-            <input class="field" id="research-server-label" placeholder="label">
-            <input class="field" id="research-server-ssh" placeholder="user@host:22">
-            <input class="field" id="research-server-password" type="password" placeholder="password saved locally">
-            <input class="field" id="research-server-cwd" placeholder="remote cwd" value="~">
-            <input class="field" id="research-server-tags" placeholder="tags: idea,experiment,4090">
-            <select class="field" id="research-server-permission">
-              <option value="plan_only">plan_only</option>
-              <option value="ask_before_dispatch">ask_before_dispatch</option>
-              <option value="auto_safe_tasks" selected>auto_safe_tasks</option>
-              <option value="manual_follow_up">manual_follow_up</option>
-              <option value="full_auto_within_budget">full_auto_within_budget</option>
-            </select>
-            <input class="field" id="research-server-concurrency" type="number" min="1" value="1">
-          </div>
-          <button class="button" type="button" data-research-save-server>Save Research Server</button>
-        </section>
-        <section class="research-pane">
-          <h3>Run Chat</h3>
-          <div class="form-grid">
-            <input class="field" id="research-run-id" placeholder="run id">
-            <input class="field" id="research-run-title" placeholder="run title">
-            <select class="field" id="research-run-permission">
-              <option value="plan_only">plan_only</option>
-              <option value="ask_before_dispatch" selected>ask_before_dispatch</option>
-              <option value="auto_safe_tasks">auto_safe_tasks</option>
-              <option value="manual_follow_up">manual_follow_up</option>
-              <option value="full_auto_within_budget">full_auto_within_budget</option>
-            </select>
-          </div>
-          <textarea class="field" id="research-run-objective" placeholder="Describe the ARIS research objective"></textarea>
-          <div class="button-row">
-            <button class="button" type="button" data-research-create-run>Create Run</button>
-            <button class="button" type="button" data-research-plan-run>Plan</button>
-            <button class="button" type="button" data-research-summarize>Summarize</button>
-          </div>
-          <div id="research-run-chat" class="chat-transcript"></div>
-          <textarea class="field" id="research-chat-input" placeholder="Ask the orchestrator to update the plan"></textarea>
-          <button class="button" type="button" data-research-send-chat>Send</button>
-        </section>
+      <section id="research-project-chat" class="research-pane">
+        <div id="research-project-header" class="research-project-header"></div>
+        <div id="research-run-chat" class="chat-transcript"></div>
+        <textarea class="field" id="research-project-message" placeholder="Describe where to push this research project next"></textarea>
+        <div class="button-row">
+          <button class="button" type="button" data-research-project-send>Send</button>
+          <button class="button compact" type="button" data-research-operations-toggle>Operations</button>
+        </div>
+      </section>
+      <div id="research-operations" class="research-operations" hidden>
+        <div class="research-grid">
+          <section class="research-pane">
+            <h3>Research Servers</h3>
+            <div id="research-server-list" class="stack"></div>
+            <div class="form-grid">
+              <input class="field" id="research-server-id" placeholder="server id">
+              <input class="field" id="research-server-label" placeholder="label">
+              <input class="field" id="research-server-ssh" placeholder="user@host:22">
+              <input class="field" id="research-server-password" type="password" placeholder="password saved locally">
+              <input class="field" id="research-server-cwd" placeholder="remote cwd" value="~">
+              <input class="field" id="research-server-tags" placeholder="tags: idea,experiment,4090">
+              <select class="field" id="research-server-permission">
+                <option value="plan_only">plan_only</option>
+                <option value="ask_before_dispatch">ask_before_dispatch</option>
+                <option value="auto_safe_tasks" selected>auto_safe_tasks</option>
+                <option value="manual_follow_up">manual_follow_up</option>
+                <option value="full_auto_within_budget">full_auto_within_budget</option>
+              </select>
+              <input class="field" id="research-server-concurrency" type="number" min="1" value="1">
+            </div>
+            <button class="button" type="button" data-research-save-server>Save Research Server</button>
+          </section>
+          <section class="research-pane">
+            <h3>Manual Run Controls</h3>
+            <div class="form-grid">
+              <input class="field" id="research-run-id" placeholder="run id">
+              <input class="field" id="research-run-title" placeholder="run title">
+              <select class="field" id="research-run-permission">
+                <option value="plan_only">plan_only</option>
+                <option value="ask_before_dispatch" selected>ask_before_dispatch</option>
+                <option value="auto_safe_tasks">auto_safe_tasks</option>
+                <option value="manual_follow_up">manual_follow_up</option>
+                <option value="full_auto_within_budget">full_auto_within_budget</option>
+              </select>
+            </div>
+            <textarea class="field" id="research-run-objective" placeholder="Describe the ARIS research objective"></textarea>
+            <div class="button-row">
+              <button class="button" type="button" data-research-create-run>Create Run</button>
+              <button class="button" type="button" data-research-plan-run>Plan</button>
+              <button class="button" type="button" data-research-summarize>Summarize</button>
+            </div>
+            <textarea class="field" id="research-chat-input" placeholder="Ask the orchestrator to update the plan"></textarea>
+            <button class="button" type="button" data-research-send-chat>Send</button>
+          </section>
+        </div>
       </div>
       <section class="research-pane">
         <h3>Plan Preview</h3>
@@ -1683,6 +1708,10 @@
       researchShards: [],
       researchPreview: null,
       researchStatus: "",
+      researchProjectId: "current",
+      researchProjectTitle: "Current workspace research",
+      researchProjectMessage: "",
+      researchOperationsOpen: false,
       researchServerForm: {
         id: "",
         label: "",
@@ -1746,6 +1775,9 @@
       sessionChat: document.getElementById("session-chat"),
       sessionComposer: document.getElementById("session-composer"),
       researchTerminal: document.getElementById("research-terminal"),
+      researchProjectChat: document.getElementById("research-project-chat"),
+      researchProjectMessage: document.getElementById("research-project-message"),
+      researchProjectHeader: document.getElementById("research-project-header"),
       researchServerList: document.getElementById("research-server-list"),
       researchRunChat: document.getElementById("research-run-chat"),
       researchPlanPreview: document.getElementById("research-plan-preview"),
@@ -3199,13 +3231,25 @@
       renderResearchTerminal();
     }
 
+    function renderResearchProjectHeader() {
+      if (!els.researchProjectHeader) return;
+      const activeRun = state.researchActiveRun;
+      els.researchProjectHeader.innerHTML = `
+        <div class="research-project-title">${escapeHtml(state.researchProjectTitle || "Current workspace research")}</div>
+        <div class="muted">${escapeHtml(activeRun ? `Active run: ${activeRun.id}` : "Start by describing the direction you want ARIS to explore.")}</div>
+      `;
+    }
+
     function renderResearchTerminal() {
       if (!els.researchTerminal) return;
       els.researchTerminal.hidden = !state.researchMode || Boolean(state.routeSessionKey);
+      renderResearchProjectHeader();
       renderResearchServers();
       renderResearchRunChat();
       renderResearchPlanPreview();
       renderResearchShards();
+      const operations = document.getElementById("research-operations");
+      if (operations) operations.hidden = !state.researchOperationsOpen;
       if (els.researchStatus) els.researchStatus.textContent = state.researchStatus || "";
     }
 
@@ -3231,7 +3275,7 @@
         ? messages.map((message) =>
             renderChatMessage(message.role === "user" ? "user" : "assistant", message.role || "assistant", message.text || "")
           ).join("")
-        : `<div class="muted">Create a run, then use chat to shape the ARIS research plan.</div>`;
+        : `<div class="muted">Start by describing the direction you want ARIS to explore.</div>`;
     }
 
     function renderResearchPlanPreview() {
@@ -3327,6 +3371,43 @@
         state.researchShards = data.shards || [];
         state.researchPreview = null;
         state.researchStatus = `Created ${data.run.title}`;
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function sendResearchProjectMessage() {
+      const input = els.researchProjectMessage;
+      const message = input ? input.value : "";
+      if (!message.trim()) {
+        state.researchStatus = "Type a research direction first.";
+        renderResearchTerminal();
+        return;
+      }
+      try {
+        const response = await fetch(apiUrl(false, "/api/research/projects/chat"), {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify({
+            project_id: state.researchProjectId || "current",
+            run_id: state.researchActiveRunId || "",
+            title: state.researchProjectTitle || "Current workspace research",
+            message,
+            permission_profile: document.getElementById("research-run-permission").value,
+          }),
+        });
+        const data = await parseResearchJsonResponse(response);
+        if (input) input.value = "";
+        state.researchProjectId = data.project && data.project.id ? data.project.id : "current";
+        state.researchProjectTitle = data.project && data.project.title ? data.project.title : state.researchProjectTitle;
+        state.researchActiveRunId = data.run.id;
+        state.researchActiveRun = data.run;
+        state.researchMessages = data.messages || [];
+        state.researchPreview = data.preview || null;
+        state.researchShards = data.shards || [];
+        state.researchProjectMessage = "";
+        state.researchStatus = "Project plan updated.";
       } catch (error) {
         state.researchStatus = error.message;
       }
@@ -4005,6 +4086,15 @@
           render();
           return;
         }
+        if (event.target.closest("[data-research-project-send]")) {
+          sendResearchProjectMessage();
+          return;
+        }
+        if (event.target.closest("[data-research-operations-toggle]")) {
+          state.researchOperationsOpen = !state.researchOperationsOpen;
+          renderResearchTerminal();
+          return;
+        }
         if (event.target.closest("[data-research-save-server]")) {
           saveResearchServer();
           return;
@@ -4033,6 +4123,12 @@
         const researchCollect = event.target.closest("[data-research-collect]");
         if (researchCollect) {
           collectResearchShard(researchCollect.getAttribute("data-research-collect"));
+        }
+      });
+      els.researchTerminal.addEventListener("input", (event) => {
+        const projectMessage = event.target.closest("#research-project-message");
+        if (projectMessage) {
+          state.researchProjectMessage = projectMessage.value;
         }
       });
     }

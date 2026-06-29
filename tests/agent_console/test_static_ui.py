@@ -29,6 +29,18 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn('"/api/research/servers"', html)
         self.assertIn('"/api/research/runs"', html)
 
+    def test_research_project_chat_is_primary_beta_workflow(self):
+        html = STATIC_HTML.read_text(encoding="utf-8")
+
+        self.assertIn('id="research-project-chat"', html)
+        self.assertIn('id="research-project-message"', html)
+        self.assertIn("Describe where to push this research project next", html)
+        self.assertIn("data-research-project-send", html)
+        self.assertIn("data-research-operations-toggle", html)
+        self.assertIn("function sendResearchProjectMessage", html)
+        self.assertIn("function renderResearchProjectHeader", html)
+        self.assertIn('"/api/research/projects/chat"', html)
+
     def test_non_dialogue_events_are_grouped_in_chat_rendering(self):
         html = STATIC_HTML.read_text(encoding="utf-8")
 
