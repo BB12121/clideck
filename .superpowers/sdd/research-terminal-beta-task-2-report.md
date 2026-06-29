@@ -245,3 +245,44 @@ Result:
 
 - Updated `render_shard_prompt(...)` so it now says the first beta must not create isolated workspaces, while still allowing work inside the existing `remote_cwd`.
 - Extended the prompt contract test with a direct `assertNotIn` on the old `unless the assignment explicitly asks` phrase and a positive assertion for the new no-isolated-workspaces wording.
+
+## Task 2 Review Fix Addendum 4
+
+Addressed the remaining review finding that `build_research_plan_preview(...)` must surface the remote launch command in each shard preview row, and that the preview command must stay on the safe Codex path even when a server record stores a dangerous codex command.
+
+### TDD Evidence
+
+#### RED
+
+Command:
+
+```bash
+python -m unittest tests.agent_console.test_research -v
+```
+
+Observed failure after adding the focused assertion:
+
+- `test_build_plan_preview_assigns_enabled_tagged_servers ... ERROR`
+- `KeyError: 'launch_command'`
+
+This confirmed the preview row did not yet expose a launch command for review.
+
+#### GREEN
+
+Command:
+
+```bash
+python -m unittest tests.agent_console.test_research -v
+```
+
+Result:
+
+- `Ran 19 tests in 0.057s`
+- `OK`
+
+### Code Change
+
+- Added `launch_command` to each shard preview row in `build_research_plan_preview(...)`.
+- Added a small `_preview_launch_command(...)` helper that always renders a safe preview string of the form `cd <remote_cwd> && codex`.
+- Kept the preview independent from any stored dangerous `codex_command`, so `--dangerously-bypass-approvals-and-sandbox` does not appear in the preview surface.
+- Extended the focused preview test to assert the command is present and does not contain the dangerous flag.

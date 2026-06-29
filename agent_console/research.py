@@ -318,6 +318,7 @@ def build_research_plan_preview(
         row = shard.to_dict()
         row["permission"] = decision.to_dict()
         row["server_label"] = server.label if server else None
+        row["launch_command"] = _preview_launch_command(server)
         row["match_reason"] = _match_reason(server, spec["tags"]) if server else "no enabled server"
         shards.append(row)
 
@@ -403,6 +404,13 @@ def _match_reason(server: ResearchServer | None, tags: list[str]) -> str:
         return "no enabled server"
     matched = sorted(set(tag.lower() for tag in server.tags).intersection(tag.lower() for tag in tags))
     return "matched tags: " + ", ".join(matched) if matched else "first enabled server"
+
+
+def _preview_launch_command(server: ResearchServer | None) -> str | None:
+    if server is None:
+        return None
+    remote_cwd = server.remote_cwd.strip() if isinstance(server.remote_cwd, str) and server.remote_cwd.strip() else "~"
+    return f"cd {remote_cwd} && codex"
 
 
 def load_research_servers(path: Path | None = None) -> list[ResearchServer]:

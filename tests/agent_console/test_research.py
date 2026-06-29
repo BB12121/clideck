@@ -278,6 +278,8 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(len(preview["shards"]), 3)
         self.assertEqual(preview["shards"][0]["server_id"], "cpu-a")
         self.assertEqual(preview["shards"][2]["server_id"], "gpu-a")
+        self.assertEqual(preview["shards"][0]["launch_command"], "cd /cpu && codex")
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", preview["shards"][2]["launch_command"])
         self.assertIn("RESEARCH_BRIEF.md", preview["aris_inventory"])
         self.assertIn("requires_approval", preview["shards"][2]["permission"])
 
