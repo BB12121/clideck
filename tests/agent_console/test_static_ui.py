@@ -78,6 +78,7 @@ class StaticUiTests(unittest.TestCase):
         html = STATIC_HTML.read_text(encoding="utf-8")
 
         self.assertIn('id="open-mobile-pairing"', html)
+        self.assertIn("Mobile QR", html)
         self.assertIn('id="mobile-pairing-panel"', html)
         self.assertIn('id="mobile-pairing-qr"', html)
         self.assertIn('aria-label="Mobile pairing QR"', html)

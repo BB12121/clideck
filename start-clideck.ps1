@@ -26,6 +26,10 @@ if ($Help -or ($RemainingArgs -contains "--help")) {
     exit 0
 }
 
+if ($Lan) {
+    $HostName = "0.0.0.0"
+}
+
 if ($RemainingArgs.Count -gt 0) {
     throw "Unknown argument(s): $($RemainingArgs -join ' ')"
 }
@@ -173,6 +177,7 @@ if ($MobileLanMode) {
     if (-not [string]::IsNullOrWhiteSpace($ResolvedMobileToken)) {
         Write-Host "Mobile token: $ResolvedMobileToken"
         Write-Host "Keep this token private. Restart with -MobileToken auto to rotate it."
+        Write-Host "Open Mobile QR inside the CliDeck window to pair the Android app."
     }
     elseif ($UnsafeNoMobileToken) {
         Write-Host "WARNING: Mobile token auth is disabled for development."

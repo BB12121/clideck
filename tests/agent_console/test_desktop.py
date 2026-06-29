@@ -52,6 +52,11 @@ class DesktopLauncherTests(unittest.TestCase):
         server_class.assert_called_once()
         thread_class.assert_called_once()
 
+    def test_server_target_uses_loopback_url_for_lan_bind_host(self):
+        target = desktop.ServerTarget(host="0.0.0.0", port=7878)
+
+        self.assertEqual(target.app_url, "http://127.0.0.1:7878/agent-console/")
+
     def test_main_reuses_existing_preferred_service(self):
         opened_urls = []
 

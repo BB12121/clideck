@@ -273,6 +273,50 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertIn('data-screen-action="acceptForSession"', html)
         self.assertIn("Manual keys", html)
 
+    def test_mobile_pairing_route_returns_qr_payload_from_loopback(self):
+        from agent_console import server
+
+        with patch.dict(
+            server.os.environ,
+            {
+                "CLIDECK_MOBILE_TOKEN": "secret-token",
+                "CLIDECK_SERVER_HOST": "0.0.0.0",
+                "CLIDECK_SERVER_PORT": "7878",
+                "CLIDECK_SERVER_NAME": "Desk",
+            },
+            clear=False,
+        ), patch("agent_console.mobile.lan_ip_candidates", return_value=["192.168.1.20"]):
+            response = TestClient(server.create_app(), client=("127.0.0.1", 12345)).get("/api/mobile/pairing")
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["host"], "192.168.1.20")
+        self.assertEqual(data["port"], 7878)
+        self.assertEqual(data["token_preview"], "secr...oken")
+        self.assertEqual(data["name"], "Desk")
+        self.assertIn("clideck://pair?", data["uri"])
+        self.assertTrue(data["qr_svg"].startswith("data:image/svg+xml;base64,"))
+
+    def test_non_loopback_mobile_api_requires_token(self):
+        from agent_console import server
+
+        with patch.dict(
+            server.os.environ,
+            {
+                "CLIDECK_MOBILE_TOKEN": "secret-token",
+                "CLIDECK_SERVER_HOST": "0.0.0.0",
+                "CLIDECK_SERVER_PORT": "7878",
+            },
+            clear=False,
+        ):
+            client = TestClient(server.create_app(), client=("192.168.1.42", 12345))
+            unauthorized = client.get("/api/mobile/ping")
+            authorized = client.get("/api/mobile/ping", headers={"Authorization": "Bearer secret-token"})
+
+        self.assertEqual(unauthorized.status_code, 401)
+        self.assertEqual(authorized.status_code, 200)
+        self.assertTrue(authorized.json()["ok"])
+
     def test_session_page_serves_spa_html(self):
         from agent_console import server
 

@@ -25,6 +25,10 @@ if ($Help -or ($RemainingArgs -contains "--help")) {
     exit 0
 }
 
+if ($Lan) {
+    $HostName = "0.0.0.0"
+}
+
 if ($RemainingArgs.Count -gt 0) {
     throw "Unknown argument(s): $($RemainingArgs -join ' ')"
 }
