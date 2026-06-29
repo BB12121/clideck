@@ -26,6 +26,23 @@ SHARD_STATUSES = {"draft", "queued", "dispatching", "running", "waiting", "compl
 ARTIFACT_STATUSES = {"not_collected", "collected", "partial", "failed"}
 RISK_LEVELS = {"low", "medium", "high"}
 ACTIVE_SHARD_STATUSES = {"dispatching", "running", "waiting", "collecting"}
+DEFAULT_ARTIFACT_PATTERNS = [
+    "RESEARCH_BRIEF.md",
+    "idea-stage/IDEA_REPORT.md",
+    "idea-stage/IDEA_CANDIDATES.md",
+    "refine-logs/FINAL_PROPOSAL.md",
+    "refine-logs/EXPERIMENT_PLAN.md",
+    "refine-logs/EXPERIMENT_TRACKER.md",
+    "refine-logs/EXPERIMENT_RESULTS.md",
+    "EXPERIMENT_LOG.md",
+    "NARRATIVE_REPORT.md",
+    "review-stage/AUTO_REVIEW.md",
+    ".aris/runs/*.json",
+    "research-wiki/query_pack.md",
+    "results/**/*.json",
+    "results/**/*.csv",
+    "figures/**/*.json",
+]
 
 
 def now_iso() -> str:
@@ -178,6 +195,210 @@ class ResearchShard:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass
+class PermissionDecision:
+    effective_profile: str
+    allowed_to_dispatch: bool
+    requires_approval: bool
+    hard_confirmations: list[str] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def effective_permission(
+    run_profile: str,
+    server_ceiling: str,
+    risk: str,
+    server: ResearchServer | None = None,
+    launch_full_access: bool = False,
+) -> PermissionDecision:
+    run_profile = _permission_profile(run_profile, "run_profile")
+    server_ceiling = _permission_profile(server_ceiling, "server_ceiling")
+    risk = _choice(risk, RISK_LEVELS, "risk")
+    effective_index = min(PERMISSION_PROFILES.index(run_profile), PERMISSION_PROFILES.index(server_ceiling))
+    effective = PERMISSION_PROFILES[effective_index]
+
+    allowed = effective != "plan_only"
+    requires = effective in {"ask_before_dispatch", "manual_follow_up"}
+    hard_confirmations: list[str] = []
+    reasons: list[str] = []
+
+    if not allowed:
+        reasons.append("permission profile is plan_only")
+    if effective == "auto_safe_tasks" and risk in {"medium", "high"}:
+        requires = True
+        reasons.append("risk exceeds auto_safe_tasks")
+    if risk == "high":
+        requires = True
+        hard_confirmations.append("high_risk_gpu_or_cost")
+    if launch_full_access:
+        if server is None or not server.allow_full_access_codex:
+            allowed = False
+            requires = True
+            hard_confirmations.append("full_access_codex_not_allowed_by_server")
+        else:
+            requires = True
+            hard_confirmations.append("full_access_codex")
+
+    return PermissionDecision(
+        effective_profile=effective,
+        allowed_to_dispatch=allowed,
+        requires_approval=requires,
+        hard_confirmations=hard_confirmations,
+        reasons=reasons,
+    )
+
+
+def build_research_plan_preview(
+    run: ResearchRun,
+    servers: list[ResearchServer],
+    aris_inventory: list[str] | None = None,
+) -> dict[str, Any]:
+    enabled = [server for server in servers if server.enabled]
+    specs = [
+        {
+            "slug": "idea",
+            "title": "Idea discovery and literature lens",
+            "phase": "idea_discovery",
+            "risk": "low",
+            "tags": ["idea", "cheap"],
+            "artifacts": ["RESEARCH_BRIEF.md", "idea-stage/IDEA_REPORT.md", "idea-stage/IDEA_CANDIDATES.md"],
+            "assignment": "Use ARIS idea discovery, research-lit, and novelty-check to map promising directions.",
+        },
+        {
+            "slug": "refine",
+            "title": "Research refinement and experiment plan",
+            "phase": "research_refine",
+            "risk": "medium",
+            "tags": ["idea", "experiment"],
+            "artifacts": ["refine-logs/FINAL_PROPOSAL.md", "refine-logs/EXPERIMENT_PLAN.md"],
+            "assignment": "Use ARIS research-refine and experiment-plan to turn the strongest direction into a testable plan.",
+        },
+        {
+            "slug": "experiment",
+            "title": "Small experiment bridge smoke run",
+            "phase": "experiment_bridge",
+            "risk": "high",
+            "tags": ["experiment", "gpu", "a100", "4090"],
+            "artifacts": ["refine-logs/EXPERIMENT_TRACKER.md", "refine-logs/EXPERIMENT_RESULTS.md", "EXPERIMENT_LOG.md"],
+            "assignment": "Use ARIS experiment-bridge or experiment-queue for a small, bounded smoke experiment.",
+        },
+    ][: run.budget.max_shards]
+
+    shards: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    for spec in specs:
+        server = _select_server(enabled, spec["tags"])
+        if server is None:
+            warnings.append(f"no enabled server available for {spec['phase']}")
+        launch_full_access = bool(server and server.codex_command == "codex --dangerously-bypass-approvals-and-sandbox")
+        decision = effective_permission(
+            run.permission_profile,
+            server.permission_ceiling if server else "plan_only",
+            spec["risk"],
+            server,
+            launch_full_access=launch_full_access,
+        )
+        shard = ResearchShard(
+            id=f"shard-{spec['slug']}",
+            run_id=run.id,
+            title=spec["title"],
+            phase=spec["phase"],
+            risk=spec["risk"],
+            server_id=server.id if server else None,
+            remote_cwd=server.remote_cwd if server else None,
+            expected_artifacts=list(spec["artifacts"]),
+            permission_profile=decision.effective_profile,
+            hard_confirmations=list(decision.hard_confirmations),
+        )
+        shard.prompt = render_shard_prompt(run, shard, assignment=spec["assignment"])
+        row = shard.to_dict()
+        row["permission"] = decision.to_dict()
+        row["server_label"] = server.label if server else None
+        row["match_reason"] = _match_reason(server, spec["tags"]) if server else "no enabled server"
+        shards.append(row)
+
+    return {
+        "run": run.to_dict(),
+        "aris_inventory": sorted(aris_inventory or []),
+        "shards": shards,
+        "warnings": warnings,
+    }
+
+
+def render_shard_prompt(run: ResearchRun, shard: ResearchShard, assignment: str | None = None) -> str:
+    artifacts = "\n".join(f"- {path}" for path in shard.expected_artifacts) or "- Standard ARIS artifacts from the assigned workflow"
+    task = assignment or shard.title
+    return (
+        f"You are shard {shard.id} for Research Run {run.id}.\n\n"
+        f"Objective:\n{run.objective}\n\n"
+        f"Assignment:\n{task}\n\n"
+        "Use ARIS as the main workflow system. Prefer the named skills and workflows implied by this phase.\n\n"
+        f"Phase:\n{shard.phase}\n\n"
+        f"Remote working directory:\n{shard.remote_cwd or '~'}\n\n"
+        f"Permission constraints:\n{shard.permission_profile or run.permission_profile}\n\n"
+        f"Expected artifacts:\n{artifacts}\n\n"
+        "When done, write or update the expected artifacts, then report a concise handoff:\n"
+        "- completed work\n"
+        "- artifact paths\n"
+        "- blockers\n"
+        "- proposed next shards, if any\n\n"
+        "Do not claim final scientific acceptance without the relevant ARIS review, result-to-claim, or deterministic verification gate."
+    )
+
+
+def append_research_message(run_id: str, role: str, text: str, runs_dir: Path | None = None) -> dict[str, Any]:
+    if role not in {"user", "assistant", "system"}:
+        raise ValueError("role must be user, assistant, or system")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("text must be a non-empty string")
+    row = {"created_at": now_iso(), "role": role, "text": text}
+    path = _conversation_path(run_id, runs_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, sort_keys=True) + "\n")
+    return row
+
+
+def load_research_messages(run_id: str, runs_dir: Path | None = None) -> list[dict[str, Any]]:
+    path = _conversation_path(run_id, runs_dir)
+    rows: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(row, dict) and isinstance(row.get("role"), str) and isinstance(row.get("text"), str):
+                    rows.append(row)
+    except OSError:
+        return []
+    return rows
+
+
+def _conversation_path(run_id: str, runs_dir: Path | None) -> Path:
+    return (runs_dir or RUNS_DIR) / slugify(run_id, "run") / "conversation.jsonl"
+
+
+def _select_server(servers: list[ResearchServer], tags: list[str]) -> ResearchServer | None:
+    lowered = [tag.lower() for tag in tags]
+    for server in servers:
+        server_tags = {tag.lower() for tag in server.tags}
+        if server_tags.intersection(lowered):
+            return server
+    return servers[0] if servers else None
+
+
+def _match_reason(server: ResearchServer | None, tags: list[str]) -> str:
+    if server is None:
+        return "no enabled server"
+    matched = sorted(set(tag.lower() for tag in server.tags).intersection(tag.lower() for tag in tags))
+    return "matched tags: " + ", ".join(matched) if matched else "first enabled server"
 
 
 def load_research_servers(path: Path | None = None) -> list[ResearchServer]:

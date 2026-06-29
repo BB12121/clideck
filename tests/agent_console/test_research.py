@@ -184,6 +184,127 @@ class ResearchModelPersistenceTests(unittest.TestCase):
 
         self.assertIn("permission_profile", str(ctx.exception))
 
+    def test_effective_permission_uses_stricter_server_ceiling(self):
+        from agent_console.research import effective_permission
+
+        server = ResearchServer(
+            id="gpu-a",
+            label="GPU A",
+            ssh="alice@gpu-a",
+            remote_cwd="/repo",
+            permission_ceiling="ask_before_dispatch",
+        )
+
+        decision = effective_permission("full_auto_within_budget", server.permission_ceiling, "low", server)
+
+        self.assertEqual(decision.effective_profile, "ask_before_dispatch")
+        self.assertTrue(decision.allowed_to_dispatch)
+        self.assertTrue(decision.requires_approval)
+
+    def test_plan_only_blocks_dispatch(self):
+        from agent_console.research import effective_permission
+
+        decision = effective_permission("plan_only", "full_auto_within_budget", "low")
+
+        self.assertEqual(decision.effective_profile, "plan_only")
+        self.assertFalse(decision.allowed_to_dispatch)
+        self.assertIn("permission profile is plan_only", decision.reasons)
+
+    def test_high_risk_gpu_shard_requires_hard_confirmation(self):
+        from agent_console.research import effective_permission
+
+        decision = effective_permission("full_auto_within_budget", "full_auto_within_budget", "high")
+
+        self.assertTrue(decision.allowed_to_dispatch)
+        self.assertTrue(decision.requires_approval)
+        self.assertIn("high_risk_gpu_or_cost", decision.hard_confirmations)
+
+    def test_full_access_requires_server_allow_flag(self):
+        from agent_console.research import effective_permission
+
+        server = ResearchServer(
+            id="gpu-a",
+            label="GPU A",
+            ssh="alice@gpu-a",
+            remote_cwd="/repo",
+            allow_full_access_codex=False,
+        )
+
+        decision = effective_permission(
+            "full_auto_within_budget",
+            "full_auto_within_budget",
+            "low",
+            server,
+            launch_full_access=True,
+        )
+
+        self.assertFalse(decision.allowed_to_dispatch)
+        self.assertIn("full_access_codex_not_allowed_by_server", decision.hard_confirmations)
+
+    def test_build_plan_preview_assigns_enabled_tagged_servers(self):
+        from agent_console.research import build_research_plan_preview
+
+        run = ResearchRun(
+            id="rt-test",
+            title="ARIS compression",
+            objective="Use ARIS to explore ideas, refine one, and run a small experiment.",
+            permission_profile="auto_safe_tasks",
+            budget=ResearchBudget(max_shards=3),
+        )
+        servers = [
+            ResearchServer(id="cpu-a", label="CPU A", ssh="cpu", remote_cwd="/cpu", tags=["idea"]),
+            ResearchServer(
+                id="gpu-a",
+                label="GPU A",
+                ssh="gpu",
+                remote_cwd="/gpu",
+                tags=["experiment"],
+                permission_ceiling="ask_before_dispatch",
+            ),
+        ]
+
+        preview = build_research_plan_preview(run, servers, ["RESEARCH_BRIEF.md"])
+
+        self.assertEqual(preview["run"]["id"], "rt-test")
+        self.assertEqual(len(preview["shards"]), 3)
+        self.assertEqual(preview["shards"][0]["server_id"], "cpu-a")
+        self.assertEqual(preview["shards"][2]["server_id"], "gpu-a")
+        self.assertIn("RESEARCH_BRIEF.md", preview["aris_inventory"])
+        self.assertIn("requires_approval", preview["shards"][2]["permission"])
+
+    def test_render_shard_prompt_contains_aris_contract(self):
+        from agent_console.research import render_shard_prompt
+
+        run = ResearchRun(id="rt-test", title="Test", objective="Explore a method")
+        shard = ResearchShard(
+            id="shard-idea",
+            run_id="rt-test",
+            title="Idea discovery",
+            phase="idea_discovery",
+            remote_cwd="/repo",
+            expected_artifacts=["idea-stage/IDEA_REPORT.md"],
+        )
+
+        prompt = render_shard_prompt(run, shard)
+
+        self.assertIn("You are shard shard-idea for Research Run rt-test.", prompt)
+        self.assertIn("Use ARIS as the main workflow system.", prompt)
+        self.assertIn("idea-stage/IDEA_REPORT.md", prompt)
+        self.assertIn("Do not claim final scientific acceptance", prompt)
+
+    def test_research_conversation_jsonl_round_trip(self):
+        from agent_console.research import append_research_message, load_research_messages
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            append_research_message("rt-test", "user", "Explore this direction", root)
+            append_research_message("rt-test", "assistant", "I drafted a preview", root)
+
+            messages = load_research_messages("rt-test", root)
+
+        self.assertEqual([row["role"] for row in messages], ["user", "assistant"])
+        self.assertEqual(messages[0]["text"], "Explore this direction")
+
 
 if __name__ == "__main__":
     unittest.main()
