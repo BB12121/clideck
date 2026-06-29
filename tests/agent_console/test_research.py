@@ -201,6 +201,15 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertTrue(decision.allowed_to_dispatch)
         self.assertTrue(decision.requires_approval)
 
+    def test_manual_follow_up_allows_initial_dispatch_at_low_risk(self):
+        from agent_console.research import effective_permission
+
+        decision = effective_permission("manual_follow_up", "manual_follow_up", "low")
+
+        self.assertEqual(decision.effective_profile, "manual_follow_up")
+        self.assertTrue(decision.allowed_to_dispatch)
+        self.assertFalse(decision.requires_approval)
+
     def test_plan_only_blocks_dispatch(self):
         from agent_console.research import effective_permission
 

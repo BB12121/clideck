@@ -223,7 +223,7 @@ def effective_permission(
     effective = PERMISSION_PROFILES[effective_index]
 
     allowed = effective != "plan_only"
-    requires = effective in {"ask_before_dispatch", "manual_follow_up"}
+    requires = effective == "ask_before_dispatch"
     hard_confirmations: list[str] = []
     reasons: list[str] = []
 
