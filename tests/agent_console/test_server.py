@@ -272,6 +272,12 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertIn("Remote approval requested", html)
         self.assertIn('data-screen-action="acceptForSession"', html)
         self.assertIn("Manual keys", html)
+        self.assertIn('id="research-tab"', html)
+        self.assertIn("Research Terminal Beta", html)
+        self.assertIn('id="research-terminal"', html)
+        self.assertIn("function loadResearchState", html)
+        self.assertIn('"/api/research/servers"', html)
+        self.assertIn('"/api/research/runs"', html)
 
     def test_mobile_pairing_route_returns_qr_payload_from_loopback(self):
         from agent_console import server

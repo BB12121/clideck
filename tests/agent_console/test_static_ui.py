@@ -6,6 +6,29 @@ STATIC_HTML = Path(__file__).resolve().parents[2] / "agent_console" / "static" /
 
 
 class StaticUiTests(unittest.TestCase):
+    def test_research_terminal_beta_entry_and_controls_exist(self):
+        html = STATIC_HTML.read_text(encoding="utf-8")
+
+        self.assertIn('id="research-tab"', html)
+        self.assertIn("Research Terminal Beta", html)
+        self.assertIn('id="research-terminal"', html)
+        self.assertIn('id="research-server-list"', html)
+        self.assertIn('id="research-run-chat"', html)
+        self.assertIn('id="research-plan-preview"', html)
+        self.assertIn('id="research-shard-table"', html)
+        self.assertIn("function loadResearchState", html)
+        self.assertIn("function parseResearchJsonResponse", html)
+        self.assertIn("function renderResearchTerminal", html)
+        self.assertIn("function saveResearchServer", html)
+        self.assertIn("function createResearchRun", html)
+        self.assertIn("function sendResearchChat", html)
+        self.assertIn("function planResearchRun", html)
+        self.assertIn("function dispatchResearchShard", html)
+        self.assertIn("function collectResearchShard", html)
+        self.assertIn("function summarizeResearchRun", html)
+        self.assertIn('"/api/research/servers"', html)
+        self.assertIn('"/api/research/runs"', html)
+
     def test_non_dialogue_events_are_grouped_in_chat_rendering(self):
         html = STATIC_HTML.read_text(encoding="utf-8")
 

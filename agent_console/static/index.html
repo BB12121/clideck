@@ -245,6 +245,112 @@
       background: #211715;
     }
 
+    .panel {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--panel);
+      padding: 14px;
+    }
+
+    .panel-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .panel-head h2 {
+      margin: 0;
+      font-size: 18px;
+      line-height: 1.25;
+    }
+
+    .muted {
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+
+    .button-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 8px;
+    }
+
+    .button-row .button {
+      margin-left: 0;
+    }
+
+    .research-grid {
+      display: grid;
+      grid-template-columns: minmax(280px, 0.9fr) minmax(360px, 1.1fr);
+      gap: 16px;
+      align-items: start;
+    }
+
+    .research-pane {
+      border: 1px solid var(--line-soft);
+      border-radius: 8px;
+      padding: 14px;
+      background: #151515;
+      min-width: 0;
+      margin-bottom: 14px;
+    }
+
+    .research-pane h3 {
+      margin: 0 0 10px;
+      font-size: 15px;
+    }
+
+    .research-card {
+      border: 1px solid var(--line-soft);
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 8px;
+      background: #181818;
+      overflow-wrap: anywhere;
+    }
+
+    .research-table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+      font-size: 13px;
+    }
+
+    .research-table th,
+    .research-table td {
+      border-bottom: 1px solid var(--line-soft);
+      padding: 8px;
+      text-align: left;
+      vertical-align: top;
+      overflow-wrap: anywhere;
+    }
+
+    .terminal-capture {
+      max-height: 180px;
+      overflow: auto;
+      border: 1px solid var(--line-soft);
+      border-radius: 6px;
+      background: #101010;
+      padding: 8px;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+    }
+
     .completion-popup {
       position: fixed;
       right: 18px;
@@ -1178,6 +1284,10 @@
     }
 
     @media (max-width: 900px) {
+      .research-grid {
+        grid-template-columns: 1fr;
+      }
+
       .counts {
         grid-template-columns: repeat(3, minmax(0, 1fr));
       }
@@ -1245,7 +1355,8 @@
       .topbar,
       .host-head,
       .controls,
-      .add-grid {
+      .add-grid,
+      .form-grid {
         grid-template-columns: 1fr;
       }
 
@@ -1313,6 +1424,7 @@
         </label>
         <button class="button compact" id="test-notify" type="button">Test</button>
         <button class="button" id="open-mobile-pairing" type="button">Mobile QR</button>
+        <button class="button" id="research-tab" type="button">Research Terminal Beta</button>
         <button class="button" id="toggle-add" type="button">Servers</button>
         <button class="button" id="refresh" type="button">Refresh</button>
       </div>
@@ -1395,6 +1507,70 @@
     </section>
 
     <section id="message" class="state">Loading snapshot...</section>
+    <section id="research-terminal" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>Research Terminal Beta</h2>
+          <p class="muted">ARIS-style multi-server research orchestration.</p>
+        </div>
+        <button class="button compact" type="button" data-research-back>Dashboard</button>
+      </div>
+      <div class="research-grid">
+        <section class="research-pane">
+          <h3>Research Servers</h3>
+          <div id="research-server-list" class="stack"></div>
+          <div class="form-grid">
+            <input class="field" id="research-server-id" placeholder="server id">
+            <input class="field" id="research-server-label" placeholder="label">
+            <input class="field" id="research-server-ssh" placeholder="user@host:22">
+            <input class="field" id="research-server-password" type="password" placeholder="password saved locally">
+            <input class="field" id="research-server-cwd" placeholder="remote cwd" value="~">
+            <input class="field" id="research-server-tags" placeholder="tags: idea,experiment,4090">
+            <select class="field" id="research-server-permission">
+              <option value="plan_only">plan_only</option>
+              <option value="ask_before_dispatch">ask_before_dispatch</option>
+              <option value="auto_safe_tasks" selected>auto_safe_tasks</option>
+              <option value="manual_follow_up">manual_follow_up</option>
+              <option value="full_auto_within_budget">full_auto_within_budget</option>
+            </select>
+            <input class="field" id="research-server-concurrency" type="number" min="1" value="1">
+          </div>
+          <button class="button" type="button" data-research-save-server>Save Research Server</button>
+        </section>
+        <section class="research-pane">
+          <h3>Run Chat</h3>
+          <div class="form-grid">
+            <input class="field" id="research-run-id" placeholder="run id">
+            <input class="field" id="research-run-title" placeholder="run title">
+            <select class="field" id="research-run-permission">
+              <option value="plan_only">plan_only</option>
+              <option value="ask_before_dispatch" selected>ask_before_dispatch</option>
+              <option value="auto_safe_tasks">auto_safe_tasks</option>
+              <option value="manual_follow_up">manual_follow_up</option>
+              <option value="full_auto_within_budget">full_auto_within_budget</option>
+            </select>
+          </div>
+          <textarea class="field" id="research-run-objective" placeholder="Describe the ARIS research objective"></textarea>
+          <div class="button-row">
+            <button class="button" type="button" data-research-create-run>Create Run</button>
+            <button class="button" type="button" data-research-plan-run>Plan</button>
+            <button class="button" type="button" data-research-summarize>Summarize</button>
+          </div>
+          <div id="research-run-chat" class="chat-transcript"></div>
+          <textarea class="field" id="research-chat-input" placeholder="Ask the orchestrator to update the plan"></textarea>
+          <button class="button" type="button" data-research-send-chat>Send</button>
+        </section>
+      </div>
+      <section class="research-pane">
+        <h3>Plan Preview</h3>
+        <div id="research-plan-preview"></div>
+      </section>
+      <section class="research-pane">
+        <h3>Shards</h3>
+        <div id="research-shard-table"></div>
+      </section>
+      <div id="research-status" class="screen-status"></div>
+    </section>
     <section id="hosts" aria-label="Hosts"></section>
     <section id="session-page" class="session-page" aria-label="Session conversation">
       <div class="session-head" id="session-head"></div>
@@ -1498,6 +1674,26 @@
       completionPopupTimer: null,
       mobilePairingOpen: false,
       mobilePairingLoading: false,
+      researchMode: false,
+      researchServers: [],
+      researchRuns: [],
+      researchActiveRunId: "",
+      researchActiveRun: null,
+      researchMessages: [],
+      researchShards: [],
+      researchPreview: null,
+      researchStatus: "",
+      researchServerForm: {
+        id: "",
+        label: "",
+        ssh: "",
+        password: "",
+        remote_cwd: "~",
+        tags: "",
+        permission_ceiling: "auto_safe_tasks",
+        max_concurrent_shards: 1,
+        enabled: true
+      },
     };
 
     const els = {
@@ -1519,6 +1715,7 @@
       notifyCompleted: document.getElementById("notify-completed"),
       testNotify: document.getElementById("test-notify"),
       openMobilePairing: document.getElementById("open-mobile-pairing"),
+      researchTab: document.getElementById("research-tab"),
       toggleAdd: document.getElementById("toggle-add"),
       addPanel: document.getElementById("add-panel"),
       hostList: document.getElementById("host-list"),
@@ -1548,6 +1745,12 @@
       sessionHead: document.getElementById("session-head"),
       sessionChat: document.getElementById("session-chat"),
       sessionComposer: document.getElementById("session-composer"),
+      researchTerminal: document.getElementById("research-terminal"),
+      researchServerList: document.getElementById("research-server-list"),
+      researchRunChat: document.getElementById("research-run-chat"),
+      researchPlanPreview: document.getElementById("research-plan-preview"),
+      researchShardTable: document.getElementById("research-shard-table"),
+      researchStatus: document.getElementById("research-status"),
     };
 
     function appBasePath() {
@@ -2885,20 +3088,22 @@
     function render() {
       const hosts = visibleHosts();
       const onSessionPage = Boolean(state.routeSessionKey);
+      const onResearchPage = state.researchMode && !onSessionPage;
       document.body.classList.toggle("session-route", onSessionPage);
       els.topbar.hidden = onSessionPage;
-      els.counts.hidden = onSessionPage;
-      els.controls.hidden = onSessionPage;
-      els.newSessionPanel.hidden = onSessionPage;
-      els.hosts.hidden = onSessionPage;
-      els.addPanel.hidden = onSessionPage;
+      els.counts.hidden = onSessionPage || onResearchPage;
+      els.controls.hidden = onSessionPage || onResearchPage;
+      els.newSessionPanel.hidden = onSessionPage || onResearchPage;
+      els.hosts.hidden = onSessionPage || onResearchPage;
+      els.addPanel.hidden = onSessionPage || onResearchPage;
       renderCounts();
       renderAddPanel();
       renderMessage(hosts);
-      if (onSessionPage && !state.error) els.message.hidden = true;
+      if ((onSessionPage || onResearchPage) && !state.error) els.message.hidden = true;
       renderNewSession();
       renderHosts(hosts);
       renderSessionPage();
+      renderResearchTerminal();
       els.refresh.disabled = state.loading || state.refreshing;
       els.refresh.textContent = state.loading ? "Refreshing" : "Refresh";
       els.updated.textContent = state.loadedAt ? `Updated ${state.loadedAt.toLocaleTimeString()}` : "Not loaded";
@@ -2963,6 +3168,259 @@
         state.refreshing = false;
         render();
       }
+    }
+
+    async function parseResearchJsonResponse(response) {
+      if (!response.ok) {
+        const detail = await response.json().catch(() => ({}));
+        throw new Error(detail.detail || `Research request failed with HTTP ${response.status}`);
+      }
+      return response.json();
+    }
+
+    async function loadResearchState() {
+      try {
+        const [serversResponse, runsResponse] = await Promise.all([
+          fetch(apiUrl(false, "/api/research/servers"), { headers: { "Accept": "application/json" } }),
+          fetch(apiUrl(false, "/api/research/runs"), { headers: { "Accept": "application/json" } }),
+        ]);
+        const serversData = await parseResearchJsonResponse(serversResponse);
+        const runsData = await parseResearchJsonResponse(runsResponse);
+        state.researchServers = Array.isArray(serversData.servers) ? serversData.servers : [];
+        state.researchRuns = Array.isArray(runsData.runs) ? runsData.runs : [];
+        if (!state.researchActiveRunId && state.researchRuns.length) {
+          state.researchActiveRunId = state.researchRuns[state.researchRuns.length - 1].id || "";
+          state.researchActiveRun = state.researchRuns[state.researchRuns.length - 1];
+        }
+        state.researchStatus = "";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    function renderResearchTerminal() {
+      if (!els.researchTerminal) return;
+      els.researchTerminal.hidden = !state.researchMode || Boolean(state.routeSessionKey);
+      renderResearchServers();
+      renderResearchRunChat();
+      renderResearchPlanPreview();
+      renderResearchShards();
+      if (els.researchStatus) els.researchStatus.textContent = state.researchStatus || "";
+    }
+
+    function renderResearchServers() {
+      if (!els.researchServerList) return;
+      if (!state.researchServers.length) {
+        els.researchServerList.innerHTML = `<div class="muted">No research servers configured.</div>`;
+        return;
+      }
+      els.researchServerList.innerHTML = state.researchServers.map((server) => `
+        <div class="research-card">
+          <strong>${escapeHtml(server.label || server.id)}</strong>
+          <div class="muted">${escapeHtml(server.ssh || "")}</div>
+          <div class="screen-status">${escapeHtml(server.remote_cwd || "~")} | ${escapeHtml(server.permission_ceiling || "")}</div>
+        </div>
+      `).join("");
+    }
+
+    function renderResearchRunChat() {
+      if (!els.researchRunChat) return;
+      const messages = state.researchMessages || [];
+      els.researchRunChat.innerHTML = messages.length
+        ? messages.map((message) =>
+            renderChatMessage(message.role === "user" ? "user" : "assistant", message.role || "assistant", message.text || "")
+          ).join("")
+        : `<div class="muted">Create a run, then use chat to shape the ARIS research plan.</div>`;
+    }
+
+    function renderResearchPlanPreview() {
+      if (!els.researchPlanPreview) return;
+      const shards = state.researchPreview && Array.isArray(state.researchPreview.shards) ? state.researchPreview.shards : [];
+      if (!shards.length) {
+        els.researchPlanPreview.innerHTML = `<div class="muted">No plan preview yet.</div>`;
+        return;
+      }
+      els.researchPlanPreview.innerHTML = shards.map((shard) => `
+        <div class="research-card">
+          <strong>${escapeHtml(shard.title || shard.id)}</strong>
+          <div class="muted">${escapeHtml(shard.phase || "")} | ${escapeHtml(shard.server_label || shard.server_id || "unassigned")}</div>
+          <div class="screen-status">${escapeHtml((shard.permission && shard.permission.effective_profile) || shard.permission_profile || "")}${shard.permission && shard.permission.requires_approval ? " | requires approval" : ""}</div>
+          <pre class="terminal-capture">${escapeHtml(shard.prompt || "")}</pre>
+        </div>
+      `).join("");
+    }
+
+    function renderResearchShards() {
+      if (!els.researchShardTable) return;
+      const shards = state.researchShards || [];
+      if (!shards.length) {
+        els.researchShardTable.innerHTML = `<div class="muted">No persisted shards yet.</div>`;
+        return;
+      }
+      els.researchShardTable.innerHTML = `
+        <table class="research-table">
+          <thead><tr><th>Shard</th><th>Phase</th><th>Server</th><th>Status</th><th>Artifacts</th><th>Actions</th></tr></thead>
+          <tbody>
+            ${shards.map((shard) => `
+              <tr>
+                <td data-label="Shard">${escapeHtml(shard.title || shard.id)}</td>
+                <td data-label="Phase">${escapeHtml(shard.phase || "")}</td>
+                <td data-label="Server">${escapeHtml(shard.server_id || "")}</td>
+                <td data-label="Status">${escapeHtml(shard.status || "")}</td>
+                <td data-label="Artifacts">${escapeHtml(shard.artifact_status || "")}</td>
+                <td data-label="Actions">
+                  <button class="button compact" type="button" data-research-dispatch="${escapeHtml(shard.id)}">Dispatch</button>
+                  <button class="button compact" type="button" data-research-collect="${escapeHtml(shard.id)}">Collect</button>
+                </td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      `;
+    }
+
+    async function saveResearchServer() {
+      try {
+        const payload = {
+          id: document.getElementById("research-server-id").value,
+          label: document.getElementById("research-server-label").value,
+          ssh: document.getElementById("research-server-ssh").value,
+          password: document.getElementById("research-server-password").value,
+          remote_cwd: document.getElementById("research-server-cwd").value || "~",
+          tags: document.getElementById("research-server-tags").value,
+          permission_ceiling: document.getElementById("research-server-permission").value,
+          max_concurrent_shards: Number(document.getElementById("research-server-concurrency").value || 1),
+          enabled: true,
+        };
+        const response = await fetch(apiUrl(false, "/api/research/servers"), {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchServers = data.servers || [];
+        state.researchStatus = `Saved ${data.server.label || data.server.id}`;
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function createResearchRun() {
+      try {
+        const payload = {
+          id: document.getElementById("research-run-id").value,
+          title: document.getElementById("research-run-title").value,
+          objective: document.getElementById("research-run-objective").value,
+          permission_profile: document.getElementById("research-run-permission").value,
+        };
+        const response = await fetch(apiUrl(false, "/api/research/runs"), {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchActiveRunId = data.run.id;
+        state.researchActiveRun = data.run;
+        state.researchMessages = data.messages || [];
+        state.researchShards = data.shards || [];
+        state.researchPreview = null;
+        state.researchStatus = `Created ${data.run.title}`;
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function sendResearchChat() {
+      if (!state.researchActiveRunId) {
+        state.researchStatus = "Create a research run before sending chat.";
+        renderResearchTerminal();
+        return;
+      }
+      const input = document.getElementById("research-chat-input");
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/runs/${encodeURIComponent(state.researchActiveRunId)}/chat`), {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify({ text: input.value }),
+        });
+        const data = await parseResearchJsonResponse(response);
+        input.value = "";
+        state.researchMessages = data.messages || [];
+        state.researchPreview = data.preview || null;
+        state.researchStatus = "Plan preview updated.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function planResearchRun() {
+      if (!state.researchActiveRunId) {
+        state.researchStatus = "Create a research run before planning.";
+        renderResearchTerminal();
+        return;
+      }
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/runs/${encodeURIComponent(state.researchActiveRunId)}/plan`), { method: "POST" });
+        const data = await parseResearchJsonResponse(response);
+        state.researchActiveRun = data.run;
+        state.researchPreview = data.preview || null;
+        state.researchShards = data.shards || [];
+        state.researchStatus = "Research shards planned.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function dispatchResearchShard(shardId) {
+      if (!state.researchActiveRunId) return;
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/runs/${encodeURIComponent(state.researchActiveRunId)}/shards/${encodeURIComponent(shardId)}/dispatch`), {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify({ approved: true }),
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchShards = state.researchShards.map((shard) => shard.id === shardId ? data.shard : shard);
+        state.researchStatus = data.queued ? "Shard queued." : "Shard dispatched.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function collectResearchShard(shardId) {
+      if (!state.researchActiveRunId) return;
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/runs/${encodeURIComponent(state.researchActiveRunId)}/shards/${encodeURIComponent(shardId)}/collect`), { method: "POST" });
+        const data = await parseResearchJsonResponse(response);
+        state.researchShards = state.researchShards.map((shard) => shard.id === shardId ? data.shard : shard);
+        state.researchStatus = "Artifact collection finished.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function summarizeResearchRun() {
+      if (!state.researchActiveRunId) {
+        state.researchStatus = "Create a research run before summarizing.";
+        renderResearchTerminal();
+        return;
+      }
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/runs/${encodeURIComponent(state.researchActiveRunId)}/summarize`), { method: "POST" });
+        const data = await parseResearchJsonResponse(response);
+        state.researchActiveRun = data.run;
+        state.researchStatus = "Summary written to research-runs.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
     }
 
     async function loadCandidates() {
@@ -3529,6 +3987,54 @@
         state.screenAssigning = "";
         render();
       }
+    }
+
+    if (els.researchTab) {
+      els.researchTab.addEventListener("click", async () => {
+        state.researchMode = true;
+        state.addOpen = false;
+        await loadResearchState();
+        render();
+      });
+    }
+
+    if (els.researchTerminal) {
+      els.researchTerminal.addEventListener("click", (event) => {
+        if (event.target.closest("[data-research-back]")) {
+          state.researchMode = false;
+          render();
+          return;
+        }
+        if (event.target.closest("[data-research-save-server]")) {
+          saveResearchServer();
+          return;
+        }
+        if (event.target.closest("[data-research-create-run]")) {
+          createResearchRun();
+          return;
+        }
+        if (event.target.closest("[data-research-send-chat]")) {
+          sendResearchChat();
+          return;
+        }
+        if (event.target.closest("[data-research-plan-run]")) {
+          planResearchRun();
+          return;
+        }
+        if (event.target.closest("[data-research-summarize]")) {
+          summarizeResearchRun();
+          return;
+        }
+        const researchDispatch = event.target.closest("[data-research-dispatch]");
+        if (researchDispatch) {
+          dispatchResearchShard(researchDispatch.getAttribute("data-research-dispatch"));
+          return;
+        }
+        const researchCollect = event.target.closest("[data-research-collect]");
+        if (researchCollect) {
+          collectResearchShard(researchCollect.getAttribute("data-research-collect"));
+        }
+      });
     }
 
     els.query.addEventListener("input", (event) => {
