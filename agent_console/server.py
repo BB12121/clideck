@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import json
 import os
 import platform
@@ -77,13 +78,19 @@ def collect_host(host: HostConfig) -> HostSnapshot:
 
 
 def collect_all_hosts_once() -> list[HostSnapshot]:
-    snapshots: list[HostSnapshot] = []
-    for host in load_hosts():
+    hosts = load_hosts()
+    if not hosts:
+        return []
+
+    def collect_one(host: HostConfig) -> HostSnapshot:
         try:
-            snapshots.append(collect_host(host))
+            return collect_host(host)
         except Exception as exc:
-            snapshots.append(_error_snapshot(host, exc))
-    return snapshots
+            return _error_snapshot(host, exc)
+
+    max_workers = min(len(hosts), 8)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="clideck-host") as executor:
+        return list(executor.map(collect_one, hosts))
 
 
 def refresh_snapshots(app: FastAPI) -> list[HostSnapshot]:

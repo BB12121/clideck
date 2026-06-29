@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 import subprocess
 from typing import Any
@@ -1138,6 +1139,7 @@ def _run_probe_paramiko(ssh_target: str, probe: str, password: str, timeout_seco
     except ModuleNotFoundError as exc:  # pragma: no cover - dependency is declared
         raise RuntimeError("password SSH requires paramiko to be installed") from exc
 
+    logging.getLogger("paramiko.transport").setLevel(logging.CRITICAL)
     username, hostname, port = _parse_ssh_target(ssh_target)
     client = paramiko.SSHClient()
     client.load_system_host_keys()

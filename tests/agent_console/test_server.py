@@ -1,4 +1,5 @@
 import json
+import threading
 import tempfile
 import unittest
 from pathlib import Path
@@ -1593,6 +1594,35 @@ class AgentConsoleServerTests(unittest.TestCase):
 
         load.assert_called_once_with()
         collect.assert_called_once_with(host)
+
+    def test_collect_all_hosts_once_collects_configured_hosts_concurrently(self):
+        from agent_console import server
+
+        hosts = [
+            HostConfig(id="gpu-a", label="GPU A", type="ssh", ssh="user@gpu-a"),
+            HostConfig(id="gpu-b", label="GPU B", type="ssh", ssh="user@gpu-b"),
+        ]
+        started: set[str] = set()
+        lock = threading.Lock()
+        both_started = threading.Event()
+
+        def collect(host: HostConfig) -> HostSnapshot:
+            with lock:
+                started.add(host.id)
+                if len(started) == len(hosts):
+                    both_started.set()
+            if not both_started.wait(timeout=1):
+                raise AssertionError("host collection did not run concurrently")
+            return HostSnapshot(host_id=host.id, host_label=host.label, collected_at_ms=123)
+
+        with (
+            patch.object(server, "load_hosts", return_value=hosts),
+            patch.object(server, "collect_host", side_effect=collect),
+        ):
+            snapshots = server.collect_all_hosts_once()
+
+        self.assertEqual([snapshot.host_id for snapshot in snapshots], ["gpu-a", "gpu-b"])
+        self.assertEqual([snapshot.errors for snapshot in snapshots], [[], []])
 
     def test_snapshot_isolates_malformed_host_errors(self):
         from agent_console import server
