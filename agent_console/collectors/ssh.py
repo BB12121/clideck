@@ -228,6 +228,8 @@ TERMINAL_STATUSES = {
     "turn_aborted": ("completed", "medium"),
 }
 
+TERMINAL_ATTACH_STATUSES = {"completed", "waiting", "stale"}
+
 PERMISSION_WAIT_EVENT = "permission_request"
 CODEX_FULL_ACCESS_COMMAND = "codex --dangerously-bypass-approvals-and-sandbox"
 
@@ -617,8 +619,9 @@ def attach_screen_sessions(sessions):
             evidence = matched.setdefault("evidence", [])
             if "screen" not in evidence:
                 evidence.append("screen")
-            matched["status"] = "running"
-            matched["confidence"] = "high"
+            if matched.get("status") not in TERMINAL_ATTACH_STATUSES:
+                matched["status"] = "running"
+                matched["confidence"] = "high"
         matched["pid"] = matched.get("pid") or agent.get("pid")
         matched["ppid"] = matched.get("ppid") or agent.get("ppid")
         matched["tty"] = matched.get("tty") or agent.get("tty")

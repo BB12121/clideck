@@ -26,6 +26,11 @@ class ServerTarget:
     def app_url(self) -> str:
         return f"http://{self.host}:{self.port}/agent-console/"
 
+    @property
+    def window_url(self) -> str:
+        host = "127.0.0.1" if self.host == "0.0.0.0" else self.host
+        return f"http://{host}:{self.port}/agent-console/"
+
 
 def is_port_available(host: str, port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -64,7 +69,7 @@ def wait_until_ready(url: str, timeout_seconds: int = READY_TIMEOUT_SECONDS) -> 
 
 
 def run_server(target: ServerTarget) -> tuple[uvicorn.Server | None, threading.Thread | None]:
-    if is_ready(target.app_url):
+    if is_ready(target.window_url):
         return None, None
 
     config = uvicorn.Config(
@@ -117,14 +122,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     preferred_target = ServerTarget(host=args.host, port=args.port)
     target = preferred_target
-    if not is_ready(preferred_target.app_url):
+    if not is_ready(preferred_target.window_url):
         target = ServerTarget(host=args.host, port=choose_port(args.host, args.port))
 
     server, thread = run_server(target)
     try:
-        if not wait_until_ready(target.app_url):
-            raise RuntimeError(f"CliDeck did not become ready at {target.app_url}")
-        open_window(target.app_url)
+        if not wait_until_ready(target.window_url):
+            raise RuntimeError(f"CliDeck did not become ready at {target.window_url}")
+        open_window(target.window_url)
     finally:
         stop_server(server, thread)
 

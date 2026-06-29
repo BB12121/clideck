@@ -51,6 +51,7 @@ def _session_from_state(
     transcript_mtime_ms = _mtime_ms(transcript_path)
     if not alive and not transcript_mtime_ms:
         return None
+    activity = _transcript_activity(transcript_path)
     status = _status(data, alive, pid)
     evidence = ["claude_session_state"]
     if transcript_path and transcript_path.exists():
@@ -79,6 +80,10 @@ def _session_from_state(
         project_name=_project_name(cwd),
         pid=pid,
         tty=tty,
+        last_event=activity.get("last_event"),
+        last_prompt=activity.get("last_prompt"),
+        last_response=activity.get("last_response"),
+        model=activity.get("model"),
         transcript_path=str(transcript_path) if transcript_path else None,
         transcript_mtime_ms=transcript_mtime_ms,
         resume_command=_render_resume_command(cwd, session_id),
@@ -160,6 +165,95 @@ def _mtime_ms(path: Path | None) -> int | None:
         return int(path.stat().st_mtime * 1000)
     except OSError:
         return None
+
+
+def _transcript_activity(path: Path | None) -> dict[str, str | None]:
+    activity: dict[str, str | None] = {
+        "last_event": None,
+        "last_prompt": None,
+        "last_response": None,
+        "model": None,
+    }
+    if path is None or not path.exists():
+        return activity
+    try:
+        rows = _iter_jsonl(path)
+    except OSError:
+        return activity
+
+    for row in rows:
+        row_type = row.get("type")
+        message = row.get("message")
+        message = message if isinstance(message, dict) else {}
+        model = _first_text(message, "model")
+        if model:
+            activity["model"] = model
+        if row_type == "user":
+            text = _message_text(message)
+            if text:
+                activity["last_prompt"] = text
+                activity["last_event"] = "user"
+        elif row_type == "assistant":
+            text = _message_text(message)
+            if text:
+                activity["last_response"] = text
+                activity["last_event"] = "assistant"
+            tool_name = _last_tool_name(message)
+            if tool_name:
+                activity["last_event"] = f"tool_use:{tool_name}"
+    return activity
+
+
+def _iter_jsonl(path: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
+    return rows
+
+
+def _message_text(message: dict[str, Any]) -> str | None:
+    return _content_text(message.get("content"))
+
+
+def _content_text(value: Any) -> str | None:
+    if isinstance(value, str):
+        text = value.strip()
+        return text or None
+    if isinstance(value, list):
+        parts = [
+            text
+            for item in value
+            if (text := _content_text(item))
+        ]
+        return "\n".join(parts) if parts else None
+    if isinstance(value, dict):
+        if value.get("type") in {"thinking", "tool_use", "tool_result"}:
+            return None
+        for key in ("text", "content"):
+            text = _content_text(value.get(key))
+            if text:
+                return text
+    return None
+
+
+def _last_tool_name(message: dict[str, Any]) -> str | None:
+    content = message.get("content")
+    if not isinstance(content, list):
+        return None
+    tool_name = None
+    for item in content:
+        if isinstance(item, dict) and item.get("type") == "tool_use":
+            tool_name = _first_text(item, "name") or tool_name
+    return tool_name
 
 
 def _project_name(cwd: str | None) -> str | None:

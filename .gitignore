@@ -6,6 +6,7 @@ __pycache__/
 *.output
 .DS_Store
 .worktrees/
+.superpowers/
 
 # generated demo data + public mirror clone
 fixtures/demo-home/
@@ -14,3 +15,10 @@ fixtures/demo-home/
 # local agent console runtime config/state
 agent-console.toml
 agent-console-state.json
+
+# mobile app generated files
+mobile/node_modules/
+mobile/dist/
+mobile/android/.gradle/
+mobile/android/app/build/
+mobile/android/build/
