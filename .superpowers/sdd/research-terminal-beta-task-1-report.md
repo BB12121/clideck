@@ -57,3 +57,51 @@ Result: `OK` with 8 tests passing.
 
 Only the targeted research test module was run for this task.
 
+---
+
+## Review Fix Follow-Up
+
+This pass addressed the reviewer findings around persistence safety and shard ownership.
+
+### RED
+
+Command:
+
+```bash
+python -m unittest tests.agent_console.test_research -v
+```
+
+Observed failures before the fix:
+
+```text
+test_load_research_state_raises_on_malformed_json ... FAIL
+test_save_research_shards_rejects_mismatched_run_id ... FAIL
+AssertionError: JSONDecodeError not raised
+AssertionError: ValueError not raised
+```
+
+These failures confirmed the two regression gaps:
+
+- malformed JSON was still being treated as empty state
+- `save_research_shards()` accepted shards whose `run_id` did not match the target bucket
+
+### GREEN
+
+Command:
+
+```bash
+python -m unittest tests.agent_console.test_research -v
+```
+
+Result:
+
+```text
+Ran 10 tests in 0.033s
+OK
+```
+
+### Fix Summary
+
+- Changed JSON state loading to treat missing files as empty defaults while letting malformed JSON raise `json.JSONDecodeError`.
+- Added shard ownership validation so `save_research_shards(run_id, shards, ...)` raises `ValueError` when any shard belongs to a different run.
+- Added focused regression tests for both behaviors.

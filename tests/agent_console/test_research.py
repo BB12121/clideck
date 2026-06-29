@@ -138,6 +138,27 @@ class ResearchModelPersistenceTests(unittest.TestCase):
 
         self.assertEqual([server.id for server in remaining], ["gpu-b"])
 
+    def test_load_research_state_raises_on_malformed_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            path.write_text("{not valid json", encoding="utf-8")
+
+            with self.assertRaises(json.JSONDecodeError):
+                load_research_runs(path)
+
+    def test_save_research_shards_rejects_mismatched_run_id(self):
+        shard = ResearchShard(
+            id="shard-1",
+            run_id="run-a",
+            title="Bad shard",
+            phase="dispatch",
+        )
+
+        with self.assertRaises(ValueError) as ctx:
+            save_research_shards("run-b", [shard])
+
+        self.assertIn("run_id", str(ctx.exception))
+
     def test_research_server_to_host_config_is_transient_and_action_enabled(self):
         server = ResearchServer(
             id="gpu-a",

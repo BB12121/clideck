@@ -181,7 +181,7 @@ class ResearchShard:
 
 
 def load_research_servers(path: Path | None = None) -> list[ResearchServer]:
-    data = _read_json(path or SERVERS_FILE, default=[])
+    data = _read_json(path or SERVERS_FILE, default=[], allow_missing=True)
     rows = data if isinstance(data, list) else []
     return [ResearchServer.from_dict(row) for row in rows if isinstance(row, dict)]
 
@@ -205,7 +205,7 @@ def delete_research_server(server_id: str, path: Path | None = None) -> list[Res
 
 
 def load_research_state(path: Path | None = None) -> dict[str, Any]:
-    data = _read_json(path or STATE_FILE, default={})
+    data = _read_json(path or STATE_FILE, default={}, allow_missing=True)
     return data if isinstance(data, dict) else {}
 
 
@@ -241,6 +241,9 @@ def save_research_shards(run_id: str, shards: list[ResearchShard], path: Path | 
     state = load_research_state(target)
     state.setdefault("runs", [run.to_dict() for run in load_research_runs(target)])
     all_shards = state.setdefault("shards", {})
+    for shard in shards:
+        if shard.run_id != run_id:
+            raise ValueError(f"shard {shard.id} belongs to run_id {shard.run_id}, expected {run_id}")
     saved = [ResearchShard.from_dict(replace(shard, updated_at=now_iso()).to_dict()) for shard in shards]
     all_shards[run_id] = [shard.to_dict() for shard in saved]
     write_research_state(state, target)
@@ -317,11 +320,13 @@ def research_server_to_host_config(server: ResearchServer) -> HostConfig:
     )
 
 
-def _read_json(path: Path, default: Any) -> Any:
+def _read_json(path: Path, default: Any, allow_missing: bool = False) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return default
+    except FileNotFoundError:
+        if allow_missing:
+            return default
+        raise
 
 
 def _write_json(path: Path, data: Any) -> None:
