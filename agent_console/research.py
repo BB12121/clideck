@@ -43,6 +43,18 @@ DEFAULT_ARTIFACT_PATTERNS = [
     "results/**/*.csv",
     "figures/**/*.json",
 ]
+DEFAULT_EXCLUDE_PATTERNS = [
+    "data/**",
+    "datasets/**",
+    "checkpoints/**",
+    "*.pt",
+    "*.pth",
+    "*.ckpt",
+    "*.safetensors",
+    "wandb/**",
+    ".git/**",
+    ".aris/traces/**",
+]
 
 
 def now_iso() -> str:
@@ -356,6 +368,85 @@ def render_shard_prompt(run: ResearchRun, shard: ResearchShard, assignment: str 
     )
 
 
+def research_screen_name(run_id: str, shard_id: str) -> str:
+    return slugify(f"rt-{run_id}-{shard_id}", "rt-screen")
+
+
+def active_shard_count(server_id: str, shards: list[ResearchShard]) -> int:
+    return sum(1 for shard in shards if shard.server_id == server_id and shard.status in ACTIVE_SHARD_STATUSES)
+
+
+def write_collected_artifacts(
+    run_id: str,
+    shard_id: str,
+    files: list[dict[str, Any]],
+    skipped: list[dict[str, Any]],
+    runs_dir: Path | None = None,
+) -> dict[str, Any]:
+    root = (runs_dir or RUNS_DIR) / slugify(run_id, "run") / "shards" / slugify(shard_id, "shard")
+    artifacts_dir = root / "artifacts"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    manifest_files: list[dict[str, Any]] = []
+    for item in files:
+        relative = _safe_relative_artifact_path(_required_text(item.get("path"), "artifact.path"))
+        target = artifacts_dir / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(_text(item.get("content"), ""), encoding="utf-8")
+        manifest_files.append({"path": relative.as_posix(), "size": item.get("size")})
+    manifest = {
+        "collected_at": now_iso(),
+        "files": manifest_files,
+        "skipped": skipped,
+        "collected_count": len(manifest_files),
+        "skipped_count": len(skipped),
+    }
+    (root / "artifact-manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+    return manifest
+
+
+def generate_research_summary(run: ResearchRun, shards: list[ResearchShard], runs_dir: Path | None = None) -> str:
+    lines = [
+        f"# Research Run Summary: {run.title}",
+        "",
+        f"- Run id: {run.id}",
+        f"- Status: {run.status}",
+        f"- Objective: {run.objective}",
+        "",
+        "## Shards",
+        "",
+    ]
+    if not shards:
+        lines.append("- No shards have been planned.")
+    for shard in shards:
+        lines.extend(
+            [
+                f"- {shard.id}: {shard.title}",
+                f"  - Phase: {shard.phase}",
+                f"  - Status: {shard.status}",
+                f"  - Server: {shard.server_id or 'unassigned'}",
+                f"  - Artifacts: {shard.artifact_status}",
+            ]
+        )
+        if shard.expected_artifacts:
+            lines.append("  - Expected: " + ", ".join(shard.expected_artifacts))
+        if shard.last_error:
+            lines.append(f"  - Last error: {shard.last_error}")
+    lines.extend(
+        [
+            "",
+            "## Scientific Verdict",
+            "",
+            "This summary is operational. Final claims must come from ARIS review, result-to-claim, or deterministic verification gates.",
+            "",
+        ]
+    )
+    summary = "\n".join(lines)
+    target = (runs_dir or RUNS_DIR) / slugify(run.id, "run") / "summary" / "RESEARCH_RUN_SUMMARY.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(summary, encoding="utf-8")
+    return summary
+
+
 def append_research_message(run_id: str, role: str, text: str, runs_dir: Path | None = None) -> dict[str, Any]:
     if role not in {"user", "assistant", "system"}:
         raise ValueError("role must be user, assistant, or system")
@@ -565,6 +656,13 @@ def _read_json(path: Path, default: Any, allow_missing: bool = False) -> Any:
 def _write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def _safe_relative_artifact_path(value: str) -> Path:
+    path = Path(value.replace("\\", "/"))
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError("artifact path must be relative and stay inside artifact root")
+    return path
 
 
 def _required_text(value: Any, field: str) -> str:

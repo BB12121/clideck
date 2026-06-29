@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from agent_console.app_server import AppServerResult, CodexAppServerClient
 from agent_console.collectors.local import collect_local_snapshot
 from agent_console.collectors.ssh import (
+    collect_ssh_artifacts,
     collect_ssh_snapshot,
     read_ssh_screen_capture,
     read_ssh_timeline,
@@ -39,21 +40,30 @@ from agent_console.mobile import (
 )
 from agent_console.models import CollectorError, HostSnapshot, now_ms
 from agent_console.research import (
+    DEFAULT_ARTIFACT_PATTERNS,
+    DEFAULT_EXCLUDE_PATTERNS,
     ResearchRun,
     ResearchShard,
     append_research_message,
+    active_shard_count,
     build_research_plan_preview,
     delete_research_server,
+    effective_permission,
+    generate_research_summary,
     import_research_server_from_host,
     load_research_messages,
     load_research_runs,
     load_research_servers,
     load_research_shards,
+    render_shard_prompt,
     research_run_from_payload,
+    research_screen_name,
     research_server_from_payload,
+    research_server_to_host_config,
     save_research_run,
     save_research_server,
     save_research_shards,
+    write_collected_artifacts,
 )
 
 
@@ -588,6 +598,81 @@ def create_app() -> FastAPI:
             "preview": preview,
             "shards": [shard.to_dict() for shard in saved_shards],
         }
+
+    @app.post("/api/research/runs/{run_id}/dispatch")
+    def api_research_dispatch(run_id: str, payload: dict[str, Any] = Body(default={})) -> dict:
+        run = _research_run_or_404(app, run_id)
+        shards = load_research_shards(run.id, _research_state_path(app))
+        results = [_dispatch_research_shard(app, run, shard.id, payload) for shard in shards]
+        saved_run = save_research_run(replace(run, status="running"), _research_state_path(app))
+        return {
+            "run": saved_run.to_dict(),
+            "results": results,
+            "shards": [shard.to_dict() for shard in load_research_shards(run.id, _research_state_path(app))],
+        }
+
+    @app.post("/api/research/runs/{run_id}/shards/{shard_id}/dispatch")
+    def api_research_shard_dispatch(run_id: str, shard_id: str, payload: dict[str, Any] = Body(default={})) -> dict:
+        run = _research_run_or_404(app, run_id)
+        return _dispatch_research_shard(app, run, shard_id, payload)
+
+    @app.get("/api/research/runs/{run_id}/snapshot")
+    def api_research_snapshot(run_id: str) -> dict:
+        run = _research_run_or_404(app, run_id)
+        snapshots = []
+        for research_server in load_research_servers(_research_servers_path(app)):
+            if not research_server.enabled:
+                continue
+            host = research_server_to_host_config(research_server)
+            snapshots.append(
+                collect_ssh_snapshot(
+                    host.id,
+                    host.label,
+                    host.ssh,
+                    password=host.password,
+                    timeout_seconds=host.command_timeout_seconds,
+                ).to_dict()
+            )
+        return {
+            "run": run.to_dict(),
+            "hosts": snapshots,
+            "shards": [shard.to_dict() for shard in load_research_shards(run.id, _research_state_path(app))],
+        }
+
+    @app.post("/api/research/runs/{run_id}/shards/{shard_id}/collect")
+    def api_research_collect(run_id: str, shard_id: str) -> dict:
+        run = _research_run_or_404(app, run_id)
+        shards = load_research_shards(run.id, _research_state_path(app))
+        shard = _research_shard_or_404(shards, shard_id)
+        research_server = _research_server_by_id(app, shard.server_id or "")
+        if research_server is None:
+            raise HTTPException(status_code=409, detail="research shard has no available server")
+        files, skipped, error = collect_ssh_artifacts(
+            research_server.ssh,
+            shard.remote_cwd or research_server.remote_cwd,
+            DEFAULT_ARTIFACT_PATTERNS,
+            DEFAULT_EXCLUDE_PATTERNS,
+            password=research_server.password,
+            timeout_seconds=research_server.command_timeout_seconds,
+        )
+        manifest = write_collected_artifacts(run.id, shard.id, files, skipped, _research_runs_dir(app))
+        status = "collected" if files and not error else "partial" if files else "failed"
+        updated = replace(
+            shard,
+            artifact_status=status,
+            status="collected" if status == "collected" else shard.status,
+            last_error=error,
+        )
+        _replace_research_shard(run.id, shards, updated, app)
+        return {"run": run.to_dict(), "shard": updated.to_dict(), "manifest": manifest, "error": error}
+
+    @app.post("/api/research/runs/{run_id}/summarize")
+    def api_research_summarize(run_id: str) -> dict:
+        run = _research_run_or_404(app, run_id)
+        shards = load_research_shards(run.id, _research_state_path(app))
+        summary = generate_research_summary(run, shards, _research_runs_dir(app))
+        saved_run = save_research_run(replace(run, status="summarized"), _research_state_path(app))
+        return {"run": saved_run.to_dict(), "summary": summary}
 
     @app.get("/api/search")
     def api_search(q: str = "") -> dict:
@@ -1300,6 +1385,71 @@ def _research_run_or_404(app: FastAPI, run_id: str) -> ResearchRun:
         if run.id == run_id:
             return run
     raise HTTPException(status_code=404, detail="research run not found")
+
+
+def _research_shard_or_404(shards: list[ResearchShard], shard_id: str) -> ResearchShard:
+    for shard in shards:
+        if shard.id == shard_id:
+            return shard
+    raise HTTPException(status_code=404, detail="research shard not found")
+
+
+def _replace_research_shard(run_id: str, shards: list[ResearchShard], updated: ResearchShard, app: FastAPI) -> list[ResearchShard]:
+    next_shards = [updated if shard.id == updated.id else shard for shard in shards]
+    return save_research_shards(run_id, next_shards, _research_state_path(app))
+
+
+def _dispatch_research_shard(app: FastAPI, run: ResearchRun, shard_id: str, payload: dict[str, Any]) -> dict:
+    shards = load_research_shards(run.id, _research_state_path(app))
+    shard = _research_shard_or_404(shards, shard_id)
+    research_server = _research_server_by_id(app, shard.server_id or "")
+    if research_server is None or not research_server.enabled:
+        updated = replace(shard, status="queued", last_error="research server is unavailable")
+        _replace_research_shard(run.id, shards, updated, app)
+        return {"shard": updated.to_dict(), "queued": True}
+    launch_full_access = research_server.codex_command == "codex --dangerously-bypass-approvals-and-sandbox"
+    decision = effective_permission(
+        run.permission_profile,
+        research_server.permission_ceiling,
+        shard.risk,
+        research_server,
+        launch_full_access=launch_full_access,
+    )
+    approved = bool(payload.get("approved"))
+    if decision.requires_approval and not approved:
+        raise HTTPException(status_code=403, detail="research shard requires approval before dispatch")
+    if not decision.allowed_to_dispatch:
+        raise HTTPException(status_code=403, detail="research shard is blocked by permission policy")
+    if active_shard_count(research_server.id, shards) >= research_server.max_concurrent_shards:
+        updated = replace(shard, status="queued", last_error=None)
+        _replace_research_shard(run.id, shards, updated, app)
+        return {"shard": updated.to_dict(), "queued": True}
+    prompt = shard.prompt or render_shard_prompt(run, shard)
+    screen_name = research_screen_name(run.id, shard.id)
+    result, error = start_ssh_screen_session(
+        research_server.ssh,
+        cwd=shard.remote_cwd or research_server.remote_cwd,
+        screen_name=screen_name,
+        command="codex",
+        initial_prompt=prompt,
+        password=research_server.password,
+        timeout_seconds=research_server.command_timeout_seconds,
+        full_access=launch_full_access,
+    )
+    if error:
+        updated = replace(shard, status="failed", last_error=error)
+        _replace_research_shard(run.id, shards, updated, app)
+        raise HTTPException(status_code=502, detail=error)
+    updated = replace(
+        shard,
+        status="running",
+        screen_session=str(result.get("screen_session") or screen_name),
+        remote_cwd=str(result.get("cwd") or shard.remote_cwd or research_server.remote_cwd),
+        prompt=prompt,
+        last_error=None,
+    )
+    _replace_research_shard(run.id, shards, updated, app)
+    return {"shard": updated.to_dict(), "screen": result, "queued": False}
 
 
 def _aris_inventory(root: Path | None = None) -> list[str]:

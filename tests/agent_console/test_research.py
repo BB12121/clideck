@@ -359,6 +359,54 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual([row["role"] for row in messages], ["user", "assistant"])
         self.assertEqual(messages[0]["text"], "Explore this direction")
 
+    def test_write_collected_artifacts_preserves_relative_paths_and_manifest(self):
+        from agent_console.research import write_collected_artifacts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = write_collected_artifacts(
+                "rt-test",
+                "shard-idea",
+                [{"path": "idea-stage/IDEA_REPORT.md", "size": 5, "content": "hello"}],
+                [{"path": "checkpoints/model.pt", "size": 10, "reason": "excluded"}],
+                Path(tmp),
+            )
+            artifact = Path(tmp) / "rt-test" / "shards" / "shard-idea" / "artifacts" / "idea-stage" / "IDEA_REPORT.md"
+            manifest = Path(tmp) / "rt-test" / "shards" / "shard-idea" / "artifact-manifest.json"
+
+            manifest_data = json.loads(manifest.read_text(encoding="utf-8"))
+            artifact_exists = artifact.exists()
+            artifact_text = artifact.read_text(encoding="utf-8")
+
+        self.assertTrue(artifact_exists)
+        self.assertEqual(artifact_text, "hello")
+        self.assertEqual(result["collected_count"], 1)
+        self.assertEqual(manifest_data["skipped"][0]["reason"], "excluded")
+
+    def test_generate_research_summary_lists_shards_and_artifacts(self):
+        from agent_console.research import generate_research_summary
+
+        run = ResearchRun(id="rt-test", title="Test", objective="Explore")
+        shards = [
+            ResearchShard(
+                id="shard-idea",
+                run_id="rt-test",
+                title="Idea",
+                phase="idea_discovery",
+                status="collected",
+                server_id="gpu-a",
+                artifact_status="collected",
+                expected_artifacts=["idea-stage/IDEA_REPORT.md"],
+            )
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = generate_research_summary(run, shards, Path(tmp))
+            path = Path(tmp) / "rt-test" / "summary" / "RESEARCH_RUN_SUMMARY.md"
+            summary_exists = path.exists()
+
+        self.assertIn("# Research Run Summary: Test", summary)
+        self.assertIn("shard-idea", summary)
+        self.assertTrue(summary_exists)
+
 
 if __name__ == "__main__":
     unittest.main()

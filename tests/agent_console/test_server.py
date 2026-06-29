@@ -448,6 +448,151 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(detail.json()["run"]["status"], "planned")
         self.assertEqual(len(detail.json()["shards"]), 3)
 
+    def test_research_dispatch_starts_safe_screen_and_records_session(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={
+                    "id": "gpu-a",
+                    "label": "GPU A",
+                    "ssh": "alice@gpu-a",
+                    "remote_cwd": "/repo",
+                    "tags": ["idea", "experiment"],
+                },
+            )
+            client.post(
+                "/api/research/runs",
+                json={
+                    "id": "rt-test",
+                    "title": "Test",
+                    "objective": "Explore",
+                    "permission_profile": "full_auto_within_budget",
+                },
+            )
+            client.post("/api/research/runs/rt-test/plan")
+            started = {"started": True, "screen_session": "rt-rt-test-shard-idea", "cwd": "/repo", "command": "codex"}
+            with patch.object(server, "start_ssh_screen_session", return_value=(started, None)) as start:
+                response = client.post("/api/research/runs/rt-test/shards/shard-idea/dispatch", json={"approved": True})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["shard"]["status"], "running")
+        start.assert_called_once()
+        self.assertFalse(start.call_args.kwargs["full_access"])
+        self.assertIn("Use ARIS", start.call_args.kwargs["initial_prompt"])
+
+    def test_research_dispatch_queues_when_server_concurrency_is_full(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={
+                    "id": "gpu-a",
+                    "label": "GPU A",
+                    "ssh": "alice@gpu-a",
+                    "remote_cwd": "/repo",
+                    "tags": ["idea", "experiment"],
+                    "max_concurrent_shards": 1,
+                },
+            )
+            client.post(
+                "/api/research/runs",
+                json={
+                    "id": "rt-test",
+                    "title": "Test",
+                    "objective": "Explore",
+                    "permission_profile": "full_auto_within_budget",
+                },
+            )
+            client.post("/api/research/runs/rt-test/plan")
+            started = {"started": True, "screen_session": "rt-rt-test-shard-idea", "cwd": "/repo", "command": "codex"}
+            with patch.object(server, "start_ssh_screen_session", return_value=(started, None)):
+                client.post("/api/research/runs/rt-test/shards/shard-idea/dispatch", json={"approved": True})
+                response = client.post("/api/research/runs/rt-test/shards/shard-refine/dispatch", json={"approved": True})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["shard"]["status"], "queued")
+
+    def test_research_snapshot_uses_transient_host_config(self):
+        from agent_console import server
+
+        snapshot = HostSnapshot(host_id="research-gpu-a", host_label="GPU A", collected_at_ms=123)
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "password": "secret", "remote_cwd": "/repo"},
+            )
+            client.post("/api/research/runs", json={"id": "rt-test", "title": "Test", "objective": "Explore"})
+            with patch.object(server, "collect_ssh_snapshot", return_value=snapshot) as collect:
+                response = client.get("/api/research/runs/rt-test/snapshot")
+
+        self.assertEqual(response.status_code, 200)
+        collect.assert_called_once_with("research-gpu-a", "GPU A", "alice@gpu-a", password="secret", timeout_seconds=15)
+
+    def test_research_collect_writes_artifacts_and_updates_status(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={
+                    "id": "gpu-a",
+                    "label": "GPU A",
+                    "ssh": "alice@gpu-a",
+                    "remote_cwd": "/repo",
+                    "tags": ["idea", "experiment"],
+                },
+            )
+            client.post("/api/research/runs", json={"id": "rt-test", "title": "Test", "objective": "Explore"})
+            client.post("/api/research/runs/rt-test/plan")
+            with patch.object(
+                server,
+                "collect_ssh_artifacts",
+                return_value=([{"path": "RESEARCH_BRIEF.md", "size": 5, "content": "hello"}], [], None),
+            ):
+                response = client.post("/api/research/runs/rt-test/shards/shard-idea/collect")
+            artifact_exists = (
+                Path(tmp) / "runs" / "rt-test" / "shards" / "shard-idea" / "artifacts" / "RESEARCH_BRIEF.md"
+            ).exists()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["shard"]["artifact_status"], "collected")
+        self.assertTrue(artifact_exists)
+
+    def test_research_summarize_creates_summary_file(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post("/api/research/runs", json={"id": "rt-test", "title": "Test", "objective": "Explore"})
+            response = client.post("/api/research/runs/rt-test/summarize")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Research Run Summary", response.json()["summary"])
+
     def test_api_hosts_returns_configured_metadata_without_password(self):
         from agent_console import server
 
