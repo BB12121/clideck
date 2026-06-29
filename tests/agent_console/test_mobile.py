@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 from agent_console.mobile import (
     MobileSettings,
+    _is_lan_address,
     build_pairing_payload,
     extract_bearer_token,
     generate_mobile_token,
@@ -105,6 +106,11 @@ class MobileCoreTests(unittest.TestCase):
         with patch("agent_console.mobile.lan_ip_candidates", return_value=[]):
             with self.assertRaisesRegex(RuntimeError, "no LAN IP address was found"):
                 build_pairing_payload(settings)
+
+    def test_tailscale_cgnat_addresses_are_pairing_candidates(self):
+        self.assertTrue(_is_lan_address("100.64.0.1"))
+        self.assertTrue(_is_lan_address("100.127.255.254"))
+        self.assertFalse(_is_lan_address("100.128.0.1"))
 
     def test_redact_token_handles_short_and_long_values(self):
         self.assertEqual(redact_token("abcdef123456"), "abcd...3456")

@@ -1,8 +1,10 @@
 import { BrowserQRCodeReader } from "@zxing/browser";
+import { Capacitor } from "@capacitor/core";
+import { LocalNotifications } from "@capacitor/local-notifications";
 import { CliDeckApi } from "./api";
 import { normalizeProfile, parsePairingUri } from "./pairing";
 import { chooseSendRoute, sortSessions } from "./sessionActions";
-import { loadActiveProfileId, loadProfiles, saveActiveProfileId, saveProfiles } from "./storage";
+import { loadActiveProfileId, loadProfiles, saveActiveProfileId, saveBackgroundKnownStatuses, saveProfiles } from "./storage";
 import type {
   ApprovalDecision,
   HostSnapshot,
@@ -43,6 +45,18 @@ type TranscriptScrollSnapshot = {
   previousTop: number;
 };
 
+type ComposerSnapshot = {
+  key: string;
+  selectionStart: number | null;
+  selectionEnd: number | null;
+};
+
+type SessionStatusItem = {
+  status: string;
+  host: HostSnapshot;
+  session: HostSession;
+};
+
 type AppDeps = {
   loadProfiles: typeof loadProfiles;
   saveProfiles: typeof saveProfiles;
@@ -50,6 +64,7 @@ type AppDeps = {
   saveActiveProfileId: typeof saveActiveProfileId;
   apiFactory: (profile: Profile) => ApiLike;
   qrReaderFactory: () => QrReaderLike;
+  autoRefreshMs: number | null;
 };
 
 type AppState = {
@@ -65,8 +80,15 @@ type AppState = {
   loadingSession: boolean;
   loadingOlder: boolean;
   olderError: string | null;
+  loadedAt: number | null;
+  knownSessionStatuses: Map<string, SessionStatusItem>;
+  notifiedCompletedKeys: Set<string>;
+  completionNotice: { title: string; body: string } | null;
 };
 
+const AUTO_REFRESH_MS = 15_000;
+const COMPLETED_STATUS = "completed";
+const SYSTEM_NOTIFICATION_CHANNEL = "clideck-task-completions-v2";
 const TIMELINE_LIMIT = 120;
 const SESSION_SUMMARY_LIMIT = 116;
 
@@ -77,6 +99,7 @@ const defaultDeps: AppDeps = {
   saveActiveProfileId,
   apiFactory: (profile) => new CliDeckApi(profile),
   qrReaderFactory: () => new BrowserQRCodeReader(),
+  autoRefreshMs: AUTO_REFRESH_MS,
 };
 
 export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<AppDeps> = {}) {
@@ -94,12 +117,23 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
     loadingSession: false,
     loadingOlder: false,
     olderError: null,
+    loadedAt: null,
+    knownSessionStatuses: new Map(),
+    notifiedCompletedKeys: new Set(),
+    completionNotice: null,
   };
   let api: ApiLike | null = null;
   let qrReader: QrReaderLike | null = null;
   let pendingTranscriptScroll: "latest" | TranscriptScrollSnapshot | null = null;
+  let autoRefreshTimer: ReturnType<typeof setInterval> | null = null;
+  let autoRefreshInFlight = false;
+  let completionNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+  let visibilityListenerStarted = false;
+  let systemNotificationsReady = false;
+  const composeDrafts = new Map<string, string>();
 
   async function start(): Promise<void> {
+    renderStartup();
     state.profiles = await deps.loadProfiles();
     const activeId = await deps.loadActiveProfileId();
     state.activeProfile = state.profiles.find((profile) => profile.id === activeId) ?? state.profiles[0] ?? null;
@@ -111,11 +145,24 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
     api = deps.apiFactory(state.activeProfile);
     try {
       await api.ping();
+      void prepareSystemNotifications();
       await refresh(true);
+      startAutoRefresh();
     } catch (error) {
       state.error = errorMessage(error);
       renderSetup();
     }
+  }
+
+  function renderStartup(): void {
+    root.innerHTML = `
+      <main class="startup">
+        <section class="brand">
+          <h1>CliDeck</h1>
+          <p>Connecting to CliDeck...</p>
+        </section>
+        <div class="startup-spinner" aria-hidden="true"></div>
+      </main>`;
   }
 
   async function saveProfile(draft: ProfileDraft): Promise<void> {
@@ -129,11 +176,14 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
     state.approvals = [];
     state.loadingOlder = false;
     state.olderError = null;
+    resetRefreshTracking();
     await deps.saveProfiles(state.profiles);
     await deps.saveActiveProfileId(profile.id);
     api = deps.apiFactory(profile);
     await api.ping();
+    void prepareSystemNotifications();
     await refresh(true);
+    startAutoRefresh();
   }
 
   async function switchProfile(profileId: string): Promise<void> {
@@ -145,18 +195,27 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
     state.approvals = [];
     state.loadingOlder = false;
     state.olderError = null;
+    resetRefreshTracking();
     await deps.saveActiveProfileId(profile.id);
     api = deps.apiFactory(profile);
     await api.ping();
+    void prepareSystemNotifications();
     await refresh(true);
+    startAutoRefresh();
   }
 
-  async function refresh(force = false): Promise<void> {
+  async function refresh(force = false, quiet = false): Promise<void> {
     if (!api) return;
-    state.busy = true;
-    renderShell();
+    if (!quiet) {
+      state.busy = true;
+      renderShell();
+    }
     try {
-      state.snapshot = await api.snapshot(force);
+      const nextSnapshot = await api.snapshot(force);
+      detectCompletedSessions(nextSnapshot.hosts);
+      state.snapshot = nextSnapshot;
+      state.loadedAt = Date.now();
+      await saveBackgroundKnownStatuses(nextSnapshot);
       state.error = null;
       if (state.selectedKey && !findSession(state.selectedKey)) {
         state.selectedKey = null;
@@ -166,10 +225,65 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
         state.olderError = null;
       }
     } catch (error) {
-      state.error = errorMessage(error);
+      if (!quiet) {
+        state.error = errorMessage(error);
+      }
     } finally {
-      state.busy = false;
-      renderShell();
+      if (!quiet) {
+        state.busy = false;
+        renderShell();
+      }
+    }
+  }
+
+  async function refreshOpenSession(key: string, scrollMode: "latest" | "preserve" = "latest"): Promise<void> {
+    if (!api) return;
+    const row = findSession(key);
+    if (!row) return;
+    const keepLatest = scrollMode === "latest" || isTranscriptNearBottom();
+    const scrollSnapshot = keepLatest ? null : transcriptScrollSnapshot();
+    const [timelineResponse, approvalsResponse] = await Promise.all([
+      api.timeline(key, TIMELINE_LIMIT),
+      shouldLoadApprovals(row.session) ? (api.approvals(key) as Promise<{ approvals?: ApprovalItem[] }>) : Promise.resolve({ approvals: [] }),
+    ]);
+    if (state.selectedKey !== key) return;
+    state.timeline = timelineResponse;
+    state.approvals = Array.isArray(approvalsResponse.approvals) ? approvalsResponse.approvals : [];
+    state.error = null;
+    pendingTranscriptScroll = keepLatest ? "latest" : scrollSnapshot;
+  }
+
+  async function autoRefresh(): Promise<void> {
+    if (autoRefreshInFlight || !api || !state.activeProfile) return;
+    autoRefreshInFlight = true;
+    const selectedKey = state.selectedKey;
+    try {
+      await refresh(true, true);
+      if (selectedKey && state.selectedKey === selectedKey) {
+        await refreshOpenSession(selectedKey, "preserve");
+        renderShell();
+      } else {
+        renderShell();
+      }
+    } finally {
+      autoRefreshInFlight = false;
+    }
+  }
+
+  function startAutoRefresh(): void {
+    if (!deps.autoRefreshMs || deps.autoRefreshMs <= 0) return;
+    if (autoRefreshTimer) {
+      clearInterval(autoRefreshTimer);
+    }
+    autoRefreshTimer = setInterval(() => void autoRefresh(), deps.autoRefreshMs);
+    (autoRefreshTimer as { unref?: () => void }).unref?.();
+    if (!visibilityListenerStarted && typeof document !== "undefined") {
+      visibilityListenerStarted = true;
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) {
+          void autoRefresh();
+        }
+      });
     }
   }
 
@@ -243,6 +357,7 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
     const text = textarea?.value.trim() ?? "";
     if (!route || !text) return;
     await api.sendText(key, route, text);
+    composeDrafts.set(key, "");
     if (textarea) textarea.value = "";
     await openSession(key);
   }
@@ -337,6 +452,7 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
       return;
     }
 
+    const composerSnapshot = captureComposerSnapshot();
     const selected = state.selectedKey ? findSession(state.selectedKey) : null;
     const scrollAfterRender = selected && state.timeline && !state.loadingSession ? pendingTranscriptScroll : null;
     pendingTranscriptScroll = null;
@@ -344,6 +460,7 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
       <main class="app-shell ${selected ? "chat-page" : "home-page"}">
         ${selected ? "" : renderTopbar()}
         ${selected ? "" : renderCounts()}
+        ${renderCompletionNotice()}
         ${state.error ? `<p class="error" role="alert">${escapeHtml(state.error)}</p>` : ""}
         ${selected ? renderDetail(selected.session, selected.host) : renderSessionList()}
       </main>`;
@@ -380,6 +497,17 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
         });
       }
     });
+    root.querySelector<HTMLTextAreaElement>("[data-compose]")?.addEventListener("input", (event) => {
+      if (!state.selectedKey) return;
+      composeDrafts.set(state.selectedKey, (event.currentTarget as HTMLTextAreaElement).value);
+    });
+    root.querySelectorAll<HTMLButtonElement>("[data-copy-message]").forEach((button) => {
+      button.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        void copyMessageText(button);
+      });
+    });
     root.querySelectorAll<HTMLElement>("[data-screen-action]").forEach((button) => {
       button.addEventListener("click", () => {
         const action = button.dataset.screenAction as ScreenKeyAction | undefined;
@@ -402,6 +530,10 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
       });
     });
     root.querySelector("[data-load-older]")?.addEventListener("click", () => void loadOlderTimeline());
+    root.querySelector("[data-dismiss-completion]")?.addEventListener("click", () => {
+      clearCompletionNotice();
+      renderShell();
+    });
     const transcript = root.querySelector<HTMLElement>("[data-transcript]");
     transcript?.addEventListener("scroll", () => {
       if (transcript.scrollTop <= 48) {
@@ -414,6 +546,22 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
       } else if (scrollAfterRender) {
         restoreTranscriptScroll(scrollAfterRender);
       }
+    }
+    restoreComposerSnapshot(composerSnapshot);
+  }
+
+  async function copyMessageText(button: HTMLButtonElement): Promise<void> {
+    const text = button.dataset.copyText ?? "";
+    if (!text) return;
+    try {
+      await writeClipboardText(text);
+      button.textContent = "Copied";
+      window.setTimeout(() => {
+        button.textContent = "Copy";
+      }, 1400);
+    } catch (error) {
+      state.error = `Could not copy message: ${errorMessage(error)}`;
+      renderShell();
     }
   }
 
@@ -444,6 +592,17 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
       .join("")}</section>`;
   }
 
+  function renderCompletionNotice(): string {
+    if (!state.completionNotice) return "";
+    return `<section class="completion-notice" role="status" aria-live="polite">
+      <div>
+        <strong>${escapeHtml(state.completionNotice.title)}</strong>
+        <span>${escapeHtml(state.completionNotice.body)}</span>
+      </div>
+      <button type="button" aria-label="Dismiss completion notice" data-dismiss-completion>Dismiss</button>
+    </section>`;
+  }
+
   function renderSessionList(): string {
     const rows = state.snapshot ? sortSessions(state.snapshot.hosts) : [];
     if (!rows.length) {
@@ -471,15 +630,7 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
 
   function renderDetail(session: HostSession, host: HostSnapshot): string {
     const route = enabledSendRoute(session, host);
-    const screenKeys = route === "screen-input"
-      ? `<div class="keybar">
-        <button type="button" data-screen-action="enter">Enter</button>
-        <button type="button" data-screen-action="escape">Esc</button>
-        <button type="button" data-screen-action="up">Up</button>
-        <button type="button" data-screen-action="down">Down</button>
-        <button type="button" data-screen-action="ctrl_c">Ctrl-C</button>
-      </div>`
-      : "";
+    const draft = state.selectedKey ? composeDrafts.get(state.selectedKey) ?? "" : "";
     return `<section class="detail">
       <div class="detail-header">
         <button type="button" data-back>Back</button>
@@ -490,9 +641,8 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
       </div>
       ${renderApprovals()}
       ${renderTimeline()}
-      ${screenKeys}
       <footer class="composer">
-        <textarea data-compose ${route ? "" : "disabled"} placeholder="${route ? "Send prompt" : "This session cannot accept input"}"></textarea>
+        <textarea data-compose ${route ? "" : "disabled"} placeholder="${route ? "Send prompt" : "This session cannot accept input"}">${escapeHtml(draft)}</textarea>
         <button type="button" data-send ${route ? "" : "disabled"}>Send</button>
       </footer>
     </section>`;
@@ -532,7 +682,7 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
       return `<section class="transcript" data-transcript>No transcript loaded.</section>`;
     }
 
-    const messages = dedupeMessages(state.timeline.timeline.flatMap(transcriptMessages).filter((message) => message.text.trim()));
+    const messages = dedupeMessages(state.timeline.timeline.flatMap(transcriptMessages).filter((message) => message.text.trim())).filter(isDialogueMessage);
     const capture = !messages.length && state.timeline.terminal_capture ? `<pre class="terminal-capture">${escapeHtml(state.timeline.terminal_capture)}</pre>` : "";
     const rows = messages.map(renderChatMessage).join("");
     const terminalError = state.timeline.terminal_error ? `<p class="hint">${escapeHtml(state.timeline.terminal_error)}</p>` : "";
@@ -575,6 +725,108 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
     return null;
   }
 
+  function detectCompletedSessions(hosts: HostSnapshot[]): void {
+    const nextStatuses = new Map<string, SessionStatusItem>();
+    const completed: SessionStatusItem[] = [];
+    for (const host of hosts) {
+      for (const session of host.sessions) {
+        const status = session.status || "";
+        const previous = state.knownSessionStatuses.get(session.key);
+        nextStatuses.set(session.key, { status, host, session });
+        if (!state.loadedAt || status !== COMPLETED_STATUS || state.notifiedCompletedKeys.has(session.key)) continue;
+        if (previous && previous.status !== COMPLETED_STATUS) {
+          completed.push({ status, host, session });
+          state.notifiedCompletedKeys.add(session.key);
+        }
+      }
+    }
+    state.knownSessionStatuses = nextStatuses;
+    if (completed.length) {
+      showCompletionNotice(completed);
+    }
+  }
+
+  function showCompletionNotice(completed: SessionStatusItem[]): void {
+    const [first] = completed;
+    const title = completed.length === 1 ? "Task completed" : `${completed.length} tasks completed`;
+    const body =
+      completed.length === 1
+        ? sessionTitle(first.session, first.host)
+        : completed.map(({ session, host }) => sessionTitle(session, host)).slice(0, 3).join(", ");
+    state.completionNotice = { title, body };
+    void notifySystemCompletion(title, body, completed);
+    if (completionNoticeTimer) {
+      clearTimeout(completionNoticeTimer);
+    }
+    completionNoticeTimer = setTimeout(() => {
+      clearCompletionNotice();
+      renderShell();
+    }, 10_000);
+  }
+
+  function clearCompletionNotice(): void {
+    state.completionNotice = null;
+    if (completionNoticeTimer) {
+      clearTimeout(completionNoticeTimer);
+      completionNoticeTimer = null;
+    }
+  }
+
+  function resetRefreshTracking(): void {
+    state.loadedAt = null;
+    state.knownSessionStatuses = new Map();
+    state.notifiedCompletedKeys = new Set();
+    clearCompletionNotice();
+  }
+
+  function sessionTitle(session: HostSession, host: HostSnapshot): string {
+    return session.project_name || session.cwd || session.session_id || `${host.host_label} ${session.platform}`;
+  }
+
+  async function prepareSystemNotifications(): Promise<boolean> {
+    if (!Capacitor.isNativePlatform()) return false;
+    try {
+      let permission = await LocalNotifications.checkPermissions();
+      if (permission.display !== "granted") {
+        permission = await LocalNotifications.requestPermissions();
+      }
+      if (permission.display !== "granted") return false;
+      await LocalNotifications.createChannel({
+        id: SYSTEM_NOTIFICATION_CHANNEL,
+        name: "CliDeck task completions",
+        description: "Alerts when a CliDeck task completes.",
+        importance: 5,
+        visibility: 1,
+        lights: true,
+        lightColor: "#22c55e",
+        vibration: true,
+      });
+      systemNotificationsReady = true;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function notifySystemCompletion(title: string, body: string, completed: SessionStatusItem[]): Promise<void> {
+    if (!Capacitor.isNativePlatform()) return;
+    if (!systemNotificationsReady && !(await prepareSystemNotifications())) return;
+    const key = completed.map(({ session }) => session.key).join("|") || body;
+    await LocalNotifications.schedule({
+      notifications: [
+        {
+          id: positiveNotificationId(key),
+          title: `CliDeck ${title.toLowerCase()}`,
+          body,
+          largeBody: body,
+          channelId: SYSTEM_NOTIFICATION_CHANNEL,
+          autoCancel: true,
+          smallIcon: "ic_stat_clideck",
+        },
+      ],
+    });
+  }
+
   function scrollTranscriptToLatest(): void {
     scheduleAfterLayout(() => {
       const transcript = root.querySelector<HTMLElement>("[data-transcript]");
@@ -596,12 +848,41 @@ export function createCliDeckMobileApp(root: HTMLElement, overrides: Partial<App
     });
   }
 
+  function isTranscriptNearBottom(): boolean {
+    const transcript = root.querySelector<HTMLElement>("[data-transcript]");
+    if (!transcript) return true;
+    return transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight <= 96;
+  }
+
   function transcriptScrollSnapshot(): TranscriptScrollSnapshot {
     const transcript = root.querySelector<HTMLElement>("[data-transcript]");
     return {
       previousHeight: transcript?.scrollHeight ?? 0,
       previousTop: transcript?.scrollTop ?? 0,
     };
+  }
+
+  function captureComposerSnapshot(): ComposerSnapshot | null {
+    if (!state.selectedKey) return null;
+    const composer = root.querySelector<HTMLTextAreaElement>("[data-compose]");
+    if (!composer) return null;
+    composeDrafts.set(state.selectedKey, composer.value);
+    if (document.activeElement !== composer) return null;
+    return {
+      key: state.selectedKey,
+      selectionStart: composer.selectionStart,
+      selectionEnd: composer.selectionEnd,
+    };
+  }
+
+  function restoreComposerSnapshot(snapshot: ComposerSnapshot | null): void {
+    if (!snapshot || state.selectedKey !== snapshot.key) return;
+    const composer = root.querySelector<HTMLTextAreaElement>("[data-compose]");
+    if (!composer || composer.disabled) return;
+    composer.focus();
+    if (snapshot.selectionStart !== null && snapshot.selectionEnd !== null) {
+      composer.setSelectionRange(snapshot.selectionStart, snapshot.selectionEnd);
+    }
   }
 
   function scheduleAfterLayout(callback: () => void): void {
@@ -642,6 +923,33 @@ function sessionSummary(session: HostSession): string {
 
 function normalizeWhitespace(text: string): string {
   return text.replace(/\s+/g, " ").trim();
+}
+
+function positiveNotificationId(value: string): number {
+  let hash = 0;
+  for (let index = 0; index < value.length; index++) {
+    hash = (Math.imul(31, hash) + value.charCodeAt(index)) | 0;
+  }
+  return (hash & 0x7fffffff) || 1;
+}
+
+async function writeClipboardText(text: string): Promise<void> {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.style.position = "fixed";
+  area.style.left = "-9999px";
+  document.body.appendChild(area);
+  area.focus();
+  area.select();
+  const copied = document.execCommand("copy");
+  area.remove();
+  if (!copied) {
+    throw new Error("clipboard copy failed");
+  }
 }
 
 function transcriptMessages(row: unknown): TranscriptMessage[] {
@@ -694,6 +1002,10 @@ function dedupeMessages(messages: TranscriptMessage[]): TranscriptMessage[] {
     seenDialogueText.add(scopedKey);
     return true;
   });
+}
+
+function isDialogueMessage(message: TranscriptMessage): boolean {
+  return message.kind === "user" || message.kind === "assistant";
 }
 
 function rowPayload(row: unknown): JsonRecord {
@@ -809,19 +1121,24 @@ function isInternalTranscriptRow(row: unknown): boolean {
 
 function renderChatMessage(message: TranscriptMessage): string {
   const isDialogue = message.kind === "user" || message.kind === "assistant";
+  const copyButton = `<button class="copy-message" type="button" data-copy-message data-copy-text="${escapeAttr(message.text)}">Copy</button>`;
   if (!isDialogue) {
     const summary = truncateText(message.text.replace(/\s+/g, " "), 96);
     return `<details class="chat-message ${escapeAttr(message.kind)}">
       <summary>
         <span class="chat-role">${escapeHtml(message.label)}</span>
         <span class="chat-summary">${escapeHtml(summary || "event")}</span>
+        ${copyButton}
       </summary>
       <div class="chat-bubble raw">${escapeHtml(message.text)}</div>
     </details>`;
   }
 
   return `<article class="chat-message ${escapeAttr(message.kind)}">
-    <div class="chat-role">${escapeHtml(message.label)}</div>
+    <div class="chat-meta">
+      <div class="chat-role">${escapeHtml(message.label)}</div>
+      ${copyButton}
+    </div>
     <div class="chat-bubble markdown">${renderMarkdown(message.text)}</div>
   </article>`;
 }
@@ -964,7 +1281,7 @@ function renderMarkdownTable(rows: string[]): string {
   const body = bodyRows.length
     ? `<tbody>${bodyRows.map((row) => `<tr>${row.map((cell) => `<td>${cell}</td>`).join("")}</tr>`).join("")}</tbody>`
     : "";
-  return `<table>${head}${body}</table>`;
+  return `<div class="markdown-table-scroll"><table>${head}${body}</table></div>`;
 }
 
 function renderToolBlock(block: JsonRecord): string {

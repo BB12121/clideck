@@ -41,7 +41,12 @@ export function isAllowedLanHttpHost(host: string): boolean {
   const octets = parseIpv4(value);
   if (!octets) return false;
   const [first, second] = octets;
-  return first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168);
+  return (
+    first === 10 ||
+    (first === 100 && second >= 64 && second <= 127) ||
+    (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 168)
+  );
 }
 
 export function normalizeProfile(input: ProfileDraft, now = Date.now()): Profile {

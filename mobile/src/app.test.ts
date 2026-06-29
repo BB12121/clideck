@@ -84,6 +84,7 @@ const timeline: TimelineResponse = {
 
 describe("CliDeck mobile app", () => {
   beforeEach(() => {
+    vi.useRealTimers();
     document.body.innerHTML = '<div id="app"></div>';
   });
 
@@ -122,6 +123,185 @@ describe("CliDeck mobile app", () => {
     expect(apiFactory).toHaveBeenCalledWith(profile);
     expect(document.body.textContent).toContain("repo");
     expect(document.body.textContent).toContain("running");
+  });
+
+  it("renders a startup state while the saved profile is still connecting", async () => {
+    let resolvePing: (value: unknown) => void = () => undefined;
+    const ping = vi.fn(() => new Promise((resolve) => {
+      resolvePing = resolve;
+    }));
+    const apiFactory = vi.fn(() => ({
+      ping,
+      snapshot: async () => snapshot,
+      timeline: async () => timeline,
+      sendText: async () => ({ sent: true }),
+      sendScreenKey: async () => ({ sent: true }),
+      approvals: async () => ({ approvals: [] }),
+      resolveApproval: async () => ({ resolved: true }),
+    }));
+    const app = createCliDeckMobileApp(document.getElementById("app")!, {
+      loadProfiles: async () => [profile],
+      loadActiveProfileId: async () => profile.id,
+      saveProfiles: async () => undefined,
+      saveActiveProfileId: async () => undefined,
+      apiFactory,
+    });
+
+    const start = app.start();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(document.body.textContent).toContain("Connecting to CliDeck");
+    resolvePing({ ok: true });
+    await start;
+  });
+
+  it("auto-refreshes open chats and shows a completion notice when a task completes", async () => {
+    vi.useFakeTimers();
+    const completedSnapshot: SnapshotResponse = {
+      ...snapshot,
+      hosts: [
+        {
+          ...snapshot.hosts[0],
+          sessions: [{ ...snapshot.hosts[0].sessions[0], status: "completed" }],
+        },
+      ],
+      counts: { total: 1, completed: 1 },
+      last_refresh_ms: 2,
+    };
+    const refreshedTimeline: TimelineResponse = {
+      ...timeline,
+      timeline: [{ type: "event_msg", payload: { type: "agent_message", message: "finished now" } }],
+    };
+    const snapshotRequest = vi.fn(async () => (snapshotRequest.mock.calls.length > 1 ? completedSnapshot : snapshot));
+    const timelineRequest = vi.fn(async () => refreshedTimeline);
+    const apiFactory = vi.fn(() => ({
+      ping: async () => ({ ok: true }),
+      snapshot: snapshotRequest,
+      timeline: timelineRequest,
+      sendText: async () => ({ sent: true }),
+      sendScreenKey: async () => ({ sent: true }),
+      approvals: async () => ({ approvals: [] }),
+      resolveApproval: async () => ({ resolved: true }),
+    }));
+    const app = createCliDeckMobileApp(document.getElementById("app")!, {
+      loadProfiles: async () => [profile],
+      loadActiveProfileId: async () => profile.id,
+      saveProfiles: async () => undefined,
+      saveActiveProfileId: async () => undefined,
+      apiFactory,
+      autoRefreshMs: 1000,
+    });
+
+    await app.start();
+    document.querySelector<HTMLElement>("[data-session-key='local-codex-session']")?.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(snapshotRequest).toHaveBeenCalledTimes(1);
+    expect(timelineRequest).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(snapshotRequest).toHaveBeenCalledTimes(2);
+    expect(timelineRequest).toHaveBeenCalledTimes(2);
+    expect(document.querySelector(".completion-notice")?.textContent).toContain("Task completed");
+    expect(document.querySelector(".completion-notice")?.textContent).toContain("repo");
+    expect(document.querySelector("[data-transcript]")?.textContent).toContain("finished now");
+
+    vi.useRealTimers();
+  });
+
+  it("keeps the composer draft and focus across chat auto-refreshes", async () => {
+    vi.useFakeTimers();
+    const apiFactory = vi.fn(() => ({
+      ping: async () => ({ ok: true }),
+      snapshot: async () => snapshot,
+      timeline: async () => timeline,
+      sendText: async () => ({ sent: true }),
+      sendScreenKey: async () => ({ sent: true }),
+      approvals: async () => ({ approvals: [] }),
+      resolveApproval: async () => ({ resolved: true }),
+    }));
+    const app = createCliDeckMobileApp(document.getElementById("app")!, {
+      loadProfiles: async () => [profile],
+      loadActiveProfileId: async () => profile.id,
+      saveProfiles: async () => undefined,
+      saveActiveProfileId: async () => undefined,
+      apiFactory,
+      autoRefreshMs: 1000,
+    });
+
+    await app.start();
+    document.querySelector<HTMLElement>("[data-session-key='local-codex-session']")?.click();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const composer = document.querySelector<HTMLTextAreaElement>("[data-compose]")!;
+    composer.focus();
+    composer.value = "please keep this draft";
+    composer.dispatchEvent(new Event("input", { bubbles: true }));
+
+    await vi.advanceTimersByTimeAsync(1000);
+
+    const nextComposer = document.querySelector<HTMLTextAreaElement>("[data-compose]")!;
+    expect(nextComposer.value).toBe("please keep this draft");
+    expect(document.activeElement).toBe(nextComposer);
+
+    vi.useRealTimers();
+  });
+
+  it("does not jump to the newest message during auto-refresh while reading older chat", async () => {
+    vi.useFakeTimers();
+    const scrollDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollTo");
+    const scrollTo = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollTo", { value: scrollTo, configurable: true });
+    const apiFactory = vi.fn(() => ({
+      ping: async () => ({ ok: true }),
+      snapshot: async () => snapshot,
+      timeline: async () => ({
+        ...timeline,
+        timeline: [{ type: "event_msg", payload: { type: "agent_message", message: "refreshed answer" } }],
+      }),
+      sendText: async () => ({ sent: true }),
+      sendScreenKey: async () => ({ sent: true }),
+      approvals: async () => ({ approvals: [] }),
+      resolveApproval: async () => ({ resolved: true }),
+    }));
+    const app = createCliDeckMobileApp(document.getElementById("app")!, {
+      loadProfiles: async () => [profile],
+      loadActiveProfileId: async () => profile.id,
+      saveProfiles: async () => undefined,
+      saveActiveProfileId: async () => undefined,
+      apiFactory,
+      autoRefreshMs: 1000,
+    });
+
+    try {
+      await app.start();
+      document.querySelector<HTMLElement>("[data-session-key='local-codex-session']")?.click();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(20);
+      scrollTo.mockClear();
+
+      const transcript = document.querySelector<HTMLElement>("[data-transcript]")!;
+      Object.defineProperty(transcript, "scrollHeight", { value: 1200, configurable: true });
+      Object.defineProperty(transcript, "clientHeight", { value: 300, configurable: true });
+      transcript.scrollTop = 240;
+
+      await vi.advanceTimersByTimeAsync(1000);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(scrollTo).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      if (scrollDescriptor) {
+        Object.defineProperty(HTMLElement.prototype, "scrollTo", scrollDescriptor);
+      } else {
+        delete (HTMLElement.prototype as Partial<HTMLElement>).scrollTo;
+      }
+    }
   });
 
   it("keeps long session summaries compact on the home screen", async () => {
@@ -293,7 +473,8 @@ describe("CliDeck mobile app", () => {
 
     expect(approvals).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain("remote terminal");
-    expect(document.querySelector("[data-screen-action='enter']")).not.toBeNull();
+    expect(document.querySelector("[data-screen-action='enter']")).toBeNull();
+    expect(document.querySelector<HTMLTextAreaElement>("[data-compose]")?.disabled).toBe(false);
   });
 
   it("dedupes repeated SSH transcript dialogue and hides screen capture when chat rows exist", async () => {
@@ -406,15 +587,66 @@ describe("CliDeck mobile app", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     const roles = [...document.querySelectorAll(".chat-role")].map((row) => row.textContent);
-    expect(roles).toEqual(["You", "Codex", "Thinking", "Claude", "Tool"]);
+    expect(roles).toEqual(["You", "Codex", "Claude"]);
     expect(document.querySelector(".chat-message.user")?.textContent).toContain("run the tests");
     expect(document.querySelector(".chat-message.assistant")?.textContent).toContain("all checks passed");
-    expect(document.querySelector(".chat-message.system")?.textContent).toContain("checking recent failures");
-    expect(document.querySelector(".chat-message.tool")?.textContent).toContain("Read");
+    expect(document.querySelector(".transcript")?.textContent).not.toContain("checking recent failures");
+    expect(document.querySelector(".transcript")?.textContent).not.toContain("Read");
     expect(document.querySelector(".transcript")?.textContent).not.toContain("payload");
   });
 
-  it("collapses tool and system transcript events by default", async () => {
+  it("copies chat message text to the clipboard", async () => {
+    const writeText = vi.fn(async () => undefined);
+    const clipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const secureDescriptor = Object.getOwnPropertyDescriptor(window, "isSecureContext");
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    Object.defineProperty(window, "isSecureContext", { value: true, configurable: true });
+    const structuredTimeline: TimelineResponse = {
+      ...timeline,
+      timeline: [{ type: "event_msg", payload: { type: "agent_message", message: "copy this answer" } }],
+    };
+    const apiFactory = vi.fn(() => ({
+      ping: async () => ({ ok: true }),
+      snapshot: async () => snapshot,
+      timeline: async () => structuredTimeline,
+      sendText: async () => ({ sent: true }),
+      sendScreenKey: async () => ({ sent: true }),
+      approvals: async () => ({ approvals: [] }),
+      resolveApproval: async () => ({ resolved: true }),
+    }));
+    const app = createCliDeckMobileApp(document.getElementById("app")!, {
+      loadProfiles: async () => [profile],
+      loadActiveProfileId: async () => profile.id,
+      saveProfiles: async () => undefined,
+      saveActiveProfileId: async () => undefined,
+      apiFactory,
+    });
+
+    try {
+      await app.start();
+      document.querySelector<HTMLElement>("[data-session-key='local-codex-session']")?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      document.querySelector<HTMLButtonElement>("[data-copy-message]")?.click();
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      expect(writeText).toHaveBeenCalledWith("copy this answer");
+      expect(document.querySelector("[data-copy-message]")?.textContent).toBe("Copied");
+    } finally {
+      if (clipboardDescriptor) {
+        Object.defineProperty(navigator, "clipboard", clipboardDescriptor);
+      } else {
+        Reflect.deleteProperty(navigator, "clipboard");
+      }
+      if (secureDescriptor) {
+        Object.defineProperty(window, "isSecureContext", secureDescriptor);
+      } else {
+        Reflect.deleteProperty(window, "isSecureContext");
+      }
+    }
+  });
+
+  it("hides tool and system transcript events on mobile", async () => {
     const structuredTimeline: TimelineResponse = {
       ...timeline,
       timeline: [
@@ -451,13 +683,9 @@ describe("CliDeck mobile app", () => {
     document.querySelector<HTMLElement>("[data-session-key='local-codex-session']")?.click();
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    const collapsed = [...document.querySelectorAll("details.chat-message")];
-    expect(collapsed).toHaveLength(2);
-    expect(collapsed.every((row) => !(row as HTMLDetailsElement).open)).toBe(true);
-    expect(collapsed.map((row) => row.querySelector("summary")?.textContent)).toEqual([
-      expect.stringContaining("Thinking"),
-      expect.stringContaining("Tool"),
-    ]);
+    expect(document.querySelector("details.chat-message")).toBeNull();
+    expect(document.querySelector("[data-transcript]")?.textContent).not.toContain("checking context");
+    expect(document.querySelector("[data-transcript]")?.textContent).not.toContain("Read");
   });
 
   it("renders assistant markdown without allowing raw HTML", async () => {
@@ -543,6 +771,8 @@ describe("CliDeck mobile app", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     const table = document.querySelector(".chat-message.assistant table");
+    const tableScroller = document.querySelector(".chat-message.assistant .markdown-table-scroll");
+    expect(tableScroller?.contains(table)).toBe(true);
     expect([...table?.querySelectorAll("th") ?? []].map((row) => row.textContent)).toEqual(["File", "Result"]);
     expect(table?.querySelector("strong")?.textContent).toBe("OK");
     expect(table?.querySelector(".markdown-path")?.textContent).toBe("app.ts");

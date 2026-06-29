@@ -26,6 +26,24 @@ describe("Android config", () => {
 
   it("keeps public HTTP blocking in the TypeScript validator", () => {
     expect(isAllowedLanHttpHost("192.168.1.20")).toBe(true);
+    expect(isAllowedLanHttpHost("100.64.0.1")).toBe(true);
     expect(isAllowedLanHttpHost("example.com")).toBe(false);
+  });
+
+  it("allows Tailscale CGNAT addresses in the native background worker", () => {
+    const worker = readFileSync(resolve(mobileRoot, "android/app/src/main/java/dev/clideck/mobile/CompletionMonitorWorker.java"), "utf8");
+
+    expect(worker).toContain("octets[0] == 100");
+    expect(worker).toContain("octets[1] >= 64");
+    expect(worker).toContain("octets[1] <= 127");
+  });
+
+  it("allows selecting text inside chat bubbles", () => {
+    const styles = readFileSync(resolve(mobileRoot, "src/styles.css"), "utf8");
+
+    expect(styles).toContain(".chat-bubble");
+    expect(styles).toContain("-webkit-user-select: text");
+    expect(styles).toContain("user-select: text");
+    expect(styles).toContain("-webkit-touch-callout: default");
   });
 });

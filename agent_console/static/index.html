@@ -618,8 +618,30 @@
       text-transform: uppercase;
     }
 
+    .chat-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      justify-content: space-between;
+    }
+
     .chat-message.user .chat-role {
       text-align: right;
+    }
+
+    .chat-message.user .chat-meta {
+      justify-content: flex-end;
+    }
+
+    .copy-message {
+      min-height: 24px;
+      border-color: var(--line-soft);
+      color: var(--muted);
+      background: #151515;
+      padding: 2px 7px;
+      font-size: 11px;
+      -webkit-user-select: none;
+      user-select: none;
     }
 
     .chat-bubble {
@@ -629,6 +651,15 @@
       padding: 9px 10px;
       overflow-wrap: anywhere;
       line-height: 1.42;
+      -webkit-user-select: text;
+      user-select: text;
+      -webkit-touch-callout: default;
+    }
+
+    .chat-bubble * {
+      -webkit-user-select: text;
+      user-select: text;
+      -webkit-touch-callout: default;
     }
 
     .chat-bubble.raw {
@@ -1818,6 +1849,15 @@
       return `${value.slice(0, limit)}\n...`;
     }
 
+    function positiveHash(value) {
+      let hash = 0;
+      const text = String(value || "");
+      for (let index = 0; index < text.length; index += 1) {
+        hash = (Math.imul(31, hash) + text.charCodeAt(index)) | 0;
+      }
+      return (hash & 0x7fffffff) || 1;
+    }
+
     function renderInlineMarkdown(text) {
       return text
         .replace(/`([^`]+)`/g, "<code>$1</code>")
@@ -2074,6 +2114,11 @@
     function renderChatMessage(kind, label, text, options = {}) {
       const isDialogue = kind === "user" || kind === "assistant";
       const pendingClass = options.pending ? " pending" : "";
+      const copyKey = `message:${positiveHash(`${kind}:${label}:${text}`)}`;
+      const copied = state.copied === copyKey ? " copied" : "";
+      const copyButton = options.thinking
+        ? ""
+        : `<button class="button compact copy-message${copied}" type="button" data-copy-message="${escapeHtml(text)}" data-key="${escapeHtml(copyKey)}">${copied ? "Copied" : "Copy"}</button>`;
       if (!isDialogue && !options.expanded) {
         const summary = truncateText(String(text || "").replace(/\s+/g, " "), 120);
         return `
@@ -2081,6 +2126,7 @@
             <summary>
               <span class="chat-role">${escapeHtml(label)}</span>
               <span class="chat-summary">${escapeHtml(summary || "event")}</span>
+              ${copyButton}
             </summary>
             <div class="chat-bubble raw">${escapeHtml(text)}</div>
           </details>
@@ -2091,7 +2137,10 @@
         : (isDialogue ? renderMarkdown(text) : escapeHtml(text));
       return `
         <div class="chat-message ${escapeHtml(kind)}${pendingClass}">
-          <div class="chat-role">${escapeHtml(label)}</div>
+          <div class="chat-meta">
+            <div class="chat-role">${escapeHtml(label)}</div>
+            ${copyButton}
+          </div>
           <div class="chat-bubble ${isDialogue ? "markdown" : "raw"}">${bubble}</div>
         </div>
       `;
@@ -2881,9 +2930,14 @@
           }
         }, 1400);
       } catch (error) {
-        state.error = `Could not copy resume command: ${error.message}`;
+        state.error = `Could not copy text: ${error.message}`;
         render();
       }
+    }
+
+    function copyMessageText(button) {
+      if (!button) return;
+      copyText(button.getAttribute("data-copy-message"), button.getAttribute("data-key"));
     }
 
     async function load({ refresh = false, quiet = false } = {}) {
@@ -3539,6 +3593,13 @@
     });
 
     els.hosts.addEventListener("click", (event) => {
+      const copyMessageButton = event.target.closest("[data-copy-message]");
+      if (copyMessageButton) {
+        event.preventDefault();
+        event.stopPropagation();
+        copyMessageText(copyMessageButton);
+        return;
+      }
       const detailButton = event.target.closest("[data-detail]");
       if (detailButton) {
         openSessionPage(detailButton.getAttribute("data-detail"));
@@ -3597,6 +3658,13 @@
     });
 
     els.sessionPage.addEventListener("click", (event) => {
+      const copyMessageButton = event.target.closest("[data-copy-message]");
+      if (copyMessageButton) {
+        event.preventDefault();
+        event.stopPropagation();
+        copyMessageText(copyMessageButton);
+        return;
+      }
       if (event.target.closest("[data-session-back]")) {
         closeSessionPage();
         return;

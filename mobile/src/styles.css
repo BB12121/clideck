@@ -62,6 +62,7 @@ textarea {
   resize: vertical;
 }
 
+.startup,
 .setup,
 .app-shell {
   width: min(100vw, 760px);
@@ -71,6 +72,21 @@ textarea {
   display: grid;
   align-content: start;
   gap: 12px;
+}
+
+.startup {
+  align-content: center;
+  justify-items: center;
+  text-align: center;
+}
+
+.startup-spinner {
+  width: 34px;
+  height: 34px;
+  border: 3px solid #2e3643;
+  border-top-color: #7dd3fc;
+  border-radius: 50%;
+  animation: spin 0.9s linear infinite;
 }
 
 .app-shell.chat-page {
@@ -159,6 +175,51 @@ label {
   background: #411313;
   color: #fecaca;
   padding: 12px;
+}
+
+.completion-notice {
+  position: fixed;
+  top: calc(10px + env(safe-area-inset-top));
+  left: 50%;
+  z-index: 10;
+  width: min(calc(100vw - 20px), 520px);
+  transform: translateX(-50%);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid #2f6f58;
+  border-radius: 8px;
+  background: rgba(20, 58, 49, 0.97);
+  color: #e7fff2;
+  padding: 10px 11px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
+}
+
+.completion-notice div {
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.completion-notice strong,
+.completion-notice span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.completion-notice span {
+  color: #b7f7d5;
+  font-size: 0.82rem;
+}
+
+.completion-notice button {
+  min-height: 34px;
+  border-color: #398266;
+  background: #10372d;
+  padding: 0 10px;
+  font-size: 0.78rem;
 }
 
 .topbar {
@@ -291,7 +352,12 @@ small,
 .detail {
   min-height: calc(100dvh - 130px);
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto auto;
+  grid-template-areas:
+    "header"
+    "approvals"
+    "transcript"
+    "composer";
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
   gap: 12px;
   min-width: 0;
 }
@@ -303,6 +369,7 @@ small,
 }
 
 .detail-header {
+  grid-area: header;
   align-items: start;
 }
 
@@ -327,6 +394,7 @@ small,
 }
 
 .transcript {
+  grid-area: transcript;
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
@@ -338,6 +406,7 @@ small,
 }
 
 .chat-message {
+  min-width: 0;
   display: grid;
   gap: 3px;
   max-width: min(91%, 680px);
@@ -361,11 +430,35 @@ small,
   letter-spacing: 0;
 }
 
+.chat-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: space-between;
+}
+
 .chat-message.user .chat-role {
   text-align: right;
 }
 
+.chat-message.user .chat-meta {
+  justify-content: flex-end;
+}
+
+.copy-message {
+  min-height: 26px;
+  border-color: #2b3441;
+  background: #151b24;
+  color: #aeb8c7;
+  padding: 0 8px;
+  font-size: 0.7rem;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 .chat-bubble {
+  min-width: 0;
+  max-width: 100%;
   border: 1px solid #2e3643;
   border-radius: 8px;
   background: #1c2330;
@@ -375,6 +468,15 @@ small,
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   line-height: 1.5;
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+.chat-bubble * {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
 }
 
 .chat-message.user .chat-bubble {
@@ -444,20 +546,21 @@ small,
 }
 
 .markdown {
+  min-width: 0;
   white-space: normal;
 }
 
 .markdown p,
 .markdown ul,
 .markdown pre,
-.markdown table {
+.markdown-table-scroll {
   margin: 0 0 7px;
 }
 
 .markdown p:last-child,
 .markdown ul:last-child,
 .markdown pre:last-child,
-.markdown table:last-child {
+.markdown-table-scroll:last-child {
   margin-bottom: 0;
 }
 
@@ -488,6 +591,7 @@ small,
 }
 
 .markdown pre {
+  max-width: 100%;
   overflow: auto;
   border: 1px solid #334155;
   border-radius: 8px;
@@ -505,10 +609,17 @@ small,
   color: #93c5fd;
 }
 
-.markdown table {
-  display: block;
-  width: 100%;
+.markdown-table-scroll {
+  max-width: 100%;
   overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.markdown table {
+  width: 100%;
+  min-width: max-content;
   border-collapse: collapse;
   font-size: 0.78rem;
   white-space: nowrap;
@@ -547,6 +658,10 @@ pre,
   gap: 10px;
 }
 
+.approval-list {
+  grid-area: approvals;
+}
+
 .approval-actions,
 .keybar {
   display: grid;
@@ -568,6 +683,7 @@ pre,
 }
 
 .composer {
+  grid-area: composer;
   position: sticky;
   bottom: 0;
   display: grid;
@@ -593,6 +709,7 @@ pre,
 }
 
 @media (max-width: 520px) {
+  .startup,
   .setup,
   .app-shell {
     padding: calc(10px + env(safe-area-inset-top)) 10px calc(10px + env(safe-area-inset-bottom));
@@ -634,5 +751,11 @@ pre,
 
   .keybar {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
   }
 }

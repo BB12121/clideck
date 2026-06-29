@@ -21,12 +21,15 @@ describe("pairing utilities", () => {
     expect(isAllowedLanHttpHost("192.168.1.20")).toBe(true);
     expect(isAllowedLanHttpHost("10.2.3.4")).toBe(true);
     expect(isAllowedLanHttpHost("172.16.0.2")).toBe(true);
+    expect(isAllowedLanHttpHost("100.64.0.1")).toBe(true);
+    expect(isAllowedLanHttpHost("100.127.255.254")).toBe(true);
     expect(isAllowedLanHttpHost("localhost")).toBe(true);
     expect(isAllowedLanHttpHost("my-pc")).toBe(true);
     expect(isAllowedLanHttpHost("agent-console")).toBe(true);
     expect(isAllowedLanHttpHost("nas")).toBe(true);
     expect(isAllowedLanHttpHost("workstation7")).toBe(true);
     expect(isAllowedLanHttpHost("office-pc.local")).toBe(true);
+    expect(isAllowedLanHttpHost("100.128.0.1")).toBe(false);
     expect(isAllowedLanHttpHost("8.8.8.8")).toBe(false);
     expect(isAllowedLanHttpHost("example.com")).toBe(false);
   });

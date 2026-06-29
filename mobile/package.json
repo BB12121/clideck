@@ -14,6 +14,7 @@
   },
   "dependencies": {
     "@capacitor/core": "latest",
+    "@capacitor/local-notifications": "^8.2.0",
     "@capacitor/preferences": "latest",
     "@zxing/browser": "^0.1.5"
   },

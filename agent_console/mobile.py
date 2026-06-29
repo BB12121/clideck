@@ -177,8 +177,9 @@ def _is_lan_address(value: str) -> bool:
         address = ipaddress.ip_address(value)
     except ValueError:
         return False
+    tailscale_cgnat = ipaddress.ip_network("100.64.0.0/10")
     return (
-        address.is_private
+        (address.is_private or address in tailscale_cgnat)
         and not address.is_loopback
         and not address.is_link_local
         and not address.is_multicast

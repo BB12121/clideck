@@ -1,10 +1,12 @@
 import { Capacitor } from "@capacitor/core";
 import { Preferences } from "@capacitor/preferences";
 import { isAllowedLanHttpHost } from "./pairing";
-import type { Profile } from "./types";
+import type { Profile, SnapshotResponse } from "./types";
 
 const PROFILES_KEY = "clideck.profiles";
 const ACTIVE_PROFILE_KEY = "clideck.activeProfileId";
+const BACKGROUND_KNOWN_STATUSES_KEY = "clideck.backgroundKnownStatuses";
+const BACKGROUND_NOTIFIED_KEYS = "clideck.backgroundNotifiedCompleted";
 
 export async function loadProfiles(): Promise<Profile[]> {
   const value = await readValue(PROFILES_KEY);
@@ -34,6 +36,25 @@ export async function saveActiveProfileId(id: string | null): Promise<void> {
   await removeValue(ACTIVE_PROFILE_KEY);
 }
 
+export async function saveBackgroundKnownStatuses(snapshot: SnapshotResponse): Promise<void> {
+  const statuses: Record<string, string> = {};
+  const activeKeys = new Set<string>();
+  for (const host of snapshot.hosts) {
+    for (const session of host.sessions) {
+      statuses[session.key] = session.status || "";
+      activeKeys.add(session.key);
+    }
+  }
+  const notified = await readJsonObject(BACKGROUND_NOTIFIED_KEYS);
+  for (const key of Object.keys(notified)) {
+    if (!activeKeys.has(key) || statuses[key] !== "completed") {
+      delete notified[key];
+    }
+  }
+  await writeValue(BACKGROUND_KNOWN_STATUSES_KEY, JSON.stringify(statuses));
+  await writeValue(BACKGROUND_NOTIFIED_KEYS, JSON.stringify(notified));
+}
+
 async function readValue(key: string): Promise<string | null> {
   if (hasCapacitorPreferences()) {
     const row = await Preferences.get({ key });
@@ -56,6 +77,17 @@ async function removeValue(key: string): Promise<void> {
     return;
   }
   localStorage.removeItem(key);
+}
+
+async function readJsonObject(key: string): Promise<Record<string, unknown>> {
+  const value = await readValue(key);
+  if (!value) return {};
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
 }
 
 function hasCapacitorPreferences(): boolean {

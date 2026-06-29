@@ -15,6 +15,7 @@ const profile: Profile = {
 describe("CliDeckApi", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it("sends bearer auth and JSON accept headers", async () => {
@@ -25,6 +26,7 @@ describe("CliDeckApi", () => {
 
     expect(fetchMock).toHaveBeenCalledWith("http://192.168.1.20:7878/agent-console/api/mobile/ping", {
       headers: { Accept: "application/json", Authorization: "Bearer secret-token" },
+      signal: expect.any(AbortSignal),
     });
   });
 
@@ -38,6 +40,7 @@ describe("CliDeckApi", () => {
       method: "POST",
       headers: { Accept: "application/json", Authorization: "Bearer secret-token", "Content-Type": "application/json" },
       body: JSON.stringify({ text: "hello" }),
+      signal: expect.any(AbortSignal),
     });
   });
 
@@ -49,6 +52,7 @@ describe("CliDeckApi", () => {
 
     expect(fetchMock).toHaveBeenCalledWith("http://192.168.1.20:7878/agent-console/api/sessions/session%20key/timeline?limit=120&before=42", {
       headers: { Accept: "application/json", Authorization: "Bearer secret-token" },
+      signal: expect.any(AbortSignal),
     });
   });
 
@@ -71,7 +75,25 @@ describe("CliDeckApi", () => {
 
     expect(fetchMock).toHaveBeenCalledWith("http://192.168.1.20:7878/agent-console/api/mobile/ping", {
       headers: { Accept: "application/json", Authorization: "Bearer secret-token" },
+      signal: expect.any(AbortSignal),
     });
+  });
+
+  it("times out stalled LAN requests", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(
+      (_input: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        }),
+    ) as unknown as typeof fetch;
+    const api = new CliDeckApi(profile, fetchMock, 25);
+
+    const request = api.ping();
+    const assertion = expect(request).rejects.toThrow("CliDeck request timed out");
+    await vi.advanceTimersByTimeAsync(25);
+
+    await assertion;
   });
 
   it("rejects public HTTP targets before sending requests", async () => {

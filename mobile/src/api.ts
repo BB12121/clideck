@@ -3,6 +3,7 @@ import type { ApprovalDecision, Profile, ScreenKeyAction, SendRoute, SnapshotRes
 
 type FetchLike = typeof fetch;
 
+const REQUEST_TIMEOUT_MS = 10_000;
 const defaultFetch: FetchLike = (input, init) => globalThis.fetch(input, init);
 
 export class CliDeckApi {
@@ -11,6 +12,7 @@ export class CliDeckApi {
   constructor(
     private readonly profile: Profile,
     private readonly fetcher: FetchLike = defaultFetch,
+    private readonly requestTimeoutMs = REQUEST_TIMEOUT_MS,
   ) {
     if (!isAllowedLanHttpHost(profile.host)) {
       throw new Error("Only private LAN HTTP hosts are allowed");
@@ -67,13 +69,32 @@ export class CliDeckApi {
   }
 
   private async request(path: string, init: RequestInit): Promise<unknown> {
-    const response = await this.fetcher(`${this.baseUrl}${path}`, init);
-    const data = await readJson(response);
-    if (!response.ok) {
-      const message = typeof data.detail === "string" ? data.detail : `CliDeck request failed with ${response.status}`;
-      throw new Error(message);
+    const controller = typeof AbortController === "undefined" ? null : new AbortController();
+    let timedOut = false;
+    const timeout = controller
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, this.requestTimeoutMs)
+      : null;
+    try {
+      const response = await this.fetcher(`${this.baseUrl}${path}`, controller ? { ...init, signal: controller.signal } : init);
+      const data = await readJson(response);
+      if (!response.ok) {
+        const message = typeof data.detail === "string" ? data.detail : `CliDeck request failed with ${response.status}`;
+        throw new Error(message);
+      }
+      return data;
+    } catch (error) {
+      if (timedOut || isAbortError(error)) {
+        throw new Error("CliDeck request timed out. Check that the desktop LAN service is running and reachable.");
+      }
+      throw error;
+    } finally {
+      if (timeout) {
+        clearTimeout(timeout);
+      }
     }
-    return data;
   }
 
   private authHeaders(): Record<string, string> {
@@ -82,6 +103,10 @@ export class CliDeckApi {
       Authorization: `Bearer ${this.profile.token}`,
     };
   }
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
 }
 
 async function readJson(response: Response): Promise<Record<string, unknown>> {
