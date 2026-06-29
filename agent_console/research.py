@@ -295,13 +295,12 @@ def build_research_plan_preview(
         server = _select_server(enabled, spec["tags"])
         if server is None:
             warnings.append(f"no enabled server available for {spec['phase']}")
-        launch_full_access = bool(server and server.codex_command == "codex --dangerously-bypass-approvals-and-sandbox")
         decision = effective_permission(
             run.permission_profile,
             server.permission_ceiling if server else "plan_only",
             spec["risk"],
             server,
-            launch_full_access=launch_full_access,
+            launch_full_access=False,
         )
         shard = ResearchShard(
             id=f"shard-{spec['slug']}",
@@ -339,14 +338,18 @@ def render_shard_prompt(run: ResearchRun, shard: ResearchShard, assignment: str 
         f"Assignment:\n{task}\n\n"
         "Use ARIS as the main workflow system. Prefer the named skills and workflows implied by this phase.\n\n"
         f"Phase:\n{shard.phase}\n\n"
-        f"Remote working directory:\n{shard.remote_cwd or '~'}\n\n"
+        f"Remote working directory:\n{shard.remote_cwd or '~'}\n"
+        "Use the existing remote working directory. Do not rsync, sync full workspaces, or create an isolated workspace unless the assignment explicitly asks Codex itself to clone or create inside that cwd.\n"
+        "One shard runs in one remote screen session.\n\n"
         f"Permission constraints:\n{shard.permission_profile or run.permission_profile}\n\n"
         f"Expected artifacts:\n{artifacts}\n\n"
+        "Artifact collection and reporting must stick to expected or whitelisted small ARIS artifacts, and avoid datasets, checkpoints, W&B, and full workspace copies.\n"
         "When done, write or update the expected artifacts, then report a concise handoff:\n"
         "- completed work\n"
         "- artifact paths\n"
         "- blockers\n"
         "- proposed next shards, if any\n\n"
+        "This summary and handoff is operational and must stay operational; it must not claim final scientific verdicts without the relevant ARIS review, result-to-claim, or deterministic verification gate.\n"
         "Do not claim final scientific acceptance without the relevant ARIS review, result-to-claim, or deterministic verification gate."
     )
 

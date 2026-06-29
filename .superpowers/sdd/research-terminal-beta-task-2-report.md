@@ -119,3 +119,44 @@ Result:
 
 - Updated `effective_permission(...)` so only `ask_before_dispatch` starts with `requires_approval=True`.
 - Added a focused regression test that asserts `manual_follow_up` at low risk can dispatch without per-shard approval.
+
+## Task 2 Re-Review Fix Addendum
+
+Addressed the re-review findings around Research Terminal Beta planning safety:
+
+- `build_research_plan_preview(...)` now always previews with `launch_full_access=False`, so it does not auto-propose full-access Codex just because a saved server command is dangerous.
+- `render_shard_prompt(...)` now states the beta contract explicitly: use the existing remote working directory, do not rsync or sync full workspaces, avoid isolated workspace creation unless the assignment explicitly asks Codex to clone/create inside that cwd, keep one shard in one remote screen session, restrict artifact collection to expected or whitelisted small ARIS artifacts, and keep the summary/handoff operational rather than a final scientific verdict.
+
+### TDD Evidence
+
+#### RED
+
+Command:
+
+```bash
+python -m unittest tests.agent_console.test_research -v
+```
+
+Observed failures before the fix:
+
+- `test_build_plan_preview_does_not_auto_propose_full_access_codex ... FAIL`
+  - `AssertionError: 'full_access_codex' unexpectedly found in ['full_access_codex']`
+- `test_render_shard_prompt_contains_aris_contract ... FAIL`
+  - missing contract text for the existing remote working directory, rsync/full-workspace restrictions, one-screen-session rule, whitelisted artifact scope, and operational handoff language
+
+#### GREEN
+
+Command:
+
+```bash
+python -m unittest tests.agent_console.test_research -v
+```
+
+Result:
+
+- `Ran 19 tests in 0.044s`
+- `OK`
+
+### Notes
+
+The existing permission tests stayed intact, including `manual_follow_up`, high-risk gating, server ceiling behavior, and explicit full-access gating. The preview fix only removed the accidental full-access auto-proposal path from plan generation; explicit `effective_permission(..., launch_full_access=True)` callers are unchanged.

@@ -281,6 +281,36 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertIn("RESEARCH_BRIEF.md", preview["aris_inventory"])
         self.assertIn("requires_approval", preview["shards"][2]["permission"])
 
+    def test_build_plan_preview_does_not_auto_propose_full_access_codex(self):
+        from agent_console.research import build_research_plan_preview
+
+        run = ResearchRun(
+            id="rt-safe-preview",
+            title="Safe preview",
+            objective="Plan a low-risk shard without proposing full-access Codex by default.",
+            permission_profile="full_auto_within_budget",
+            budget=ResearchBudget(max_shards=1),
+        )
+        servers = [
+            ResearchServer(
+                id="gpu-a",
+                label="GPU A",
+                ssh="gpu",
+                remote_cwd="/repo",
+                codex_command="codex --dangerously-bypass-approvals-and-sandbox",
+                allow_full_access_codex=True,
+                permission_ceiling="full_auto_within_budget",
+                tags=["idea"],
+            )
+        ]
+
+        preview = build_research_plan_preview(run, servers)
+
+        permission = preview["shards"][0]["permission"]
+        self.assertNotIn("full_access_codex", permission["hard_confirmations"])
+        self.assertTrue(permission["allowed_to_dispatch"])
+        self.assertFalse(permission["requires_approval"])
+
     def test_render_shard_prompt_contains_aris_contract(self):
         from agent_console.research import render_shard_prompt
 
@@ -298,7 +328,13 @@ class ResearchModelPersistenceTests(unittest.TestCase):
 
         self.assertIn("You are shard shard-idea for Research Run rt-test.", prompt)
         self.assertIn("Use ARIS as the main workflow system.", prompt)
+        self.assertIn("Use the existing remote working directory.", prompt)
+        self.assertIn("Do not rsync", prompt)
+        self.assertIn("one remote screen session", prompt)
+        self.assertIn("whitelisted small ARIS artifacts", prompt)
+        self.assertIn("avoid datasets, checkpoints, W&B, and full workspace copies", prompt)
         self.assertIn("idea-stage/IDEA_REPORT.md", prompt)
+        self.assertIn("must stay operational", prompt)
         self.assertIn("Do not claim final scientific acceptance", prompt)
 
     def test_research_conversation_jsonl_round_trip(self):
