@@ -160,3 +160,45 @@ Result:
 ### Notes
 
 The existing permission tests stayed intact, including `manual_follow_up`, high-risk gating, server ceiling behavior, and explicit full-access gating. The preview fix only removed the accidental full-access auto-proposal path from plan generation; explicit `effective_permission(..., launch_full_access=True)` callers are unchanged.
+
+## Task 2 Re-Review Fix Addendum 2
+
+Addressed the remaining prompt contract findings for `render_shard_prompt(...)`:
+
+- the prompt now states that artifact collection and reporting are whitelist-based and size-bounded, with explicit per-file and total size limits
+- the prompt now explicitly forbids pulling full logs and full `.git/` contents by default
+- the contract test now asserts those phrases directly so the behavior stays pinned
+
+### TDD Evidence
+
+#### RED
+
+Command:
+
+```bash
+python -m unittest tests.agent_console.test_research -v
+```
+
+Observed failure:
+
+- `test_render_shard_prompt_contains_aris_contract ... FAIL`
+- `AssertionError: 'whitelist-based' not found in ...`
+
+#### GREEN
+
+Command:
+
+```bash
+python -m unittest tests.agent_console.test_research -v
+```
+
+Result:
+
+- `Ran 19 tests in 0.069s`
+- `OK`
+
+### Code Change
+
+- Updated `render_shard_prompt(...)` to explicitly describe whitelist-based, size-bounded artifact handling with per-file and total size limits.
+- Added default exclusions for full logs and full `.git/` contents in the prompt text.
+- Extended `test_render_shard_prompt_contains_aris_contract` with focused assertions for the new contract language.
