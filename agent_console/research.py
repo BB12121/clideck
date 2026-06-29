@@ -339,7 +339,7 @@ def render_shard_prompt(run: ResearchRun, shard: ResearchShard, assignment: str 
         "Use ARIS as the main workflow system. Prefer the named skills and workflows implied by this phase.\n\n"
         f"Phase:\n{shard.phase}\n\n"
         f"Remote working directory:\n{shard.remote_cwd or '~'}\n"
-        "Use the existing remote working directory. Do not rsync, sync full workspaces, or create an isolated workspace unless the assignment explicitly asks Codex itself to clone or create inside that cwd.\n"
+        "Use the existing remote working directory. Do not rsync, sync full workspaces, or create isolated workspaces; the first beta must not create isolated workspaces.\n"
         "One shard runs in one remote screen session.\n\n"
         f"Permission constraints:\n{shard.permission_profile or run.permission_profile}\n\n"
         f"Expected artifacts:\n{artifacts}\n\n"

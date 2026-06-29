@@ -202,3 +202,46 @@ Result:
 - Updated `render_shard_prompt(...)` to explicitly describe whitelist-based, size-bounded artifact handling with per-file and total size limits.
 - Added default exclusions for full logs and full `.git/` contents in the prompt text.
 - Extended `test_render_shard_prompt_contains_aris_contract` with focused assertions for the new contract language.
+
+## Task 2 Review Fix Addendum 3
+
+Addressed the last prompt-contract review finding for `render_shard_prompt(...)`:
+
+- removed the isolated-workspace escape hatch from the beta prompt
+- made the prompt say the first beta uses the existing remote working directory and must not create isolated workspaces
+- added a focused assertion that fails if the old `unless` wording returns
+
+### TDD Evidence
+
+#### RED
+
+Command:
+
+```bash
+python -m unittest tests.agent_console.test_research -v
+```
+
+Observed failure:
+
+- `test_render_shard_prompt_contains_aris_contract ... FAIL`
+- `AssertionError: 'unless the assignment explicitly asks' unexpectedly found in ...`
+
+This showed the prompt still allowed an isolated-workspace escape hatch.
+
+#### GREEN
+
+Command:
+
+```bash
+python -m unittest tests.agent_console.test_research -v
+```
+
+Result:
+
+- `Ran 19 tests in 0.076s`
+- `OK`
+
+### Code Change
+
+- Updated `render_shard_prompt(...)` so it now says the first beta must not create isolated workspaces, while still allowing work inside the existing `remote_cwd`.
+- Extended the prompt contract test with a direct `assertNotIn` on the old `unless the assignment explicitly asks` phrase and a positive assertion for the new no-isolated-workspaces wording.

@@ -330,6 +330,8 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertIn("Use ARIS as the main workflow system.", prompt)
         self.assertIn("Use the existing remote working directory.", prompt)
         self.assertIn("Do not rsync", prompt)
+        self.assertNotIn("unless the assignment explicitly asks", prompt)
+        self.assertIn("must not create isolated workspaces", prompt)
         self.assertIn("one remote screen session", prompt)
         self.assertIn("whitelist-based", prompt)
         self.assertIn("size-bounded", prompt)
