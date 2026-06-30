@@ -8,9 +8,11 @@ from agent_console.research import (
     PlanPatch,
     ProjectEvent,
     ResourceRequest,
+    ResearchGpu,
     ResearchIntent,
     ResearchProject,
     ResearchBudget,
+    ResearchResourceSnapshot,
     ResearchRun,
     ResearchServer,
     ResearchShard,
@@ -19,18 +21,22 @@ from agent_console.research import (
     delete_research_server,
     generate_plan_patch_from_event,
     import_research_server_from_host,
+    latest_resource_snapshots,
     load_or_create_research_project,
     load_plan_patches,
     load_project_events,
     load_research_projects,
+    load_resource_snapshots,
     load_research_runs,
     load_research_servers,
     load_research_shards,
+    resource_snapshot_from_probe_payload,
     research_run_from_payload,
     research_server_from_payload,
     research_server_to_host_config,
     save_plan_patch,
     save_research_project,
+    save_resource_snapshot,
     save_research_run,
     save_research_server,
     save_research_shards,
@@ -191,6 +197,51 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(events[0].payload["message"], "Explore low-bit KV cache compression.")
         self.assertEqual(patch.status, "proposed")
         self.assertEqual(patches[0].operations[0]["op"], "update_intent")
+
+    def test_resource_snapshot_round_trip_and_latest_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            server = ResearchServer(id="gpu-a", label="GPU A", ssh="alice@gpu-a", remote_cwd="/repo")
+            snapshot = resource_snapshot_from_probe_payload(
+                server,
+                {
+                    "online": True,
+                    "remote_cwd_ok": True,
+                    "loadavg_1m": 1.25,
+                    "disk_free_gb": 480,
+                    "gpus": [
+                        {
+                            "index": 0,
+                            "name": "NVIDIA RTX 4090",
+                            "memory_total_mb": 24564,
+                            "memory_free_mb": 21012,
+                            "utilization_gpu": 8,
+                            "temperature_c": 45,
+                        }
+                    ],
+                    "screen_sessions": ["rt-test-shard-lit"],
+                    "active_research_shards": 1,
+                    "probe_status": "ok",
+                },
+            )
+            save_resource_snapshot(snapshot, path)
+            loaded = load_resource_snapshots(path)
+            latest = latest_resource_snapshots(path, ttl_seconds=120)
+
+        self.assertEqual(loaded[0].server_id, "gpu-a")
+        self.assertTrue(loaded[0].online)
+        self.assertEqual(loaded[0].gpus[0].memory_free_mb, 21012)
+        self.assertEqual(latest[0].server_label, "GPU A")
+
+    def test_failed_resource_snapshot_is_conservative(self):
+        server = ResearchServer(id="gpu-a", label="GPU A", ssh="alice@gpu-a", remote_cwd="/repo")
+
+        snapshot = resource_snapshot_from_probe_payload(server, {}, error="ssh exited with code 255")
+
+        self.assertFalse(snapshot.online)
+        self.assertFalse(snapshot.remote_cwd_ok)
+        self.assertEqual(snapshot.probe_status, "failed")
+        self.assertIn("ssh exited", snapshot.error)
 
     def test_load_or_create_research_project_defaults_to_suggest_next(self):
         with tempfile.TemporaryDirectory() as tmp:

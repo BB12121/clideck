@@ -1029,6 +1029,98 @@ main()
 """
 
 
+REMOTE_RESEARCH_RESOURCE_PROBE = r"""
+import json
+import os
+import subprocess
+
+REMOTE_CWD = __REMOTE_CWD_JSON__
+
+def run(command, timeout=4):
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    except Exception as exc:
+        return type("Result", (), {"returncode": 1, "stdout": "", "stderr": str(exc)})()
+
+def parse_int(value):
+    try:
+        return int(str(value).strip())
+    except Exception:
+        return None
+
+def disk_free_gb(path):
+    result = run(["df", "-Pk", path])
+    if result.returncode != 0:
+        return None
+    lines = [line.split() for line in result.stdout.splitlines() if line.strip()]
+    if len(lines) < 2 or len(lines[1]) < 4:
+        return None
+    free_kb = parse_int(lines[1][3])
+    return None if free_kb is None else int(free_kb / 1024 / 1024)
+
+def loadavg_1m():
+    try:
+        with open("/proc/loadavg", "r", encoding="utf-8") as handle:
+            return float(handle.read().split()[0])
+    except Exception:
+        return None
+
+def screen_sessions():
+    result = run(["screen", "-ls"])
+    if result.returncode != 0:
+        return []
+    sessions = []
+    for line in result.stdout.splitlines():
+        stripped = line.strip()
+        if "." not in stripped or "(" not in stripped:
+            continue
+        token = stripped.split(None, 1)[0]
+        if token:
+            sessions.append(token)
+    return sessions
+
+def gpus():
+    query = "index,name,memory.total,memory.free,utilization.gpu,temperature.gpu"
+    result = run(["nvidia-smi", "--query-gpu=" + query, "--format=csv,noheader,nounits"])
+    if result.returncode != 0:
+        return []
+    rows = []
+    for line in result.stdout.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 6:
+            continue
+        rows.append({
+            "index": parse_int(parts[0]) or 0,
+            "name": parts[1],
+            "memory_total_mb": parse_int(parts[2]),
+            "memory_free_mb": parse_int(parts[3]),
+            "utilization_gpu": parse_int(parts[4]),
+            "temperature_c": parse_int(parts[5]),
+        })
+    return rows
+
+def main():
+    cwd = os.path.expanduser(REMOTE_CWD or "~")
+    cwd_ok = os.path.isdir(cwd)
+    sessions = screen_sessions()
+    gpu_rows = gpus()
+    status = "ok" if cwd_ok else "partial"
+    print(json.dumps({
+        "online": True,
+        "remote_cwd_ok": cwd_ok,
+        "loadavg_1m": loadavg_1m(),
+        "disk_free_gb": disk_free_gb(cwd) if cwd_ok else None,
+        "gpus": gpu_rows,
+        "screen_sessions": sessions,
+        "active_research_shards": len([item for item in sessions if "rt-" in item]),
+        "probe_status": status,
+        "error": None if cwd_ok else "remote cwd is unavailable",
+    }))
+
+main()
+"""
+
+
 def collect_ssh_snapshot(
     host_id: str,
     host_label: str,
@@ -1068,6 +1160,29 @@ def collect_ssh_snapshot(
         screen_sessions=_parse_screen_sessions(payload.get("screen_sessions")),
         errors=_parse_errors(payload.get("errors"), host_id),
     )
+
+
+def probe_ssh_research_resources(
+    ssh_target: str,
+    remote_cwd: str,
+    password: str | None = None,
+    timeout_seconds: int = 15,
+) -> tuple[dict[str, Any], str | None]:
+    probe = REMOTE_RESEARCH_RESOURCE_PROBE.replace("__REMOTE_CWD_JSON__", json.dumps(remote_cwd or "~"))
+    try:
+        result = _run_probe(ssh_target, probe, password, timeout_seconds)
+    except Exception as exc:
+        return {}, str(exc)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        return {}, detail or f"ssh exited with code {result.returncode}"
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        return {}, f"invalid resource probe JSON: {exc}"
+    if not isinstance(payload, dict):
+        return {}, "resource probe returned non-object JSON"
+    return payload, None
 
 
 def read_ssh_timeline(

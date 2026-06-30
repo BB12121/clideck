@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import calendar
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ ARTIFACT_STATUSES = {"not_collected", "collected", "partial", "failed"}
 RISK_LEVELS = {"low", "medium", "high"}
 ORCHESTRATION_MODES = {"manual", "suggest_next", "auto_safe", "budgeted_auto"}
 RESOURCE_GPU_MODES = {"none", "preferred", "required"}
+RESOURCE_PROBE_STATUSES = {"ok", "partial", "failed"}
 EVENT_TYPES = {
     "user_message",
     "assistant_message",
@@ -320,6 +322,70 @@ class ResourceRequest:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass
+class ResearchGpu:
+    index: int
+    name: str = ""
+    memory_total_mb: int | None = None
+    memory_free_mb: int | None = None
+    utilization_gpu: int | None = None
+    temperature_c: int | None = None
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any]) -> "ResearchGpu":
+        return cls(
+            index=_non_negative_int(row.get("index", 0), "gpu.index"),
+            name=_text(row.get("name"), ""),
+            memory_total_mb=_optional_non_negative_int(row.get("memory_total_mb"), "gpu.memory_total_mb"),
+            memory_free_mb=_optional_non_negative_int(row.get("memory_free_mb"), "gpu.memory_free_mb"),
+            utilization_gpu=_optional_non_negative_int(row.get("utilization_gpu"), "gpu.utilization_gpu"),
+            temperature_c=_optional_int(row.get("temperature_c"), "gpu.temperature_c"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ResearchResourceSnapshot:
+    server_id: str
+    server_label: str
+    observed_at: str = field(default_factory=now_iso)
+    online: bool = False
+    remote_cwd_ok: bool = False
+    loadavg_1m: float | None = None
+    disk_free_gb: int | None = None
+    gpus: list[ResearchGpu] = field(default_factory=list)
+    screen_sessions: list[str] = field(default_factory=list)
+    active_research_shards: int = 0
+    probe_status: str = "failed"
+    error: str | None = None
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any]) -> "ResearchResourceSnapshot":
+        gpus = row.get("gpus")
+        loadavg = row.get("loadavg_1m")
+        return cls(
+            server_id=_required_text(row.get("server_id"), "server_id"),
+            server_label=_text(row.get("server_label"), row.get("server_id")),
+            observed_at=_text(row.get("observed_at"), now_iso()),
+            online=_bool(row.get("online"), False, "online"),
+            remote_cwd_ok=_bool(row.get("remote_cwd_ok"), False, "remote_cwd_ok"),
+            loadavg_1m=float(loadavg) if isinstance(loadavg, (int, float)) and not isinstance(loadavg, bool) else None,
+            disk_free_gb=_optional_non_negative_int(row.get("disk_free_gb"), "disk_free_gb"),
+            gpus=[ResearchGpu.from_dict(item) for item in gpus if isinstance(item, dict)] if isinstance(gpus, list) else [],
+            screen_sessions=_text_list(row.get("screen_sessions")),
+            active_research_shards=_non_negative_int(row.get("active_research_shards", 0), "active_research_shards"),
+            probe_status=_choice(_text(row.get("probe_status"), "failed"), RESOURCE_PROBE_STATUSES, "probe_status"),
+            error=_optional_text(row.get("error")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["gpus"] = [gpu.to_dict() for gpu in self.gpus]
+        return data
 
 
 @dataclass
@@ -967,6 +1033,69 @@ def save_plan_patch(patch: PlanPatch, path: Path | None = None) -> PlanPatch:
     return saved
 
 
+def resource_snapshot_from_probe_payload(
+    server: ResearchServer,
+    payload: dict[str, Any],
+    error: str | None = None,
+) -> ResearchResourceSnapshot:
+    if error:
+        return ResearchResourceSnapshot(
+            server_id=server.id,
+            server_label=server.label,
+            online=False,
+            remote_cwd_ok=False,
+            probe_status="failed",
+            error=error,
+        )
+    row = dict(payload)
+    row["server_id"] = server.id
+    row["server_label"] = server.label
+    row["observed_at"] = now_iso()
+    row["probe_status"] = _choice(_text(row.get("probe_status"), "ok"), RESOURCE_PROBE_STATUSES, "probe_status")
+    row["online"] = _bool(row.get("online"), True, "online")
+    row["remote_cwd_ok"] = _bool(row.get("remote_cwd_ok"), False, "remote_cwd_ok")
+    return ResearchResourceSnapshot.from_dict(row)
+
+
+def load_resource_snapshots(path: Path | None = None) -> list[ResearchResourceSnapshot]:
+    rows = load_research_state(path).get("resource_snapshots")
+    return [ResearchResourceSnapshot.from_dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def save_resource_snapshot(snapshot: ResearchResourceSnapshot, path: Path | None = None) -> ResearchResourceSnapshot:
+    target = path or STATE_FILE
+    state = load_research_state(target)
+    rows = [row for row in load_resource_snapshots(target) if row.server_id != snapshot.server_id]
+    saved = ResearchResourceSnapshot.from_dict(snapshot.to_dict())
+    rows.append(saved)
+    rows.sort(key=lambda row: row.observed_at)
+    state["resource_snapshots"] = [row.to_dict() for row in rows[-200:]]
+    state.setdefault("projects", [project.to_dict() for project in load_research_projects(target)])
+    state.setdefault("runs", [run.to_dict() for run in load_research_runs(target)])
+    state.setdefault("shards", {})
+    state.setdefault("events", {})
+    state.setdefault("patches", {})
+    write_research_state(state, target)
+    return saved
+
+
+def latest_resource_snapshots(path: Path | None = None, ttl_seconds: int = 120) -> list[ResearchResourceSnapshot]:
+    snapshots = load_resource_snapshots(path)
+    if ttl_seconds <= 0:
+        return snapshots
+    now_seconds = time.time()
+    fresh: list[ResearchResourceSnapshot] = []
+    for snapshot in snapshots:
+        try:
+            observed = time.strptime(snapshot.observed_at, "%Y-%m-%dT%H:%M:%SZ")
+            age = now_seconds - calendar.timegm(observed)
+        except ValueError:
+            age = ttl_seconds + 1
+        if age <= ttl_seconds:
+            fresh.append(snapshot)
+    return fresh
+
+
 def _select_server(servers: list[ResearchServer], tags: list[str]) -> ResearchServer | None:
     lowered = [tag.lower() for tag in tags]
     for server in servers:
@@ -1197,6 +1326,26 @@ def _bool(value: Any, default: bool, field: str) -> bool:
 def _positive_int(value: Any, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{field} must be a positive integer")
+    return value
+
+
+def _non_negative_int(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field} must be a non-negative integer")
+    return value
+
+
+def _optional_non_negative_int(value: Any, field: str) -> int | None:
+    if value is None:
+        return None
+    return _non_negative_int(value, field)
+
+
+def _optional_int(value: Any, field: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field} must be an integer")
     return value
 
 

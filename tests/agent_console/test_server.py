@@ -391,6 +391,43 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(response.json()["server"]["remote_cwd"], "/aris")
         load.assert_called_once_with()
 
+    def test_research_server_probe_saves_resource_snapshot(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/repo"},
+            )
+            with patch.object(
+                server,
+                "probe_ssh_research_resources",
+                return_value=(
+                    {
+                        "online": True,
+                        "remote_cwd_ok": True,
+                        "disk_free_gb": 100,
+                        "gpus": [{"index": 0, "name": "RTX 4090", "memory_total_mb": 24564, "memory_free_mb": 22000}],
+                        "screen_sessions": [],
+                        "active_research_shards": 0,
+                        "probe_status": "ok",
+                    },
+                    None,
+                ),
+            ) as probe:
+                response = client.post("/api/research/servers/probe", json={"server_id": "gpu-a"})
+                resources = client.get("/api/research/servers/resources")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["snapshots"][0]["server_id"], "gpu-a")
+        self.assertEqual(response.json()["snapshots"][0]["gpus"][0]["memory_free_mb"], 22000)
+        self.assertEqual(resources.json()["snapshots"][0]["probe_status"], "ok")
+        probe.assert_called_once_with("alice@gpu-a", "/repo", password=None, timeout_seconds=15)
+
     def test_research_run_chat_generates_plan_preview(self):
         from agent_console import server
 

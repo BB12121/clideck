@@ -24,6 +24,7 @@ from agent_console.collectors.local import collect_local_snapshot
 from agent_console.collectors.ssh import (
     collect_ssh_artifacts,
     collect_ssh_snapshot,
+    probe_ssh_research_resources,
     read_ssh_screen_capture,
     read_ssh_timeline,
     send_ssh_screen_input,
@@ -56,20 +57,21 @@ from agent_console.research import (
     generate_plan_patch_from_event,
     import_research_server_from_host,
     load_or_create_research_project,
-    load_plan_patches,
     load_project_events,
     load_research_messages,
-    load_research_projects,
+    load_resource_snapshots,
     load_research_runs,
     load_research_servers,
     load_research_shards,
     project_event_id,
     render_shard_prompt,
+    resource_snapshot_from_probe_payload,
     research_project_run_from_chat_payload,
     research_run_from_payload,
     research_screen_name,
     research_server_from_payload,
     research_server_to_host_config,
+    save_resource_snapshot,
     save_plan_patch,
     save_research_project,
     save_research_run,
@@ -547,6 +549,30 @@ def create_app() -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"server": research_server.to_public_dict(), "servers": [row.to_public_dict() for row in servers]}
+
+    @app.post("/api/research/servers/probe")
+    def api_probe_research_servers(payload: dict[str, Any] = Body(default={})) -> dict:
+        requested_id = _payload_optional_text(payload, "server_id")
+        servers = load_research_servers(_research_servers_path(app))
+        selected = [server for server in servers if server.enabled and (requested_id is None or server.id == requested_id)]
+        if requested_id and not selected:
+            raise HTTPException(status_code=404, detail="research server not found")
+        snapshots = []
+        for research_server in selected:
+            probe_payload, error = probe_ssh_research_resources(
+                research_server.ssh,
+                research_server.remote_cwd,
+                password=research_server.password,
+                timeout_seconds=research_server.command_timeout_seconds,
+            )
+            snapshot = resource_snapshot_from_probe_payload(research_server, probe_payload, error)
+            saved = save_resource_snapshot(snapshot, _research_state_path(app))
+            snapshots.append(saved.to_dict())
+        return {"snapshots": snapshots}
+
+    @app.get("/api/research/servers/resources")
+    def api_research_server_resources() -> dict:
+        return {"snapshots": [snapshot.to_dict() for snapshot in load_resource_snapshots(_research_state_path(app))]}
 
     @app.get("/api/research/runs")
     def api_research_runs() -> dict:
