@@ -60,6 +60,7 @@ from agent_console.research import (
     load_project_events,
     load_research_projects,
     load_research_messages,
+    latest_resource_snapshots,
     load_resource_snapshots,
     load_research_runs,
     load_research_servers,
@@ -78,6 +79,7 @@ from agent_console.research import (
     save_research_run,
     save_research_server,
     save_research_shards,
+    schedule_research_shards,
     write_collected_artifacts,
 )
 
@@ -711,6 +713,13 @@ def create_app() -> FastAPI:
                 _research_state_path(app),
             )
             preview = build_research_plan_preview(saved_run, load_research_servers(_research_servers_path(app)), _aris_inventory())
+            snapshots = latest_resource_snapshots(_research_state_path(app), ttl_seconds=120)
+            decisions = schedule_research_shards(
+                saved_run,
+                saved_shards,
+                load_research_servers(_research_servers_path(app)),
+                snapshots,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
@@ -722,8 +731,8 @@ def create_app() -> FastAPI:
             "events": [event.to_dict() for event in load_project_events(saved_project.id, _research_state_path(app))],
             "patch": saved_patch.to_dict(),
             "shards": [shard.to_dict() for shard in saved_shards],
-            "resource_snapshots": [],
-            "dispatch_decisions": [],
+            "resource_snapshots": [snapshot.to_dict() for snapshot in snapshots],
+            "dispatch_decisions": [decision.to_dict() for decision in decisions],
         }
 
     @app.post("/api/research/runs/{run_id}/plan")
@@ -740,6 +749,24 @@ def create_app() -> FastAPI:
             "run": saved_run.to_dict(),
             "preview": preview,
             "shards": [shard.to_dict() for shard in saved_shards],
+        }
+
+    @app.post("/api/research/runs/{run_id}/schedule")
+    def api_research_schedule(run_id: str) -> dict:
+        run = _research_run_or_404(app, run_id)
+        shards = load_research_shards(run.id, _research_state_path(app))
+        snapshots = latest_resource_snapshots(_research_state_path(app), ttl_seconds=120)
+        decisions = schedule_research_shards(
+            run,
+            shards,
+            load_research_servers(_research_servers_path(app)),
+            snapshots,
+        )
+        return {
+            "run": run.to_dict(),
+            "resource_snapshots": [snapshot.to_dict() for snapshot in snapshots],
+            "dispatch_decisions": [decision.to_dict() for decision in decisions],
+            "shards": [shard.to_dict() for shard in shards],
         }
 
     @app.post("/api/research/runs/{run_id}/dispatch")

@@ -34,6 +34,8 @@ from agent_console.research import (
     research_run_from_payload,
     research_server_from_payload,
     research_server_to_host_config,
+    SchedulerDecision,
+    schedule_research_shards,
     save_plan_patch,
     save_research_project,
     save_resource_snapshot,
@@ -242,6 +244,91 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertFalse(snapshot.remote_cwd_ok)
         self.assertEqual(snapshot.probe_status, "failed")
         self.assertIn("ssh exited", snapshot.error)
+
+    def test_scheduler_holds_when_resource_snapshot_is_unknown(self):
+        run = ResearchRun(id="rt-test", title="Test", objective="Explore", permission_profile="auto_safe_tasks")
+        shard = ResearchShard(
+            id="shard-lit",
+            run_id="rt-test",
+            title="Lit",
+            phase="research_lit",
+            status="draft",
+            risk="low",
+            resource_request=ResourceRequest(kind="literature", gpu="none", preferred_tags=["cheap"]),
+        )
+        server = ResearchServer(id="cpu-a", label="CPU A", ssh="cpu", remote_cwd="/repo", tags=["cheap"])
+
+        decisions = schedule_research_shards(run, [shard], [server], [])
+
+        self.assertEqual(decisions[0].decision, "hold")
+        self.assertIn("no fresh resource snapshot", decisions[0].blocking_reasons)
+        self.assertIsNone(decisions[0].server_id)
+
+    def test_scheduler_matches_gpu_vram_and_permission_approval(self):
+        run = ResearchRun(id="rt-test", title="Test", objective="Explore", permission_profile="ask_before_dispatch")
+        shard = ResearchShard(
+            id="shard-smoke",
+            run_id="rt-test",
+            title="Smoke",
+            phase="smoke_experiment",
+            status="draft",
+            risk="medium",
+            resource_request=ResourceRequest(
+                kind="smoke_experiment",
+                gpu="required",
+                min_vram_gb=20,
+                preferred_tags=["4090"],
+                min_disk_free_gb=20,
+            ),
+        )
+        server = ResearchServer(
+            id="gpu-a",
+            label="GPU A",
+            ssh="gpu",
+            remote_cwd="/repo",
+            tags=["4090", "cheap"],
+            permission_ceiling="full_auto_within_budget",
+        )
+        snapshot = ResearchResourceSnapshot(
+            server_id="gpu-a",
+            server_label="GPU A",
+            online=True,
+            remote_cwd_ok=True,
+            disk_free_gb=100,
+            gpus=[ResearchGpu(index=0, name="RTX 4090", memory_total_mb=24564, memory_free_mb=22000, utilization_gpu=5)],
+            probe_status="ok",
+        )
+
+        decisions = schedule_research_shards(run, [shard], [server], [snapshot])
+
+        self.assertEqual(decisions[0].decision, "ask")
+        self.assertEqual(decisions[0].server_id, "gpu-a")
+        self.assertIn("requires approval before dispatch", decisions[0].reasons)
+
+    def test_scheduler_blocks_incomplete_dependencies(self):
+        run = ResearchRun(id="rt-test", title="Test", objective="Explore")
+        shard = ResearchShard(
+            id="shard-smoke",
+            run_id="rt-test",
+            title="Smoke",
+            phase="smoke_experiment",
+            depends_on=["shard-lit"],
+            resource_request=ResourceRequest(kind="smoke_experiment", gpu="none"),
+        )
+        server = ResearchServer(id="cpu-a", label="CPU A", ssh="cpu", remote_cwd="/repo")
+        snapshot = ResearchResourceSnapshot(
+            server_id="cpu-a",
+            server_label="CPU A",
+            online=True,
+            remote_cwd_ok=True,
+            disk_free_gb=20,
+            probe_status="ok",
+        )
+
+        decisions = schedule_research_shards(run, [shard], [server], [snapshot])
+
+        self.assertEqual(decisions[0].decision, "blocked")
+        self.assertIn("dependency shard-lit is incomplete", decisions[0].blocking_reasons)
 
     def test_load_or_create_research_project_defaults_to_suggest_next(self):
         with tempfile.TemporaryDirectory() as tmp:

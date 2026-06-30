@@ -748,8 +748,12 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertIn("intent", data)
         self.assertIn("events", data)
         self.assertIn("patch", data)
-        self.assertEqual(data["dispatch_decisions"], [])
         self.assertEqual(data["resource_snapshots"], [])
+        self.assertGreaterEqual(len(data["dispatch_decisions"]), 1)
+        self.assertTrue(all(row["decision"] == "hold" for row in data["dispatch_decisions"]))
+        self.assertTrue(
+            all("no fresh resource snapshot" in row["blocking_reasons"] for row in data["dispatch_decisions"])
+        )
         start.assert_not_called()
 
     def test_research_project_chat_appends_to_existing_run(self):
@@ -819,7 +823,37 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(data["events"][0]["type"], "user_message")
         self.assertEqual(data["patch"]["status"], "applied")
         self.assertGreaterEqual(len(data["shards"]), 2)
-        self.assertEqual(data["dispatch_decisions"], [])
+        self.assertGreaterEqual(len(data["dispatch_decisions"]), 1)
+        self.assertTrue(all(row["decision"] == "hold" for row in data["dispatch_decisions"]))
+        self.assertTrue(
+            all("no fresh resource snapshot" in row["blocking_reasons"] for row in data["dispatch_decisions"])
+        )
+        start.assert_not_called()
+
+    def test_research_schedule_returns_decisions_without_dispatch(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post("/api/research/servers", json={"id": "cpu-a", "label": "CPU A", "ssh": "cpu", "remote_cwd": "/repo"})
+            chat = client.post("/api/research/projects/chat", json={"project_id": "current", "message": "Explore KV cache compression with literature."})
+            run_id = chat.json()["run"]["id"]
+            with patch.object(
+                server,
+                "probe_ssh_research_resources",
+                return_value=({"online": True, "remote_cwd_ok": True, "disk_free_gb": 30, "gpus": [], "screen_sessions": [], "active_research_shards": 0, "probe_status": "ok"}, None),
+            ):
+                client.post("/api/research/servers/probe", json={"server_id": "cpu-a"})
+            with patch.object(server, "start_ssh_screen_session") as start:
+                response = client.post(f"/api/research/runs/{run_id}/schedule")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertGreaterEqual(len(response.json()["dispatch_decisions"]), 1)
+        self.assertIn(response.json()["dispatch_decisions"][0]["decision"], ["ready", "ask"])
         start.assert_not_called()
 
     def test_research_project_chat_followup_updates_same_project_without_duplicate_shards(self):

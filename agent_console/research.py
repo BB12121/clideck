@@ -29,6 +29,7 @@ RISK_LEVELS = {"low", "medium", "high"}
 ORCHESTRATION_MODES = {"manual", "suggest_next", "auto_safe", "budgeted_auto"}
 RESOURCE_GPU_MODES = {"none", "preferred", "required"}
 RESOURCE_PROBE_STATUSES = {"ok", "partial", "failed"}
+SCHEDULER_DECISIONS = {"ready", "queue", "hold", "ask", "blocked"}
 EVENT_TYPES = {
     "user_message",
     "assistant_message",
@@ -386,6 +387,30 @@ class ResearchResourceSnapshot:
         data = asdict(self)
         data["gpus"] = [gpu.to_dict() for gpu in self.gpus]
         return data
+
+
+@dataclass
+class SchedulerDecision:
+    shard_id: str
+    decision: str
+    server_id: str | None = None
+    score: float = 0.0
+    reasons: list[str] = field(default_factory=list)
+    blocking_reasons: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any]) -> "SchedulerDecision":
+        return cls(
+            shard_id=_required_text(row.get("shard_id"), "shard_id"),
+            decision=_choice(_text(row.get("decision"), "hold"), SCHEDULER_DECISIONS, "decision"),
+            server_id=_optional_text(row.get("server_id")),
+            score=float(row.get("score")) if isinstance(row.get("score"), (int, float)) and not isinstance(row.get("score"), bool) else 0.0,
+            reasons=_text_list(row.get("reasons")),
+            blocking_reasons=_text_list(row.get("blocking_reasons")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass
@@ -831,6 +856,132 @@ def research_screen_name(run_id: str, shard_id: str) -> str:
 
 def active_shard_count(server_id: str, shards: list[ResearchShard]) -> int:
     return sum(1 for shard in shards if shard.server_id == server_id and shard.status in ACTIVE_SHARD_STATUSES)
+
+
+def schedule_research_shards(
+    run: ResearchRun,
+    shards: list[ResearchShard],
+    servers: list[ResearchServer],
+    snapshots: list[ResearchResourceSnapshot],
+) -> list[SchedulerDecision]:
+    shard_by_id = {shard.id: shard for shard in shards}
+    snapshot_by_server = {snapshot.server_id: snapshot for snapshot in snapshots}
+    enabled_servers = [server for server in servers if server.enabled]
+    decisions: list[SchedulerDecision] = []
+    for shard in shards:
+        if shard.status in {"running", "dispatching", "completed", "collected", "failed"}:
+            continue
+        dependency_blocks = [
+            f"dependency {dep_id} is incomplete"
+            for dep_id in shard.depends_on
+            if shard_by_id.get(dep_id) is None or shard_by_id[dep_id].status not in {"completed", "collected"}
+        ]
+        if dependency_blocks:
+            decisions.append(SchedulerDecision(shard_id=shard.id, decision="blocked", blocking_reasons=dependency_blocks))
+            continue
+        candidates: list[SchedulerDecision] = []
+        hold_reasons: list[str] = []
+        for server in enabled_servers:
+            snapshot = snapshot_by_server.get(server.id)
+            if snapshot is None:
+                hold_reasons.append("no fresh resource snapshot")
+                continue
+            blocking = _resource_blocks(shard, server, snapshot, shards)
+            if blocking:
+                hold_reasons.extend(blocking)
+                continue
+            permission = effective_permission(
+                run.permission_profile,
+                server.permission_ceiling,
+                shard.risk,
+                server,
+                launch_full_access=server.codex_command == "codex --dangerously-bypass-approvals-and-sandbox",
+            )
+            if not permission.allowed_to_dispatch:
+                candidates.append(
+                    SchedulerDecision(
+                        shard_id=shard.id,
+                        decision="blocked",
+                        server_id=server.id,
+                        reasons=permission.reasons,
+                        blocking_reasons=permission.hard_confirmations or permission.reasons,
+                    )
+                )
+                continue
+            score, reasons = _resource_score(shard, server, snapshot)
+            if permission.requires_approval:
+                reasons.append("requires approval before dispatch")
+                decision = "ask"
+            else:
+                decision = "ready"
+            candidates.append(SchedulerDecision(shard_id=shard.id, decision=decision, server_id=server.id, score=score, reasons=reasons))
+        if candidates:
+            candidates.sort(key=lambda row: row.score, reverse=True)
+            decisions.append(candidates[0])
+        else:
+            reason = "no enabled server" if not enabled_servers else "no eligible server"
+            unique_blocks = sorted(set(hold_reasons or [reason]))
+            decisions.append(SchedulerDecision(shard_id=shard.id, decision="hold", blocking_reasons=unique_blocks))
+    return decisions
+
+
+def _resource_blocks(
+    shard: ResearchShard,
+    server: ResearchServer,
+    snapshot: ResearchResourceSnapshot,
+    shards: list[ResearchShard],
+) -> list[str]:
+    blocks: list[str] = []
+    request = shard.resource_request
+    if not snapshot.online:
+        blocks.append("server is offline")
+    if not snapshot.remote_cwd_ok:
+        blocks.append("remote cwd is unavailable")
+    if snapshot.probe_status == "failed":
+        blocks.append("resource probe failed")
+    if snapshot.disk_free_gb is None or snapshot.disk_free_gb < request.min_disk_free_gb:
+        blocks.append("insufficient disk space")
+    if active_shard_count(server.id, shards) >= server.max_concurrent_shards:
+        blocks.append("server concurrency limit reached")
+    if request.gpu == "required" and not snapshot.gpus:
+        blocks.append("required GPU is missing")
+    if request.gpu in {"required", "preferred"} and request.min_vram_gb:
+        required_mb = request.min_vram_gb * 1024
+        if not any((gpu.memory_free_mb or 0) >= required_mb for gpu in snapshot.gpus):
+            blocks.append(f"free VRAM below {request.min_vram_gb} GB")
+    return blocks
+
+
+def _resource_score(
+    shard: ResearchShard,
+    server: ResearchServer,
+    snapshot: ResearchResourceSnapshot,
+) -> tuple[float, list[str]]:
+    request = shard.resource_request
+    server_tags = {tag.lower() for tag in server.tags}
+    preferred = {tag.lower() for tag in request.preferred_tags}
+    avoided = {tag.lower() for tag in request.avoid_tags}
+    matched = sorted(server_tags.intersection(preferred))
+    avoided_matches = sorted(server_tags.intersection(avoided))
+    score = 0.5
+    reasons: list[str] = ["server online", "remote cwd ok"]
+    if matched:
+        score += 0.2 * len(matched)
+        reasons.append("matches tags: " + ", ".join(matched))
+    if avoided_matches:
+        score -= 0.3 * len(avoided_matches)
+        reasons.append("avoid tags present: " + ", ".join(avoided_matches))
+    if request.gpu == "none":
+        score += 0.1
+        reasons.append("no GPU required")
+    elif snapshot.gpus:
+        free_mb = max((gpu.memory_free_mb or 0) for gpu in snapshot.gpus)
+        score += min(0.25, free_mb / 100000)
+        reasons.append(f"best free VRAM: {int(free_mb / 1024)} GB")
+    if snapshot.active_research_shards == 0:
+        score += 0.1
+        reasons.append("no active research shards observed")
+    return max(0.0, min(score, 1.0)), reasons
 
 
 def write_collected_artifacts(
