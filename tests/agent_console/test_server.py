@@ -428,6 +428,74 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(resources.json()["snapshots"][0]["probe_status"], "ok")
         probe.assert_called_once_with("alice@gpu-a", "/repo", password=None, timeout_seconds=15)
 
+    def test_research_server_probe_appends_resource_snapshot_project_event(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/repo"},
+            )
+            created = client.post(
+                "/api/research/projects/chat",
+                json={
+                    "project_id": "current",
+                    "title": "Compression project",
+                    "message": "Start a current project for probe events.",
+                },
+            )
+            with (
+                patch.object(
+                    server,
+                    "probe_ssh_research_resources",
+                    return_value=(
+                        {
+                            "online": True,
+                            "remote_cwd_ok": True,
+                            "disk_free_gb": 100,
+                            "gpus": [
+                                {"index": 0, "name": "RTX 4090", "memory_total_mb": 24564, "memory_free_mb": 22000}
+                            ],
+                            "screen_sessions": [],
+                            "active_research_shards": 0,
+                            "probe_status": "ok",
+                        },
+                        None,
+                    ),
+                ) as probe,
+                patch.object(server, "start_ssh_screen_session") as start,
+            ):
+                response = client.post(
+                    "/api/research/servers/probe",
+                    json={"server_id": "gpu-a", "project_id": "current"},
+                )
+                followup = client.post(
+                    "/api/research/projects/chat",
+                    json={
+                        "project_id": "current",
+                        "run_id": created.json()["run"]["id"],
+                        "message": "Show the timeline again.",
+                    },
+                )
+
+        self.assertEqual(created.status_code, 200)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(followup.status_code, 200)
+        self.assertEqual(response.json()["snapshots"][0]["server_id"], "gpu-a")
+        self.assertTrue(
+            any(
+                event["type"] == "resource_snapshot" and event["subject_id"] == "gpu-a"
+                for event in followup.json()["events"]
+            )
+        )
+        probe.assert_called_once_with("alice@gpu-a", "/repo", password=None, timeout_seconds=15)
+        start.assert_not_called()
+
     def test_research_run_chat_generates_plan_preview(self):
         from agent_console import server
 

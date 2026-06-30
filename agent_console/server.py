@@ -58,6 +58,7 @@ from agent_console.research import (
     import_research_server_from_host,
     load_or_create_research_project,
     load_project_events,
+    load_research_projects,
     load_research_messages,
     load_resource_snapshots,
     load_research_runs,
@@ -553,11 +554,24 @@ def create_app() -> FastAPI:
     @app.post("/api/research/servers/probe")
     def api_probe_research_servers(payload: dict[str, Any] = Body(default={})) -> dict:
         requested_id = _payload_optional_text(payload, "server_id")
+        requested_project_id = _payload_optional_text(payload, "project_id")
         servers = load_research_servers(_research_servers_path(app))
         selected = [server for server in servers if server.enabled and (requested_id is None or server.id == requested_id)]
         if requested_id and not selected:
             raise HTTPException(status_code=404, detail="research server not found")
+        project = None
+        if requested_project_id:
+            for candidate in load_research_projects(_research_state_path(app)):
+                if candidate.id == requested_project_id:
+                    project = candidate
+                    break
+        else:
+            for candidate in load_research_projects(_research_state_path(app)):
+                if candidate.id == "current":
+                    project = candidate
+                    break
         snapshots = []
+        events = []
         for research_server in selected:
             probe_payload, error = probe_ssh_research_resources(
                 research_server.ssh,
@@ -568,7 +582,28 @@ def create_app() -> FastAPI:
             snapshot = resource_snapshot_from_probe_payload(research_server, probe_payload, error)
             saved = save_resource_snapshot(snapshot, _research_state_path(app))
             snapshots.append(saved.to_dict())
-        return {"snapshots": snapshots}
+            if project is not None:
+                event = append_project_event(
+                    ProjectEvent(
+                        id=project_event_id(),
+                        project_id=project.id,
+                        run_id=project.active_run_id,
+                        type="resource_snapshot",
+                        source="probe",
+                        subject_id=research_server.id,
+                        payload={
+                            "server_id": saved.server_id,
+                            "probe_status": saved.probe_status,
+                            "online": saved.online,
+                            "remote_cwd_ok": saved.remote_cwd_ok,
+                            "error": saved.error,
+                            "observed_at": saved.observed_at,
+                        },
+                    ),
+                    _research_state_path(app),
+                )
+                events.append(event.to_dict())
+        return {"snapshots": snapshots, "events": events}
 
     @app.get("/api/research/servers/resources")
     def api_research_server_resources() -> dict:
