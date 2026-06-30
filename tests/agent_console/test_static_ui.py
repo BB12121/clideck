@@ -57,6 +57,13 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("function renderResearchResources", html)
         self.assertIn("function renderResearchDispatchDecisions", html)
 
+    def test_research_probe_events_are_preserved_and_dispatch_separator_is_plain_ascii(self):
+        html = STATIC_HTML.read_text(encoding="utf-8")
+
+        self.assertIn("state.researchEvents = data.events || state.researchEvents || [];", html)
+        self.assertNotIn("路", html)
+        self.assertNotIn("璺", html)
+
     def test_non_dialogue_events_are_grouped_in_chat_rendering(self):
         html = STATIC_HTML.read_text(encoding="utf-8")
 

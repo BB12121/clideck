@@ -3394,7 +3394,7 @@
       }
       els.researchDispatchDecisions.innerHTML = decisions.map((decision) => `
         <div class="research-card">
-          <strong>${escapeHtml(decision.shard_id || "shard")} 路 ${escapeHtml(decision.decision || "hold")}</strong>
+          <strong>${escapeHtml(decision.shard_id || "shard")} - ${escapeHtml(decision.decision || "hold")}</strong>
           <div class="screen-status">${escapeHtml(decision.server_id || "no server selected")}</div>
           <div class="muted">${escapeHtml([...(decision.reasons || []), ...(decision.blocking_reasons || [])].join(", "))}</div>
         </div>
@@ -3568,6 +3568,7 @@
         });
         const data = await parseResearchJsonResponse(response);
         state.researchResourceSnapshots = data.snapshots || [];
+        state.researchEvents = data.events || state.researchEvents || [];
         state.researchStatus = "Resource probe updated.";
       } catch (error) {
         state.researchStatus = error.message;
