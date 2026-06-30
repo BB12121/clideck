@@ -884,6 +884,33 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(len(shard_ids), len(set(shard_ids)))
         self.assertIn("shard-smoke", shard_ids)
 
+    def test_research_collect_records_project_artifact_event_when_project_exists(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post("/api/research/servers", json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/repo"})
+            chat = client.post("/api/research/projects/chat", json={"project_id": "current", "message": "Explore KV cache compression."})
+            run_id = chat.json()["run"]["id"]
+            client.post(f"/api/research/runs/{run_id}/plan")
+            with patch.object(
+                server,
+                "collect_ssh_artifacts",
+                return_value=([{"path": "RESEARCH_BRIEF.md", "size": 5, "content": "brief"}], [], None),
+            ):
+                response = client.post(f"/api/research/runs/{run_id}/shards/shard-idea/collect")
+            events = client.post(
+                "/api/research/projects/chat",
+                json={"project_id": "current", "run_id": run_id, "message": "What changed after collection?"},
+            ).json()["events"]
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(any(event["type"] == "artifact_collected" and event["subject_id"] == "shard-idea" for event in events))
+
     def test_api_hosts_returns_configured_metadata_without_password(self):
         from agent_console import server
 
