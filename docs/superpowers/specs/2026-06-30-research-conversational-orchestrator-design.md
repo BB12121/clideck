@@ -9,6 +9,12 @@ terminal maintains a structured research state behind the chat: project intent,
 plan revisions, shard graph, resource requests, live server resource snapshots,
 dispatch decisions, collected artifacts, and next-step proposals.
 
+The orchestrator is a continuous project control loop, not a one-shot task
+launcher. A conversation may start the project, but later progress should be
+driven by repeated events: user messages, resource changes, shard completions,
+artifact collection, failures, review results, and explicit approvals. Each
+event can produce a new plan patch and another dispatch decision.
+
 This is not a replacement for ARIS. ARIS remains the research workflow contract:
 skills create the scientific artifacts, fan-out shards generate breadth, and
 quality or acceptance gates remain cross-model or deterministic. CliDeck owns
@@ -55,6 +61,7 @@ dispatch:
 ```text
 Project Chat
   -> Project Intent Ledger
+  -> Project Event Log
   -> PlanPatch
   -> Shard Graph
   -> Live Resource Probe
@@ -81,17 +88,33 @@ The system should respond by updating the research project state:
 - Explain which actions are ready, queued, blocked, or need approval.
 - Dispatch only when permission policy allows it.
 
+The same loop should continue after the first dispatch:
+
+```text
+shard completes -> collect artifacts -> summarize evidence -> propose next
+shards -> check live resources -> queue/dispatch/ask -> repeat
+```
+
+The user can steer this loop conversationally at any point:
+
+```text
+Stop using the A100 for now. Send literature follow-up to the cheap CPU server,
+then run only the smallest smoke experiment when a 4090 has 20 GB free.
+```
+
 ## Principles
 
 1. Conversation is the primary interface.
 2. Structured state is the source of truth.
 3. Every chat turn may produce a plan patch.
-4. Dispatch is separate from planning.
-5. Server configuration is editable, but dispatch uses live resource probes.
-6. Unknown resource state is conservative: queue, hold, or ask.
-7. Same-family fan-out may generate candidates but must not judge final quality.
-8. Scientific verdicts remain ARIS-gated.
-9. The existing CliDeck dashboard, Hosts page, session pages, and mobile pairing
+4. Non-chat events may also produce plan patches.
+5. Dispatch is separate from planning.
+6. The scheduler may run repeatedly throughout the project.
+7. Server configuration is editable, but dispatch uses live resource probes.
+8. Unknown resource state is conservative: queue, hold, or ask.
+9. Same-family fan-out may generate candidates but must not judge final quality.
+10. Scientific verdicts remain ARIS-gated.
+11. The existing CliDeck dashboard, Hosts page, session pages, and mobile pairing
    must stay untouched.
 
 ## Core Concepts
@@ -116,6 +139,31 @@ over time, but the first implementation can keep one active run per project.
   "updated_at": "..."
 }
 ```
+
+### ProjectEvent
+
+ProjectEvent is the durable timeline of everything that can move the project
+forward. Chat is one event type, not the only event type.
+
+```json
+{
+  "id": "evt-20260630-0012",
+  "project_id": "current",
+  "run_id": "rt-...",
+  "type": "user_message|resource_snapshot|shard_started|shard_completed|artifact_collected|shard_failed|approval_granted|approval_denied|review_verdict",
+  "source": "chat|probe|dispatcher|collector|reviewer|user",
+  "subject_id": "shard-kv-lit",
+  "payload": {
+    "summary": "Collected IDEA_REPORT.md from shard-kv-lit",
+    "artifact_paths": ["idea-stage/IDEA_REPORT.md"]
+  },
+  "created_at": "..."
+}
+```
+
+The orchestrator reads the recent event log plus project state to decide what
+to do next. This prevents the system from becoming a single chat endpoint that
+forgets asynchronous progress between user turns.
 
 ### Conversation Message
 
@@ -176,6 +224,15 @@ against the project state. This makes the system auditable and lets the UI show
 The first implementation can generate PlanPatch deterministically from rules
 and templates. A later implementation may call a planner agent, but the planner
 must still emit PlanPatch JSON that the server validates.
+
+PlanPatch is used for both chat-driven and event-driven changes. Examples:
+
+- User says "avoid A100" -> patch updates intent constraints and reschedules
+  ready shards.
+- Resource probe says 4090 is free -> patch moves a queued smoke shard to ready.
+- Shard completes -> patch creates follow-up analysis or artifact collection
+  shards.
+- Review verdict blocks a claim -> patch creates revision or ablation shards.
 
 ### Shard Graph
 
@@ -248,7 +305,15 @@ dispatch request may reuse a fresh snapshot, but must refresh if stale.
 
 ## Scheduling Model
 
-Scheduling is a filter-then-score pipeline.
+Scheduling is a filter-then-score pipeline that can be invoked repeatedly. It
+is not tied to only the initial chat turn. It should run when:
+
+- User asks for new work or changes constraints.
+- A resource probe updates server capacity.
+- A shard completes, fails, or becomes blocked.
+- Artifacts are collected.
+- Approval is granted or denied.
+- The user presses a manual schedule/dispatch action.
 
 ### Hard Filters
 
@@ -313,13 +378,35 @@ Hard confirmations always override automation:
 - Workspace sync or large artifact transfer.
 - Any final scientific quality verdict.
 
-## Chat Turn Flow
+## Continuous Orchestration Loop
+
+The orchestrator should use a small-step loop:
+
+```text
+1. Record event.
+2. Load project, run, shard graph, resource snapshots, and recent artifacts.
+3. Generate or select a PlanPatch.
+4. Validate and apply safe patch operations.
+5. Run scheduler for ready/queued shards.
+6. Apply permission policy.
+7. Execute at most the actions allowed by policy and current resources.
+8. Record resulting events.
+9. Append a concise assistant-visible summary when the event came from chat or
+   when the user needs attention.
+```
+
+This loop may be triggered by chat, manual UI actions, resource refreshes, or
+monitoring events. It must be idempotent: rerunning it with the same project
+state should not duplicate shard dispatches or artifact collection.
+
+### Chat Turn Flow
 
 ```text
 1. User sends message.
-2. Server appends user message.
+2. Server appends user message and records a user_message event.
 3. Build context:
    - project intent
+   - project event log
    - recent messages
    - current shards
    - ARIS inventory
@@ -342,6 +429,27 @@ Hard confirmations always override automation:
 The early implementation can stop at step 8 and return decisions without
 automatic dispatch. The next slice can enable `auto_safe_tasks`.
 
+### Progress Event Flow
+
+```text
+1. Monitor detects shard completion or user clicks Collect.
+2. Server records shard_completed or artifact_collected event.
+3. Collector stores whitelisted artifacts.
+4. Orchestrator summarizes newly collected evidence.
+5. Orchestrator proposes follow-up PlanPatch:
+   - more literature
+   - smoke experiment
+   - ablation
+   - review/audit
+   - summary only
+6. Scheduler checks resources.
+7. Permission policy decides hold/ask/dispatch.
+8. UI shows "next actions" inside the same project conversation.
+```
+
+This is the behavior that makes Research Terminal a research process manager
+rather than a batch launcher.
+
 ## API Additions
 
 Suggested endpoints:
@@ -355,6 +463,9 @@ Suggested endpoints:
 - `GET /api/research/servers/resources`
 - `POST /api/research/runs/{run_id}/schedule`
 - `POST /api/research/runs/{run_id}/dispatch-ready`
+- `GET /api/research/projects/{project_id}/events`
+- `POST /api/research/projects/{project_id}/events`
+- `POST /api/research/projects/{project_id}/orchestrate`
 
 The current `/api/research/projects/chat` can evolve without breaking callers by
 adding response fields:
@@ -365,6 +476,7 @@ adding response fields:
   "run": {},
   "messages": [],
   "intent": {},
+  "events": [],
   "plan_revision": {},
   "patch": {},
   "shards": [],
@@ -379,9 +491,12 @@ The Project Chat panel stays primary. Below or beside it, show compact
 operational sections:
 
 - Plan changes from the latest message.
+- Project event timeline for dispatches, completions, resource changes, and
+  collected artifacts.
 - Shard graph grouped by phase and status.
 - Dispatch decisions: ready, queued, held, blocked, approval needed.
 - Live resource snapshot per server with age and probe status.
+- Suggested next actions generated from recent events.
 - Operations panel for server editing and manual run controls.
 
 Recommended labels:
@@ -392,9 +507,15 @@ Recommended labels:
 - "Blocked"
 - "Running"
 - "Collected"
+- "Next suggested"
 
 The UI should avoid requiring the user to think in run ids first. Run ids and
 server probes remain visible for debugging and control.
+
+The conversation transcript should remain the narrative surface. Operational
+events may be collapsed into compact rows such as "Collected 2 artifacts from
+shard-kv-lit" or "Queued smoke experiment until 4090 has 20 GB free." The user
+should be able to reply directly to those events.
 
 ## ARIS Compatibility
 
@@ -419,6 +540,8 @@ claim support unless the relevant ARIS gate is invoked.
 - Server offline: hold shards and show retry action.
 - Resource busy: queue shards and re-check later.
 - Shard dependency incomplete: hold with dependency reason.
+- Duplicate orchestration trigger: no-op if shard/event already has a recorded
+  outcome.
 - Dispatch failure: mark shard failed or queued depending on error type.
 - Artifact collection partial: preserve collected files and list skipped paths.
 - Planner emits invalid patch: reject patch, append assistant error, keep state
@@ -429,10 +552,12 @@ claim support unless the relevant ARIS gate is invoked.
 ### Phase A: Durable Project Intent and PlanPatch
 
 - Add ResearchProject persistence.
+- Add ProjectEvent persistence.
 - Add PlanPatch schema and validator.
 - Update project chat endpoint to produce and apply deterministic patches.
 - Preserve existing fixed preview as fallback.
-- Add tests for multi-turn intent updates and patch validation.
+- Add tests for multi-turn intent updates, event recording, idempotent patch
+  application, and patch validation.
 
 ### Phase B: Dynamic Shard Graph
 
@@ -453,6 +578,7 @@ claim support unless the relevant ARIS gate is invoked.
 - Implement filter-then-score scheduler.
 - Return dispatch decisions from project chat and schedule endpoint.
 - Add queue/hold/blocked status reasons.
+- Make scheduling idempotent across repeated chat and progress events.
 - Add tests for dynamic resource matching and unknown-resource conservatism.
 
 ### Phase E: Permissioned Auto-Dispatch
@@ -466,23 +592,38 @@ claim support unless the relevant ARIS gate is invoked.
 
 - Poll running shards.
 - Collect artifacts opportunistically when completed.
+- Record progress events.
 - Feed artifact summaries into the next project chat context.
 - Generate next-step proposals as PlanPatch, not free-form commands.
+- Re-run scheduler after resource and progress events.
+
+### Phase G: Continuous Auto-Progress Policies
+
+- Add a per-project `orchestration_mode`:
+  - `manual`: chat and buttons only.
+  - `suggest_next`: propose follow-up patches after events.
+  - `auto_safe`: automatically continue low-risk no-GPU steps.
+  - `budgeted_auto`: continue within explicit budget and approval policy.
+- Add tests that continuous mode does not bypass permission, resource, or ARIS
+  quality gates.
 
 ## First Implementation Slice Recommendation
 
 Implement Phase A and the read-only part of Phase C first:
 
 1. Durable project intent.
-2. PlanPatch JSON schema.
-3. Deterministic patch generation for common chat intents:
+2. Project event log.
+3. PlanPatch JSON schema.
+4. Deterministic patch generation for common chat and progress events:
    - add direction
    - add constraint
    - create idea/lit shard
    - create smoke experiment shard
    - request no dispatch / safe dispatch
-4. Resource probe endpoint and resource snapshot model.
-5. UI display of latest resource state.
+   - react to shard completed
+   - react to resource available
+5. Resource probe endpoint and resource snapshot model.
+6. UI display of latest resource state and project events.
 
 Do not enable automatic dispatch in the first slice. Once the state model and
 resource probes are stable, enable `auto_safe_tasks` as a separate tested
@@ -500,4 +641,6 @@ feature.
   server tag for now?
 - Should `auto_safe_tasks` include coding-only shards on trusted CPU servers, or
   only literature/idea/summary shards?
-
+- Should progress events append visible assistant messages automatically, or
+  only update a collapsed event timeline unless user attention is needed?
+- What is the default continuous mode: `manual` or `suggest_next`?
