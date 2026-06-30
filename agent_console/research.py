@@ -25,6 +25,21 @@ RUN_STATUSES = {"draft", "planned", "dispatching", "running", "collecting", "sum
 SHARD_STATUSES = {"draft", "queued", "dispatching", "running", "waiting", "completed", "failed", "collecting", "collected"}
 ARTIFACT_STATUSES = {"not_collected", "collected", "partial", "failed"}
 RISK_LEVELS = {"low", "medium", "high"}
+ORCHESTRATION_MODES = {"manual", "suggest_next", "auto_safe", "budgeted_auto"}
+EVENT_TYPES = {
+    "user_message",
+    "assistant_message",
+    "resource_snapshot",
+    "shard_started",
+    "shard_completed",
+    "artifact_collected",
+    "shard_failed",
+    "approval_granted",
+    "approval_denied",
+    "review_verdict",
+    "summary_created",
+}
+PLAN_PATCH_STATUSES = {"proposed", "applied", "rejected"}
 ACTIVE_SHARD_STATUSES = {"dispatching", "running", "waiting", "collecting"}
 DEFAULT_ARTIFACT_PATTERNS = [
     "RESEARCH_BRIEF.md",
@@ -79,6 +94,113 @@ class ResearchBudget:
         max_gpu_hours = _optional_positive_int(row.get("max_gpu_hours"), "budget.max_gpu_hours")
         max_shards = _positive_int(row.get("max_shards", 4), "budget.max_shards")
         return cls(max_gpu_hours=max_gpu_hours, max_shards=max_shards)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ResearchIntent:
+    direction: str = ""
+    constraints: list[str] = field(default_factory=list)
+    preferred_workflows: list[str] = field(default_factory=list)
+    open_questions: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any] | None) -> "ResearchIntent":
+        data = row if isinstance(row, dict) else {}
+        return cls(
+            direction=_text(data.get("direction"), ""),
+            constraints=_text_list(data.get("constraints")),
+            preferred_workflows=_text_list(data.get("preferred_workflows")),
+            open_questions=_text_list(data.get("open_questions")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ResearchProject:
+    id: str
+    title: str
+    active_run_id: str | None = None
+    intent: ResearchIntent = field(default_factory=ResearchIntent)
+    orchestration_mode: str = "suggest_next"
+    created_at: str = field(default_factory=now_iso)
+    updated_at: str = field(default_factory=now_iso)
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any]) -> "ResearchProject":
+        return cls(
+            id=_required_text(row.get("id"), "id"),
+            title=_required_text(row.get("title"), "title"),
+            active_run_id=_optional_text(row.get("active_run_id")),
+            intent=ResearchIntent.from_dict(row.get("intent") if isinstance(row.get("intent"), dict) else None),
+            orchestration_mode=_choice(_text(row.get("orchestration_mode"), "suggest_next"), ORCHESTRATION_MODES, "orchestration_mode"),
+            created_at=_text(row.get("created_at"), now_iso()),
+            updated_at=_text(row.get("updated_at"), now_iso()),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["intent"] = self.intent.to_dict()
+        return data
+
+
+@dataclass
+class ProjectEvent:
+    id: str
+    project_id: str
+    run_id: str | None
+    type: str
+    source: str
+    subject_id: str | None = None
+    payload: dict[str, Any] = field(default_factory=dict)
+    created_at: str = field(default_factory=now_iso)
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any]) -> "ProjectEvent":
+        payload = row.get("payload")
+        return cls(
+            id=_required_text(row.get("id"), "id"),
+            project_id=_required_text(row.get("project_id"), "project_id"),
+            run_id=_optional_text(row.get("run_id")),
+            type=_choice(_text(row.get("type"), "user_message"), EVENT_TYPES, "type"),
+            source=_required_text(row.get("source"), "source"),
+            subject_id=_optional_text(row.get("subject_id")),
+            payload=payload if isinstance(payload, dict) else {},
+            created_at=_text(row.get("created_at"), now_iso()),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class PlanPatch:
+    id: str
+    project_id: str
+    run_id: str
+    source_event_id: str | None
+    operations: list[dict[str, Any]] = field(default_factory=list)
+    status: str = "proposed"
+    created_at: str = field(default_factory=now_iso)
+    applied_at: str | None = None
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any]) -> "PlanPatch":
+        operations = row.get("operations")
+        return cls(
+            id=_required_text(row.get("id"), "id"),
+            project_id=_required_text(row.get("project_id"), "project_id"),
+            run_id=_required_text(row.get("run_id"), "run_id"),
+            source_event_id=_optional_text(row.get("source_event_id")),
+            operations=[item for item in operations if isinstance(item, dict)] if isinstance(operations, list) else [],
+            status=_choice(_text(row.get("status"), "proposed"), PLAN_PATCH_STATUSES, "status"),
+            created_at=_text(row.get("created_at"), now_iso()),
+            applied_at=_optional_text(row.get("applied_at")),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -479,6 +601,101 @@ def load_research_messages(run_id: str, runs_dir: Path | None = None) -> list[di
 
 def _conversation_path(run_id: str, runs_dir: Path | None) -> Path:
     return (runs_dir or RUNS_DIR) / slugify(run_id, "run") / "conversation.jsonl"
+
+
+def project_event_id() -> str:
+    return f"evt-{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 100000:05d}"
+
+
+def plan_patch_id() -> str:
+    return f"patch-{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 100000:05d}"
+
+
+def load_research_projects(path: Path | None = None) -> list[ResearchProject]:
+    rows = load_research_state(path).get("projects")
+    return [ResearchProject.from_dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def save_research_project(project: ResearchProject, path: Path | None = None) -> ResearchProject:
+    target = path or STATE_FILE
+    state = load_research_state(target)
+    rows = [row for row in load_research_projects(target) if row.id != project.id]
+    saved = replace(project, updated_at=now_iso())
+    rows.append(saved)
+    rows.sort(key=lambda row: row.created_at)
+    state["projects"] = [row.to_dict() for row in rows]
+    state.setdefault("runs", [run.to_dict() for run in load_research_runs(target)])
+    state.setdefault("shards", {})
+    state.setdefault("events", {})
+    state.setdefault("patches", {})
+    write_research_state(state, target)
+    return saved
+
+
+def load_or_create_research_project(
+    project_id: str,
+    title: str,
+    run_id: str | None,
+    path: Path | None = None,
+) -> ResearchProject:
+    normalized_id = _required_text(project_id, "project_id")
+    for project in load_research_projects(path):
+        if project.id == normalized_id:
+            if run_id and project.active_run_id != run_id:
+                return save_research_project(replace(project, active_run_id=run_id), path)
+            return project
+    return save_research_project(
+        ResearchProject(
+            id=normalized_id,
+            title=_text(title, "Current workspace research"),
+            active_run_id=run_id,
+            orchestration_mode="suggest_next",
+        ),
+        path,
+    )
+
+
+def load_project_events(project_id: str, path: Path | None = None) -> list[ProjectEvent]:
+    rows = load_research_state(path).get("events", {}).get(project_id)
+    return [ProjectEvent.from_dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def append_project_event(event: ProjectEvent, path: Path | None = None) -> ProjectEvent:
+    target = path or STATE_FILE
+    state = load_research_state(target)
+    events = state.setdefault("events", {})
+    rows = [row.to_dict() for row in load_project_events(event.project_id, target)]
+    saved = ProjectEvent.from_dict(event.to_dict())
+    rows.append(saved.to_dict())
+    events[event.project_id] = rows[-500:]
+    state.setdefault("projects", [project.to_dict() for project in load_research_projects(target)])
+    state.setdefault("runs", [run.to_dict() for run in load_research_runs(target)])
+    state.setdefault("shards", {})
+    state.setdefault("patches", {})
+    write_research_state(state, target)
+    return saved
+
+
+def load_plan_patches(project_id: str, path: Path | None = None) -> list[PlanPatch]:
+    rows = load_research_state(path).get("patches", {}).get(project_id)
+    return [PlanPatch.from_dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def save_plan_patch(patch: PlanPatch, path: Path | None = None) -> PlanPatch:
+    target = path or STATE_FILE
+    state = load_research_state(target)
+    patches = state.setdefault("patches", {})
+    rows = [row for row in load_plan_patches(patch.project_id, target) if row.id != patch.id]
+    saved = PlanPatch.from_dict(patch.to_dict())
+    rows.append(saved)
+    rows.sort(key=lambda row: row.created_at)
+    patches[patch.project_id] = [row.to_dict() for row in rows[-200:]]
+    state.setdefault("projects", [project.to_dict() for project in load_research_projects(target)])
+    state.setdefault("runs", [run.to_dict() for run in load_research_runs(target)])
+    state.setdefault("shards", {})
+    state.setdefault("events", {})
+    write_research_state(state, target)
+    return saved
 
 
 def _select_server(servers: list[ResearchServer], tags: list[str]) -> ResearchServer | None:

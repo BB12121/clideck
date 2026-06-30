@@ -5,18 +5,29 @@ from pathlib import Path
 
 from agent_console.config import HostConfig
 from agent_console.research import (
+    PlanPatch,
+    ProjectEvent,
+    ResearchIntent,
+    ResearchProject,
     ResearchBudget,
     ResearchRun,
     ResearchServer,
     ResearchShard,
+    append_project_event,
     delete_research_server,
     import_research_server_from_host,
+    load_or_create_research_project,
+    load_plan_patches,
+    load_project_events,
+    load_research_projects,
     load_research_runs,
     load_research_servers,
     load_research_shards,
     research_run_from_payload,
     research_server_from_payload,
     research_server_to_host_config,
+    save_plan_patch,
+    save_research_project,
     save_research_run,
     save_research_server,
     save_research_shards,
@@ -127,6 +138,68 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(runs[0].budget.max_shards, 3)
         self.assertEqual(shards[0].id, "shard-idea")
         self.assertEqual(shards[0].artifact_status, "not_collected")
+
+    def test_research_project_event_and_patch_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            project = ResearchProject(
+                id="current",
+                title="Compression project",
+                active_run_id="rt-test",
+                intent=ResearchIntent(
+                    direction="LLM inference compression",
+                    constraints=["avoid large GPU runs"],
+                    preferred_workflows=["idea-discovery"],
+                    open_questions=["which KV cache lens is promising?"],
+                ),
+            )
+            saved_project = save_research_project(project, path)
+            event = append_project_event(
+                ProjectEvent(
+                    id="evt-test",
+                    project_id="current",
+                    run_id="rt-test",
+                    type="user_message",
+                    source="chat",
+                    payload={"message": "Explore low-bit KV cache compression."},
+                ),
+                path,
+            )
+            patch = save_plan_patch(
+                PlanPatch(
+                    id="patch-test",
+                    project_id="current",
+                    run_id="rt-test",
+                    source_event_id=event.id,
+                    operations=[
+                        {"op": "update_intent", "path": "/direction", "value": "low-bit KV cache compression"}
+                    ],
+                ),
+                path,
+            )
+
+            projects = load_research_projects(path)
+            events = load_project_events("current", path)
+            patches = load_plan_patches("current", path)
+
+        self.assertEqual(saved_project.intent.direction, "LLM inference compression")
+        self.assertEqual(projects[0].active_run_id, "rt-test")
+        self.assertEqual(events[0].payload["message"], "Explore low-bit KV cache compression.")
+        self.assertEqual(patch.status, "proposed")
+        self.assertEqual(patches[0].operations[0]["op"], "update_intent")
+
+    def test_load_or_create_research_project_defaults_to_suggest_next(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+
+            created = load_or_create_research_project("current", "Current workspace research", "rt-test", path)
+            loaded = load_or_create_research_project("current", "Ignored title", None, path)
+
+        self.assertEqual(created.id, "current")
+        self.assertEqual(created.active_run_id, "rt-test")
+        self.assertEqual(created.orchestration_mode, "suggest_next")
+        self.assertEqual(loaded.title, "Current workspace research")
+        self.assertEqual(loaded.active_run_id, "rt-test")
 
     def test_delete_research_server_removes_only_matching_id(self):
         with tempfile.TemporaryDirectory() as tmp:
