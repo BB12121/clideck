@@ -937,6 +937,8 @@ def _resource_blocks(
         blocks.append("server is offline")
     if not snapshot.remote_cwd_ok:
         blocks.append("remote cwd is unavailable")
+    if snapshot.probe_status == "partial":
+        blocks.append("resource probe is partial")
     if snapshot.probe_status == "failed":
         blocks.append("resource probe failed")
     if snapshot.disk_free_gb is None or snapshot.disk_free_gb < request.min_disk_free_gb:

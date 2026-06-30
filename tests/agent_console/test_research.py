@@ -330,6 +330,39 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(decisions[0].decision, "blocked")
         self.assertIn("dependency shard-lit is incomplete", decisions[0].blocking_reasons)
 
+    def test_scheduler_holds_when_resource_probe_is_partial(self):
+        run = ResearchRun(id="rt-test", title="Test", objective="Explore", permission_profile="auto_safe_tasks")
+        shard = ResearchShard(
+            id="shard-lit",
+            run_id="rt-test",
+            title="Lit",
+            phase="research_lit",
+            status="draft",
+            risk="low",
+            resource_request=ResourceRequest(kind="literature", gpu="none", preferred_tags=["cheap"]),
+        )
+        server = ResearchServer(id="cpu-a", label="CPU A", ssh="cpu", remote_cwd="/repo", tags=["cheap"])
+        snapshot = ResearchResourceSnapshot(
+            server_id="cpu-a",
+            server_label="CPU A",
+            online=True,
+            remote_cwd_ok=True,
+            disk_free_gb=100,
+            gpus=[],
+            probe_status="partial",
+        )
+
+        decisions = schedule_research_shards(run, [shard], [server], [snapshot])
+
+        self.assertEqual(decisions[0].decision, "hold")
+        self.assertIsNone(decisions[0].server_id)
+        self.assertTrue(
+            any(
+                reason in {"resource probe is partial", "resource probe is incomplete"}
+                for reason in decisions[0].blocking_reasons
+            )
+        )
+
     def test_load_or_create_research_project_defaults_to_suggest_next(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "state.json"
