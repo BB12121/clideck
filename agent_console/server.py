@@ -42,25 +42,36 @@ from agent_console.models import CollectorError, HostSnapshot, now_ms
 from agent_console.research import (
     DEFAULT_ARTIFACT_PATTERNS,
     DEFAULT_EXCLUDE_PATTERNS,
+    ProjectEvent,
     ResearchRun,
     ResearchShard,
     append_research_message,
+    append_project_event,
     active_shard_count,
+    apply_plan_patch,
     build_research_plan_preview,
     delete_research_server,
     effective_permission,
     generate_research_summary,
+    generate_plan_patch_from_event,
     import_research_server_from_host,
+    load_or_create_research_project,
+    load_plan_patches,
+    load_project_events,
     load_research_messages,
+    load_research_projects,
     load_research_runs,
     load_research_servers,
     load_research_shards,
+    project_event_id,
     render_shard_prompt,
     research_project_run_from_chat_payload,
     research_run_from_payload,
     research_screen_name,
     research_server_from_payload,
     research_server_to_host_config,
+    save_plan_patch,
+    save_research_project,
     save_research_run,
     save_research_server,
     save_research_shards,
@@ -589,6 +600,7 @@ def create_app() -> FastAPI:
         project_id = _payload_optional_text(payload, "project_id") or "current"
         run_id = _payload_optional_text(payload, "run_id")
         message = _screen_input_text({"text": payload.get("message")})
+        project_title = _payload_optional_text(payload, "title") or "Current workspace research"
         if run_id:
             run = _research_run_or_404(app, run_id)
         else:
@@ -597,26 +609,60 @@ def create_app() -> FastAPI:
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
-            append_research_message(run.id, "user", message, _research_runs_dir(app))
-            preview = build_research_plan_preview(run, load_research_servers(_research_servers_path(app)), _aris_inventory())
-            append_research_message(
-                run.id,
-                "assistant",
-                f"Updated the project research plan with {len(preview['shards'])} ARIS shards. Review the preview before dispatch.",
-                _research_runs_dir(app),
+            project = load_or_create_research_project(project_id, project_title, run.id, _research_state_path(app))
+            user_message = append_research_message(run.id, "user", message, _research_runs_dir(app))
+            user_event = append_project_event(
+                ProjectEvent(
+                    id=project_event_id(),
+                    project_id=project.id,
+                    run_id=run.id,
+                    type="user_message",
+                    source="chat",
+                    payload={"message": message, "message_created_at": user_message["created_at"]},
+                ),
+                _research_state_path(app),
             )
+            existing_shards = load_research_shards(run.id, _research_state_path(app))
+            patch = generate_plan_patch_from_event(project, run, user_event, existing_shards)
+            updated_project, updated_run, updated_shards, applied_patch = apply_plan_patch(project, run, existing_shards, patch)
+            saved_project = save_research_project(updated_project, _research_state_path(app))
+            saved_run = save_research_run(updated_run, _research_state_path(app))
+            saved_shards = save_research_shards(saved_run.id, updated_shards, _research_state_path(app))
+            saved_patch = save_plan_patch(applied_patch, _research_state_path(app))
+            assistant_text = (
+                f"Updated the project intent and applied {len(saved_patch.operations)} plan changes. "
+                "I will suggest next dispatches after resource probes; nothing was dispatched automatically."
+            )
+            assistant_message = append_research_message(saved_run.id, "assistant", assistant_text, _research_runs_dir(app))
+            append_project_event(
+                ProjectEvent(
+                    id=project_event_id(),
+                    project_id=saved_project.id,
+                    run_id=saved_run.id,
+                    type="assistant_message",
+                    source="orchestrator",
+                    payload={
+                        "message": assistant_text,
+                        "message_created_at": assistant_message["created_at"],
+                        "patch_id": saved_patch.id,
+                    },
+                ),
+                _research_state_path(app),
+            )
+            preview = build_research_plan_preview(saved_run, load_research_servers(_research_servers_path(app)), _aris_inventory())
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
-            "project": {
-                "id": project_id,
-                "title": _payload_optional_text(payload, "title") or run.title,
-                "active_run_id": run.id,
-            },
-            "run": run.to_dict(),
-            "messages": load_research_messages(run.id, _research_runs_dir(app)),
+            "project": saved_project.to_dict(),
+            "run": saved_run.to_dict(),
+            "messages": load_research_messages(saved_run.id, _research_runs_dir(app)),
             "preview": preview,
-            "shards": [shard.to_dict() for shard in load_research_shards(run.id, _research_state_path(app))],
+            "intent": saved_project.intent.to_dict(),
+            "events": [event.to_dict() for event in load_project_events(saved_project.id, _research_state_path(app))],
+            "patch": saved_patch.to_dict(),
+            "shards": [shard.to_dict() for shard in saved_shards],
+            "resource_snapshots": [],
+            "dispatch_decisions": [],
         }
 
     @app.post("/api/research/runs/{run_id}/plan")

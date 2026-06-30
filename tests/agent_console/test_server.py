@@ -639,7 +639,12 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertIn("LLM inference compression", data["run"]["objective"])
         self.assertEqual(data["messages"][0]["role"], "user")
         self.assertEqual(len(data["preview"]["shards"]), 3)
-        self.assertEqual(data["shards"], [])
+        self.assertGreaterEqual(len(data["shards"]), 2)
+        self.assertIn("intent", data)
+        self.assertIn("events", data)
+        self.assertIn("patch", data)
+        self.assertEqual(data["dispatch_decisions"], [])
+        self.assertEqual(data["resource_snapshots"], [])
         start.assert_not_called()
 
     def test_research_project_chat_appends_to_existing_run(self):
@@ -666,6 +671,79 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(second.json()["run"]["id"], "rt-existing")
         self.assertEqual([row["role"] for row in second.json()["messages"]], ["user", "assistant", "user", "assistant"])
         self.assertIn("algorithm compression", second.json()["messages"][2]["text"])
+
+    def test_research_project_chat_records_events_patch_and_shards_without_dispatch(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={
+                    "id": "cpu-a",
+                    "label": "CPU A",
+                    "ssh": "alice@cpu-a",
+                    "remote_cwd": "/repo",
+                    "tags": ["idea", "cheap"],
+                },
+            )
+            with patch.object(server, "start_ssh_screen_session") as start:
+                response = client.post(
+                    "/api/research/projects/chat",
+                    json={
+                        "project_id": "current",
+                        "title": "Compression project",
+                        "message": "Explore low-bit KV cache compression. No large GPU runs yet; start with literature and ideas.",
+                        "permission_profile": "ask_before_dispatch",
+                    },
+                )
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertIn("intent", data)
+        self.assertIn("events", data)
+        self.assertIn("patch", data)
+        self.assertIn("dispatch_decisions", data)
+        self.assertIn("resource_snapshots", data)
+        self.assertEqual(data["project"]["orchestration_mode"], "suggest_next")
+        self.assertIn("low-bit KV cache compression", data["intent"]["direction"])
+        self.assertEqual(data["events"][0]["type"], "user_message")
+        self.assertEqual(data["patch"]["status"], "applied")
+        self.assertGreaterEqual(len(data["shards"]), 2)
+        self.assertEqual(data["dispatch_decisions"], [])
+        start.assert_not_called()
+
+    def test_research_project_chat_followup_updates_same_project_without_duplicate_shards(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            first = client.post(
+                "/api/research/projects/chat",
+                json={"project_id": "current", "message": "Explore low-bit KV cache compression with literature first."},
+            )
+            run_id = first.json()["run"]["id"]
+            second = client.post(
+                "/api/research/projects/chat",
+                json={"project_id": "current", "run_id": run_id, "message": "Also prepare one small smoke experiment, but avoid A100."},
+            )
+
+        self.assertEqual(second.status_code, 200)
+        data = second.json()
+        self.assertEqual(data["run"]["id"], run_id)
+        self.assertIn("avoid A100 unless explicitly approved", data["intent"]["constraints"])
+        self.assertEqual(len(data["events"]), 4)
+        shard_ids = [row["id"] for row in data["shards"]]
+        self.assertEqual(len(shard_ids), len(set(shard_ids)))
+        self.assertIn("shard-smoke", shard_ids)
 
     def test_api_hosts_returns_configured_metadata_without_password(self):
         from agent_console import server
