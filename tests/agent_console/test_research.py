@@ -485,8 +485,18 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertTrue(summary_exists)
 
     def test_generate_plan_patch_updates_intent_and_creates_idempotent_shards(self):
-        project = ResearchProject(id="current", title="Compression", active_run_id="rt-test")
-        run = ResearchRun(id="rt-test", title="Compression", objective="Explore compression")
+        project = ResearchProject(
+            id="current",
+            title="Compression",
+            active_run_id="rt-test",
+            intent=ResearchIntent(
+                direction="Existing direction",
+                constraints=["preserve original constraints"],
+                preferred_workflows=["existing-workflow"],
+                open_questions=["existing question"],
+            ),
+        )
+        run = ResearchRun(id="rt-test", title="Compression", objective="Explore low-bit KV cache compression")
         event = ProjectEvent(
             id="evt-user",
             project_id="current",
@@ -505,10 +515,15 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertIn("low-bit KV cache compression", updated_project.intent.direction)
         self.assertIn("no large gpu runs yet", [item.lower() for item in updated_project.intent.constraints])
         self.assertEqual(updated_run.objective, updated_project.intent.direction)
+        self.assertEqual(project.intent.constraints, ["preserve original constraints"])
+        self.assertEqual(project.intent.preferred_workflows, ["existing-workflow"])
+        self.assertEqual(project.intent.open_questions, ["existing question"])
         self.assertEqual(len(shards), 3)
         self.assertEqual(len(second_shards), 3)
         self.assertEqual(sorted(shard.id for shard in shards), sorted(shard.id for shard in second_shards))
         self.assertTrue(all(shard.prompt for shard in shards))
+        self.assertTrue(all("low-bit KV cache compression" in shard.prompt for shard in shards))
+        self.assertTrue(all("Research project" not in shard.prompt for shard in shards))
         self.assertEqual(shards[0].resource_request.gpu, "none")
         self.assertEqual(second_project.intent.direction, updated_project.intent.direction)
         self.assertEqual(second_run.objective, updated_run.objective)

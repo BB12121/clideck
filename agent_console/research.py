@@ -549,7 +549,8 @@ def generate_plan_patch_from_event(
     for workflow in _infer_workflows(message):
         if workflow not in project.intent.preferred_workflows:
             operations.append({"op": "update_intent", "path": "/preferred_workflows/-", "value": workflow})
-    for spec in _default_shard_specs(run.id, message):
+    shard_objective = direction or project.intent.direction or run.objective
+    for spec in _default_shard_specs(run.id, shard_objective, message):
         if spec["id"] not in existing_ids:
             operations.append({"op": "create_or_update_shard", "shard": spec})
     if not operations:
@@ -572,7 +573,12 @@ def apply_plan_patch(
     patch: PlanPatch,
 ) -> tuple[ResearchProject, ResearchRun, list[ResearchShard], PlanPatch]:
     validate_plan_patch(patch)
-    intent = replace(project.intent)
+    intent = replace(
+        project.intent,
+        constraints=list(project.intent.constraints),
+        preferred_workflows=list(project.intent.preferred_workflows),
+        open_questions=list(project.intent.open_questions),
+    )
     shard_by_id = {shard.id: shard for shard in shards}
     for operation in patch.operations:
         op = operation.get("op")
@@ -647,11 +653,12 @@ def _infer_workflows(message: str) -> list[str]:
     return workflows
 
 
-def _default_shard_specs(run_id: str, message: str) -> list[dict[str, Any]]:
+def _default_shard_specs(run_id: str, objective: str, message: str) -> list[dict[str, Any]]:
     lowered = message.lower()
     specs = [
         _shard_spec(
             run_id,
+            objective,
             "shard-lit",
             "Literature and prior-work lens",
             "research_lit",
@@ -662,6 +669,7 @@ def _default_shard_specs(run_id: str, message: str) -> list[dict[str, Any]]:
         ),
         _shard_spec(
             run_id,
+            objective,
             "shard-ideas",
             "Candidate research directions",
             "idea_discovery",
@@ -675,6 +683,7 @@ def _default_shard_specs(run_id: str, message: str) -> list[dict[str, Any]]:
         specs.append(
             _shard_spec(
                 run_id,
+                objective,
                 "shard-smoke",
                 "Small smoke experiment plan",
                 "smoke_experiment",
@@ -698,6 +707,7 @@ def _default_shard_specs(run_id: str, message: str) -> list[dict[str, Any]]:
 
 def _shard_spec(
     run_id: str,
+    objective: str,
     shard_id: str,
     title: str,
     phase: str,
@@ -707,7 +717,7 @@ def _shard_spec(
     request: ResourceRequest,
     depends_on: list[str] | None = None,
 ) -> dict[str, Any]:
-    run = ResearchRun(id=run_id, title="Research project", objective="Research project")
+    run = ResearchRun(id=run_id, title="Research project", objective=objective or "Research project")
     shard = ResearchShard(
         id=shard_id,
         run_id=run_id,
