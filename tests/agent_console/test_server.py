@@ -639,6 +639,69 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["shard"]["status"], "queued")
 
+    def test_research_dispatch_blocks_shard_with_incomplete_dependencies(self):
+        from agent_console import server
+        from agent_console.research import ResearchShard, save_research_shards
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={
+                    "id": "gpu-a",
+                    "label": "GPU A",
+                    "ssh": "alice@gpu-a",
+                    "remote_cwd": "/repo",
+                    "tags": ["idea", "experiment"],
+                },
+            )
+            client.post(
+                "/api/research/runs",
+                json={
+                    "id": "rt-test",
+                    "title": "Test",
+                    "objective": "Explore",
+                    "permission_profile": "full_auto_within_budget",
+                },
+            )
+            save_research_shards(
+                "rt-test",
+                [
+                    ResearchShard(
+                        id="shard-lit",
+                        run_id="rt-test",
+                        title="Literature",
+                        phase="research_lit",
+                        status="running",
+                        server_id="gpu-a",
+                    ),
+                    ResearchShard(
+                        id="shard-experiment",
+                        run_id="rt-test",
+                        title="Experiment",
+                        phase="experiment_bridge",
+                        status="ready",
+                        server_id="gpu-a",
+                        depends_on=["shard-lit"],
+                    ),
+                ],
+                app.state.agent_console.research_state_path,
+            )
+            started = {"started": True, "screen_session": "rt-rt-test-shard-experiment", "cwd": "/repo", "command": "codex"}
+            with patch.object(server, "start_ssh_screen_session", return_value=(started, None)) as start:
+                response = client.post("/api/research/runs/rt-test/shards/shard-experiment/dispatch", json={"approved": True})
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertTrue(data["queued"])
+        self.assertTrue(data.get("blocked"))
+        self.assertEqual(data["shard"]["status"], "blocked")
+        self.assertIn("dependency shard-lit is incomplete", data["shard"]["last_error"])
+        start.assert_not_called()
+
     def test_research_snapshot_uses_transient_host_config(self):
         from agent_console import server
 
@@ -781,6 +844,35 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(second.json()["run"]["id"], "rt-existing")
         self.assertEqual([row["role"] for row in second.json()["messages"]], ["user", "assistant", "user", "assistant"])
         self.assertIn("algorithm compression", second.json()["messages"][2]["text"])
+
+    def test_research_project_chat_reuses_active_run_when_run_id_is_omitted(self):
+        from agent_console import server
+        from agent_console.research import load_research_runs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post("/api/research/runs", json={"id": "rt-existing", "title": "Existing", "objective": "Explore"})
+            first = client.post(
+                "/api/research/projects/chat",
+                json={"project_id": "current", "run_id": "rt-existing", "message": "Explore KV cache compression."},
+            )
+            second = client.post(
+                "/api/research/projects/chat",
+                json={"project_id": "current", "message": "Now branch into a smoke experiment plan."},
+            )
+            runs = load_research_runs(state_path)
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.json()["run"]["id"], "rt-existing")
+        self.assertEqual(second.json()["project"]["active_run_id"], "rt-existing")
+        self.assertEqual([row["role"] for row in second.json()["messages"]], ["user", "assistant", "user", "assistant"])
+        self.assertEqual(len(runs), 1)
 
     def test_research_project_chat_records_events_patch_and_shards_without_dispatch(self):
         from agent_console import server

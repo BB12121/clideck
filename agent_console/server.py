@@ -664,8 +664,14 @@ def create_app() -> FastAPI:
         run_id = _payload_optional_text(payload, "run_id")
         message = _screen_input_text({"text": payload.get("message")})
         project_title = _payload_optional_text(payload, "title") or "Current workspace research"
+        existing_project = next(
+            (project for project in load_research_projects(_research_state_path(app)) if project.id == project_id),
+            None,
+        )
         if run_id:
             run = _research_run_or_404(app, run_id)
+        elif existing_project and existing_project.active_run_id:
+            run = _research_run_or_404(app, existing_project.active_run_id)
         else:
             try:
                 run = save_research_run(research_project_run_from_chat_payload(payload), _research_state_path(app))
@@ -1606,6 +1612,16 @@ def _replace_research_shard(run_id: str, shards: list[ResearchShard], updated: R
 def _dispatch_research_shard(app: FastAPI, run: ResearchRun, shard_id: str, payload: dict[str, Any]) -> dict:
     shards = load_research_shards(run.id, _research_state_path(app))
     shard = _research_shard_or_404(shards, shard_id)
+    shard_by_id = {candidate.id: candidate for candidate in shards}
+    dependency_blocks = [
+        f"dependency {dep_id} is incomplete"
+        for dep_id in shard.depends_on
+        if shard_by_id.get(dep_id) is None or shard_by_id[dep_id].status not in {"completed", "collected"}
+    ]
+    if dependency_blocks:
+        updated = replace(shard, status="blocked", last_error="; ".join(dependency_blocks))
+        _replace_research_shard(run.id, shards, updated, app)
+        return {"shard": updated.to_dict(), "queued": True, "blocked": True}
     research_server = _research_server_by_id(app, shard.server_id or "")
     if research_server is None or not research_server.enabled:
         updated = replace(shard, status="queued", last_error="research server is unavailable")
