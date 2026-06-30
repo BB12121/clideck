@@ -834,8 +834,7 @@ def create_app() -> FastAPI:
             last_error=error,
         )
         _replace_research_shard(run.id, shards, updated, app)
-        project = _research_project_for_run(app, run.id)
-        if project is not None:
+        for project in _research_projects_for_run(app, run.id):
             append_project_event(
                 ProjectEvent(
                     id=project_event_id(),
@@ -861,8 +860,7 @@ def create_app() -> FastAPI:
         shards = load_research_shards(run.id, _research_state_path(app))
         summary = generate_research_summary(run, shards, _research_runs_dir(app))
         saved_run = save_research_run(replace(run, status="summarized"), _research_state_path(app))
-        project = _research_project_for_run(app, run.id)
-        if project is not None:
+        for project in _research_projects_for_run(app, run.id):
             append_project_event(
                 ProjectEvent(
                     id=project_event_id(),
@@ -1589,11 +1587,8 @@ def _research_run_or_404(app: FastAPI, run_id: str) -> ResearchRun:
     raise HTTPException(status_code=404, detail="research run not found")
 
 
-def _research_project_for_run(app: FastAPI, run_id: str):
-    for project in load_research_projects(_research_state_path(app)):
-        if project.active_run_id == run_id:
-            return project
-    return None
+def _research_projects_for_run(app: FastAPI, run_id: str) -> list[ResearchProject]:
+    return [project for project in load_research_projects(_research_state_path(app)) if project.active_run_id == run_id]
 
 
 def _research_shard_or_404(shards: list[ResearchShard], shard_id: str) -> ResearchShard:

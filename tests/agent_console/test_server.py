@@ -2,6 +2,7 @@ import json
 import threading
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -910,6 +911,68 @@ class AgentConsoleServerTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertTrue(any(event["type"] == "artifact_collected" and event["subject_id"] == "shard-idea" for event in events))
+
+    def test_research_collect_records_project_artifact_event_for_all_projects_sharing_run(self):
+        from agent_console import server
+        from agent_console.research import (
+            load_project_events,
+            load_research_projects,
+            save_research_project,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post("/api/research/servers", json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/repo"})
+            chat = client.post("/api/research/projects/chat", json={"project_id": "current", "message": "Explore KV cache compression."})
+            run_id = chat.json()["run"]["id"]
+            current_project = next(project for project in load_research_projects(app.state.agent_console.research_state_path) if project.id == "current")
+            save_research_project(
+                replace(current_project, id="mirror", title="Mirror project", active_run_id=run_id),
+                app.state.agent_console.research_state_path,
+            )
+            client.post(f"/api/research/runs/{run_id}/plan")
+            with patch.object(
+                server,
+                "collect_ssh_artifacts",
+                return_value=([{"path": "RESEARCH_BRIEF.md", "size": 5, "content": "brief"}], [], None),
+            ):
+                response = client.post(f"/api/research/runs/{run_id}/shards/shard-idea/collect")
+            current_events = load_project_events("current", app.state.agent_console.research_state_path)
+            mirror_events = load_project_events("mirror", app.state.agent_console.research_state_path)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(any(event.type == "artifact_collected" and event.subject_id == "shard-idea" for event in current_events))
+        self.assertTrue(any(event.type == "artifact_collected" and event.subject_id == "shard-idea" for event in mirror_events))
+
+    def test_research_summarize_records_project_summary_event_with_expected_path(self):
+        from agent_console import server
+        from agent_console.research import load_project_events
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            chat = client.post(
+                "/api/research/projects/chat",
+                json={"project_id": "current", "message": "Explore KV cache compression."},
+            )
+            run_id = chat.json()["run"]["id"]
+            response = client.post(f"/api/research/runs/{run_id}/summarize")
+            events = load_project_events("current", app.state.agent_console.research_state_path)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(
+            any(
+                event.type == "summary_created"
+                and event.payload.get("summary_path") == "summary/RESEARCH_RUN_SUMMARY.md"
+                for event in events
+            )
+        )
 
     def test_api_hosts_returns_configured_metadata_without_password(self):
         from agent_console import server
