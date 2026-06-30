@@ -7,14 +7,17 @@ from agent_console.config import HostConfig
 from agent_console.research import (
     PlanPatch,
     ProjectEvent,
+    ResourceRequest,
     ResearchIntent,
     ResearchProject,
     ResearchBudget,
     ResearchRun,
     ResearchServer,
     ResearchShard,
+    apply_plan_patch,
     append_project_event,
     delete_research_server,
+    generate_plan_patch_from_event,
     import_research_server_from_host,
     load_or_create_research_project,
     load_plan_patches,
@@ -31,6 +34,7 @@ from agent_console.research import (
     save_research_run,
     save_research_server,
     save_research_shards,
+    validate_plan_patch,
 )
 
 
@@ -479,6 +483,49 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertIn("# Research Run Summary: Test", summary)
         self.assertIn("shard-idea", summary)
         self.assertTrue(summary_exists)
+
+    def test_generate_plan_patch_updates_intent_and_creates_idempotent_shards(self):
+        project = ResearchProject(id="current", title="Compression", active_run_id="rt-test")
+        run = ResearchRun(id="rt-test", title="Compression", objective="Explore compression")
+        event = ProjectEvent(
+            id="evt-user",
+            project_id="current",
+            run_id="rt-test",
+            type="user_message",
+            source="chat",
+            payload={"message": "Explore low-bit KV cache compression. No large GPU runs yet; start with literature and two pilot ideas."},
+        )
+
+        patch = generate_plan_patch_from_event(project, run, event, [])
+        updated_project, updated_run, shards, applied = apply_plan_patch(project, run, [], patch)
+        second_project, second_run, second_shards, second_patch = apply_plan_patch(updated_project, updated_run, shards, patch)
+
+        self.assertEqual(applied.status, "applied")
+        self.assertEqual(second_patch.status, "applied")
+        self.assertIn("low-bit KV cache compression", updated_project.intent.direction)
+        self.assertIn("no large gpu runs yet", [item.lower() for item in updated_project.intent.constraints])
+        self.assertEqual(updated_run.objective, updated_project.intent.direction)
+        self.assertEqual(len(shards), 3)
+        self.assertEqual(len(second_shards), 3)
+        self.assertEqual(sorted(shard.id for shard in shards), sorted(shard.id for shard in second_shards))
+        self.assertTrue(all(shard.prompt for shard in shards))
+        self.assertEqual(shards[0].resource_request.gpu, "none")
+        self.assertEqual(second_project.intent.direction, updated_project.intent.direction)
+        self.assertEqual(second_run.objective, updated_run.objective)
+
+    def test_validate_plan_patch_rejects_unsafe_operations(self):
+        patch = PlanPatch(
+            id="patch-bad",
+            project_id="current",
+            run_id="rt-test",
+            source_event_id="evt-test",
+            operations=[{"op": "dispatch_shard", "shard_id": "shard-idea"}],
+        )
+
+        with self.assertRaises(ValueError) as ctx:
+            validate_plan_patch(patch)
+
+        self.assertIn("unsupported plan operation", str(ctx.exception))
 
 
 if __name__ == "__main__":

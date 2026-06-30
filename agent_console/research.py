@@ -22,10 +22,11 @@ PERMISSION_PROFILES = [
     "full_auto_within_budget",
 ]
 RUN_STATUSES = {"draft", "planned", "dispatching", "running", "collecting", "summarized", "failed", "archived"}
-SHARD_STATUSES = {"draft", "queued", "dispatching", "running", "waiting", "completed", "failed", "collecting", "collected"}
+SHARD_STATUSES = {"draft", "ready", "queued", "dispatching", "running", "waiting", "completed", "failed", "collecting", "collected", "blocked"}
 ARTIFACT_STATUSES = {"not_collected", "collected", "partial", "failed"}
 RISK_LEVELS = {"low", "medium", "high"}
 ORCHESTRATION_MODES = {"manual", "suggest_next", "auto_safe", "budgeted_auto"}
+RESOURCE_GPU_MODES = {"none", "preferred", "required"}
 EVENT_TYPES = {
     "user_message",
     "assistant_message",
@@ -286,6 +287,42 @@ class ResearchRun:
 
 
 @dataclass
+class ResourceRequest:
+    kind: str = "literature"
+    gpu: str = "none"
+    min_vram_gb: int | None = None
+    estimated_hours: float | None = None
+    exclusive_gpu: bool = False
+    preferred_tags: list[str] = field(default_factory=list)
+    avoid_tags: list[str] = field(default_factory=list)
+    min_disk_free_gb: int = 5
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any] | None) -> "ResourceRequest":
+        data = row if isinstance(row, dict) else {}
+        estimated = data.get("estimated_hours")
+        if isinstance(estimated, bool) or not isinstance(estimated, (int, float)):
+            estimated_value = None
+        elif estimated <= 0:
+            estimated_value = None
+        else:
+            estimated_value = float(estimated)
+        return cls(
+            kind=_text(data.get("kind"), "literature"),
+            gpu=_choice(_text(data.get("gpu"), "none"), RESOURCE_GPU_MODES, "resource_request.gpu"),
+            min_vram_gb=_optional_positive_int(data.get("min_vram_gb"), "resource_request.min_vram_gb"),
+            estimated_hours=estimated_value,
+            exclusive_gpu=_bool(data.get("exclusive_gpu"), False, "resource_request.exclusive_gpu"),
+            preferred_tags=_text_list(data.get("preferred_tags")),
+            avoid_tags=_text_list(data.get("avoid_tags")),
+            min_disk_free_gb=_positive_int(data.get("min_disk_free_gb", 5), "resource_request.min_disk_free_gb"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class ResearchShard:
     id: str
     run_id: str
@@ -298,6 +335,8 @@ class ResearchShard:
     remote_cwd: str | None = None
     prompt: str = ""
     expected_artifacts: list[str] = field(default_factory=list)
+    depends_on: list[str] = field(default_factory=list)
+    resource_request: ResourceRequest = field(default_factory=ResourceRequest)
     artifact_status: str = "not_collected"
     last_error: str | None = None
     permission_profile: str | None = None
@@ -319,6 +358,8 @@ class ResearchShard:
             remote_cwd=_optional_text(row.get("remote_cwd")),
             prompt=_text(row.get("prompt"), ""),
             expected_artifacts=_text_list(row.get("expected_artifacts")),
+            depends_on=_text_list(row.get("depends_on")),
+            resource_request=ResourceRequest.from_dict(row.get("resource_request") if isinstance(row.get("resource_request"), dict) else None),
             artifact_status=_choice(_text(row.get("artifact_status"), "not_collected"), ARTIFACT_STATUSES, "artifact_status"),
             last_error=_optional_text(row.get("last_error")),
             permission_profile=_optional_text(row.get("permission_profile")),
@@ -328,7 +369,9 @@ class ResearchShard:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data["resource_request"] = self.resource_request.to_dict()
+        return data
 
 
 @dataclass
@@ -462,6 +505,222 @@ def build_research_plan_preview(
         "shards": shards,
         "warnings": warnings,
     }
+
+
+SUPPORTED_PLAN_OPERATIONS = {"update_intent", "create_or_update_shard"}
+
+
+def validate_plan_patch(patch: PlanPatch) -> None:
+    if not patch.operations:
+        raise ValueError("plan patch must contain at least one operation")
+    for operation in patch.operations:
+        op = operation.get("op")
+        if op not in SUPPORTED_PLAN_OPERATIONS:
+            raise ValueError(f"unsupported plan operation: {op}")
+        if op == "update_intent":
+            path = operation.get("path")
+            if path not in {"/direction", "/constraints/-", "/preferred_workflows/-", "/open_questions/-"}:
+                raise ValueError(f"unsupported intent path: {path}")
+            value = operation.get("value")
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("intent operation value must be a non-empty string")
+        if op == "create_or_update_shard":
+            shard = operation.get("shard")
+            if not isinstance(shard, dict):
+                raise ValueError("create_or_update_shard requires shard object")
+            ResearchShard.from_dict(shard)
+
+
+def generate_plan_patch_from_event(
+    project: ResearchProject,
+    run: ResearchRun,
+    event: ProjectEvent,
+    shards: list[ResearchShard],
+) -> PlanPatch:
+    message = _text(event.payload.get("message"), "") if isinstance(event.payload, dict) else ""
+    existing_ids = {shard.id for shard in shards}
+    operations: list[dict[str, Any]] = []
+    direction = _infer_direction(message, project.intent.direction or run.objective)
+    if direction and direction != project.intent.direction:
+        operations.append({"op": "update_intent", "path": "/direction", "value": direction})
+    for constraint in _infer_constraints(message):
+        if constraint not in project.intent.constraints:
+            operations.append({"op": "update_intent", "path": "/constraints/-", "value": constraint})
+    for workflow in _infer_workflows(message):
+        if workflow not in project.intent.preferred_workflows:
+            operations.append({"op": "update_intent", "path": "/preferred_workflows/-", "value": workflow})
+    for spec in _default_shard_specs(run.id, message):
+        if spec["id"] not in existing_ids:
+            operations.append({"op": "create_or_update_shard", "shard": spec})
+    if not operations:
+        operations.append({"op": "update_intent", "path": "/open_questions/-", "value": "Continue from the latest project message."})
+    patch = PlanPatch(
+        id=plan_patch_id(),
+        project_id=project.id,
+        run_id=run.id,
+        source_event_id=event.id,
+        operations=operations,
+    )
+    validate_plan_patch(patch)
+    return patch
+
+
+def apply_plan_patch(
+    project: ResearchProject,
+    run: ResearchRun,
+    shards: list[ResearchShard],
+    patch: PlanPatch,
+) -> tuple[ResearchProject, ResearchRun, list[ResearchShard], PlanPatch]:
+    validate_plan_patch(patch)
+    intent = replace(project.intent)
+    shard_by_id = {shard.id: shard for shard in shards}
+    for operation in patch.operations:
+        op = operation.get("op")
+        if op == "update_intent":
+            value = _required_text(operation.get("value"), "operation.value")
+            path = operation.get("path")
+            if path == "/direction":
+                intent = replace(intent, direction=value)
+            elif path == "/constraints/-" and value not in intent.constraints:
+                intent.constraints.append(value)
+            elif path == "/preferred_workflows/-" and value not in intent.preferred_workflows:
+                intent.preferred_workflows.append(value)
+            elif path == "/open_questions/-" and value not in intent.open_questions:
+                intent.open_questions.append(value)
+        elif op == "create_or_update_shard":
+            shard = ResearchShard.from_dict(operation["shard"])
+            existing = shard_by_id.get(shard.id)
+            if existing:
+                shard_by_id[shard.id] = replace(
+                    existing,
+                    title=shard.title,
+                    phase=shard.phase,
+                    risk=shard.risk,
+                    expected_artifacts=shard.expected_artifacts,
+                    depends_on=shard.depends_on,
+                    resource_request=shard.resource_request,
+                    prompt=shard.prompt or existing.prompt,
+                )
+            else:
+                shard_by_id[shard.id] = shard
+    direction = intent.direction or run.objective
+    updated_project = replace(project, intent=intent, active_run_id=run.id, updated_at=now_iso())
+    updated_run = replace(run, objective=direction, updated_at=now_iso())
+    updated_shards = sorted(shard_by_id.values(), key=lambda row: row.created_at)
+    applied_patch = replace(patch, status="applied", applied_at=now_iso())
+    return updated_project, updated_run, updated_shards, applied_patch
+
+
+def _infer_direction(message: str, fallback: str) -> str:
+    text = " ".join(message.split())
+    if not text:
+        return fallback
+    lowered = text.lower()
+    for marker in ("explore ", "toward ", "push this toward ", "鏂瑰悜", "鐮旂┒"):
+        index = lowered.find(marker)
+        if index >= 0:
+            return text[index + len(marker):].strip(".銆?")[:220] or fallback
+    return text[:220]
+
+
+def _infer_constraints(message: str) -> list[str]:
+    lowered = message.lower()
+    constraints: list[str] = []
+    if "no large gpu" in lowered or "do not launch big gpu" in lowered or "涓嶈澶pu" in lowered or "涓嶈澶у瀷gpu" in lowered:
+        constraints.append("no large GPU runs yet")
+    if "avoid a100" in lowered or "stop using the a100" in lowered or "涓嶇敤a100" in lowered:
+        constraints.append("avoid A100 unless explicitly approved")
+    if "no dispatch" in lowered or "涓嶈鍒嗘淳" in lowered or "鍏堝埆璺?" in lowered:
+        constraints.append("do not dispatch without explicit approval")
+    return constraints
+
+
+def _infer_workflows(message: str) -> list[str]:
+    lowered = message.lower()
+    workflows: list[str] = []
+    if "literature" in lowered or "paper" in lowered or "鏂囩尞" in lowered:
+        workflows.append("research-lit")
+    if "idea" in lowered or "鏂瑰悜" in lowered or "鎯虫硶" in lowered:
+        workflows.append("idea-discovery")
+    if "experiment" in lowered or "smoke" in lowered or "pilot" in lowered or "瀹為獙" in lowered:
+        workflows.append("experiment-plan")
+    return workflows
+
+
+def _default_shard_specs(run_id: str, message: str) -> list[dict[str, Any]]:
+    lowered = message.lower()
+    specs = [
+        _shard_spec(
+            run_id,
+            "shard-lit",
+            "Literature and prior-work lens",
+            "research_lit",
+            "low",
+            "Use ARIS research-lit and novelty-check to map closely related work and summarize gaps.",
+            ["RESEARCH_BRIEF.md", "idea-stage/IDEA_REPORT.md"],
+            ResourceRequest(kind="literature", gpu="none", estimated_hours=0.5, preferred_tags=["cheap", "idea"]),
+        ),
+        _shard_spec(
+            run_id,
+            "shard-ideas",
+            "Candidate research directions",
+            "idea_discovery",
+            "low",
+            "Use ARIS idea-discovery to propose multiple candidate directions and rank cheap next steps.",
+            ["idea-stage/IDEA_CANDIDATES.md", "idea-stage/IDEA_REPORT.md"],
+            ResourceRequest(kind="idea", gpu="none", estimated_hours=0.5, preferred_tags=["cheap", "idea"]),
+        ),
+    ]
+    if any(token in lowered for token in ("experiment", "smoke", "pilot", "瀹為獙")):
+        specs.append(
+            _shard_spec(
+                run_id,
+                "shard-smoke",
+                "Small smoke experiment plan",
+                "smoke_experiment",
+                "medium",
+                "Use ARIS experiment-plan to outline the smallest smoke experiment without launching a large run.",
+                ["refine-logs/EXPERIMENT_PLAN.md", "refine-logs/EXPERIMENT_TRACKER.md"],
+                ResourceRequest(
+                    kind="smoke_experiment",
+                    gpu="preferred",
+                    min_vram_gb=20,
+                    estimated_hours=2,
+                    preferred_tags=["4090", "cheap"],
+                    avoid_tags=["a100", "expensive"],
+                    min_disk_free_gb=20,
+                ),
+                depends_on=["shard-lit", "shard-ideas"],
+            )
+        )
+    return specs
+
+
+def _shard_spec(
+    run_id: str,
+    shard_id: str,
+    title: str,
+    phase: str,
+    risk: str,
+    assignment: str,
+    artifacts: list[str],
+    request: ResourceRequest,
+    depends_on: list[str] | None = None,
+) -> dict[str, Any]:
+    run = ResearchRun(id=run_id, title="Research project", objective="Research project")
+    shard = ResearchShard(
+        id=shard_id,
+        run_id=run_id,
+        title=title,
+        phase=phase,
+        status="draft",
+        risk=risk,
+        expected_artifacts=artifacts,
+        depends_on=depends_on or [],
+        resource_request=request,
+    )
+    shard.prompt = render_shard_prompt(run, shard, assignment=assignment)
+    return shard.to_dict()
 
 
 def render_shard_prompt(run: ResearchRun, shard: ResearchShard, assignment: str | None = None) -> str:
