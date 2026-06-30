@@ -41,6 +41,22 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("function renderResearchProjectHeader", html)
         self.assertIn('"/api/research/projects/chat"', html)
 
+    def test_research_continuous_orchestrator_ui_markers_exist(self):
+        html = STATIC_HTML.read_text(encoding="utf-8")
+
+        self.assertIn('id="research-intent-panel"', html)
+        self.assertIn('id="research-plan-changes"', html)
+        self.assertIn('id="research-event-timeline"', html)
+        self.assertIn('id="research-resource-snapshots"', html)
+        self.assertIn('id="research-dispatch-decisions"', html)
+        self.assertIn("data-research-probe", html)
+        self.assertIn("data-research-schedule", html)
+        self.assertIn("function renderResearchIntent", html)
+        self.assertIn("function renderResearchPlanChanges", html)
+        self.assertIn("function renderResearchEvents", html)
+        self.assertIn("function renderResearchResources", html)
+        self.assertIn("function renderResearchDispatchDecisions", html)
+
     def test_non_dialogue_events_are_grouped_in_chat_rendering(self):
         html = STATIC_HTML.read_text(encoding="utf-8")
 

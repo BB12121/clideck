@@ -266,6 +266,12 @@
       line-height: 1.25;
     }
 
+    .compact-head {
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+
     .muted {
       color: var(--muted);
       font-size: 12px;
@@ -1539,6 +1545,36 @@
           <button class="button compact" type="button" data-research-operations-toggle>Operations</button>
         </div>
       </section>
+      <section class="research-pane" id="research-intent-panel">
+        <h3>Project Intent</h3>
+        <div id="research-intent-summary"></div>
+      </section>
+      <div class="research-grid">
+        <section class="research-pane">
+          <div class="panel-head compact-head">
+            <h3>Plan Changes</h3>
+            <button class="button compact" type="button" data-research-schedule>Schedule</button>
+          </div>
+          <div id="research-plan-changes"></div>
+        </section>
+        <section class="research-pane">
+          <div class="panel-head compact-head">
+            <h3>Resources</h3>
+            <button class="button compact" type="button" data-research-probe>Probe</button>
+          </div>
+          <div id="research-resource-snapshots"></div>
+        </section>
+      </div>
+      <div class="research-grid">
+        <section class="research-pane">
+          <h3>Dispatch Suggestions</h3>
+          <div id="research-dispatch-decisions"></div>
+        </section>
+        <section class="research-pane">
+          <h3>Project Events</h3>
+          <div id="research-event-timeline"></div>
+        </section>
+      </div>
       <div id="research-operations" class="research-operations" hidden>
         <div class="research-grid">
           <section class="research-pane">
@@ -1712,6 +1748,12 @@
       researchProjectTitle: "Current workspace research",
       researchProjectMessage: "",
       researchOperationsOpen: false,
+      researchProject: null,
+      researchIntent: null,
+      researchEvents: [],
+      researchPatch: null,
+      researchResourceSnapshots: [],
+      researchDispatchDecisions: [],
       researchServerForm: {
         id: "",
         label: "",
@@ -1778,6 +1820,11 @@
       researchProjectChat: document.getElementById("research-project-chat"),
       researchProjectMessage: document.getElementById("research-project-message"),
       researchProjectHeader: document.getElementById("research-project-header"),
+      researchIntentSummary: document.getElementById("research-intent-summary"),
+      researchPlanChanges: document.getElementById("research-plan-changes"),
+      researchEventTimeline: document.getElementById("research-event-timeline"),
+      researchResourceSnapshots: document.getElementById("research-resource-snapshots"),
+      researchDispatchDecisions: document.getElementById("research-dispatch-decisions"),
       researchServerList: document.getElementById("research-server-list"),
       researchRunChat: document.getElementById("research-run-chat"),
       researchPlanPreview: document.getElementById("research-plan-preview"),
@@ -3246,6 +3293,11 @@
       renderResearchProjectHeader();
       renderResearchServers();
       renderResearchRunChat();
+      renderResearchIntent();
+      renderResearchPlanChanges();
+      renderResearchResources();
+      renderResearchDispatchDecisions();
+      renderResearchEvents();
       renderResearchPlanPreview();
       renderResearchShards();
       const operations = document.getElementById("research-operations");
@@ -3276,6 +3328,93 @@
             renderChatMessage(message.role === "user" ? "user" : "assistant", message.role || "assistant", message.text || "")
           ).join("")
         : `<div class="muted">Start by describing the direction you want ARIS to explore.</div>`;
+    }
+
+    function renderResearchIntent() {
+      if (!els.researchIntentSummary) return;
+      const intent = state.researchIntent || {};
+      const constraints = Array.isArray(intent.constraints) ? intent.constraints : [];
+      const workflows = Array.isArray(intent.preferred_workflows) ? intent.preferred_workflows : [];
+      els.researchIntentSummary.innerHTML = `
+        <div class="research-card">
+          <strong>${escapeHtml(intent.direction || "No structured direction yet")}</strong>
+          <div class="screen-status">Mode: ${escapeHtml((state.researchProject && state.researchProject.orchestration_mode) || "suggest_next")}</div>
+          <div class="muted">${constraints.length ? `Constraints: ${escapeHtml(constraints.join(", "))}` : "Constraints will appear as the project conversation evolves."}</div>
+          <div class="muted">${workflows.length ? `ARIS workflows: ${escapeHtml(workflows.join(", "))}` : "ARIS workflow hints will appear here."}</div>
+        </div>
+      `;
+    }
+
+    function renderResearchPlanChanges() {
+      if (!els.researchPlanChanges) return;
+      const patch = state.researchPatch || {};
+      const operations = Array.isArray(patch.operations) ? patch.operations : [];
+      if (!operations.length) {
+        els.researchPlanChanges.innerHTML = `<div class="muted">No plan changes recorded yet.</div>`;
+        return;
+      }
+      els.researchPlanChanges.innerHTML = operations.map((operation) => `
+        <div class="research-card">
+          <strong>${escapeHtml(operation.op || "operation")}</strong>
+          <div class="muted">${escapeHtml(operation.path || (operation.shard && operation.shard.id) || "")}</div>
+          <div class="screen-status">${escapeHtml(operation.value || (operation.shard && operation.shard.title) || "")}</div>
+        </div>
+      `).join("");
+    }
+
+    function renderResearchResources() {
+      if (!els.researchResourceSnapshots) return;
+      const snapshots = state.researchResourceSnapshots || [];
+      if (!snapshots.length) {
+        els.researchResourceSnapshots.innerHTML = `<div class="muted">No live resource probe yet.</div>`;
+        return;
+      }
+      els.researchResourceSnapshots.innerHTML = snapshots.map((snapshot) => {
+        const gpus = Array.isArray(snapshot.gpus) ? snapshot.gpus : [];
+        const gpuText = gpus.length
+          ? gpus.map((gpu) => `${gpu.name || "GPU"} ${Math.round((gpu.memory_free_mb || 0) / 1024)}GB free`).join(", ")
+          : "no GPU observed";
+        return `
+          <div class="research-card">
+            <strong>${escapeHtml(snapshot.server_label || snapshot.server_id)}</strong>
+            <div class="screen-status">${escapeHtml(snapshot.probe_status || "unknown")} | disk ${escapeHtml(String(snapshot.disk_free_gb || 0))} GB</div>
+            <div class="muted">${escapeHtml(gpuText)}</div>
+            ${snapshot.error ? `<div class="error-text">${escapeHtml(snapshot.error)}</div>` : ""}
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderResearchDispatchDecisions() {
+      if (!els.researchDispatchDecisions) return;
+      const decisions = state.researchDispatchDecisions || [];
+      if (!decisions.length) {
+        els.researchDispatchDecisions.innerHTML = `<div class="muted">Dispatch suggestions appear after planning and resource probes.</div>`;
+        return;
+      }
+      els.researchDispatchDecisions.innerHTML = decisions.map((decision) => `
+        <div class="research-card">
+          <strong>${escapeHtml(decision.shard_id || "shard")} 路 ${escapeHtml(decision.decision || "hold")}</strong>
+          <div class="screen-status">${escapeHtml(decision.server_id || "no server selected")}</div>
+          <div class="muted">${escapeHtml([...(decision.reasons || []), ...(decision.blocking_reasons || [])].join(", "))}</div>
+        </div>
+      `).join("");
+    }
+
+    function renderResearchEvents() {
+      if (!els.researchEventTimeline) return;
+      const events = state.researchEvents || [];
+      if (!events.length) {
+        els.researchEventTimeline.innerHTML = `<div class="muted">Project events will appear here as the research loop moves.</div>`;
+        return;
+      }
+      els.researchEventTimeline.innerHTML = events.slice(-8).reverse().map((event) => `
+        <div class="research-card">
+          <strong>${escapeHtml(event.type || "event")}</strong>
+          <div class="screen-status">${escapeHtml(event.source || "")} | ${escapeHtml(event.created_at || "")}</div>
+          <div class="muted">${escapeHtml((event.payload && (event.payload.message || event.payload.error || event.payload.patch_id)) || event.subject_id || "")}</div>
+        </div>
+      `).join("");
     }
 
     function renderResearchPlanPreview() {
@@ -3406,8 +3545,52 @@
         state.researchMessages = data.messages || [];
         state.researchPreview = data.preview || null;
         state.researchShards = data.shards || [];
+        state.researchProject = data.project || null;
+        state.researchIntent = data.intent || null;
+        state.researchEvents = data.events || [];
+        state.researchPatch = data.patch || null;
+        state.researchResourceSnapshots = data.resource_snapshots || [];
+        state.researchDispatchDecisions = data.dispatch_decisions || [];
         state.researchProjectMessage = "";
         state.researchStatus = "Project plan updated.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function probeResearchResources() {
+      try {
+        const response = await fetch(apiUrl(false, "/api/research/servers/probe"), {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchResourceSnapshots = data.snapshots || [];
+        state.researchStatus = "Resource probe updated.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function scheduleResearchRun() {
+      if (!state.researchActiveRunId) {
+        state.researchStatus = "Start a project conversation before scheduling.";
+        renderResearchTerminal();
+        return;
+      }
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/runs/${encodeURIComponent(state.researchActiveRunId)}/schedule`), {
+          method: "POST",
+          headers: { "Accept": "application/json" },
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchResourceSnapshots = data.resource_snapshots || [];
+        state.researchDispatchDecisions = data.dispatch_decisions || [];
+        state.researchShards = data.shards || state.researchShards;
+        state.researchStatus = "Dispatch suggestions refreshed.";
       } catch (error) {
         state.researchStatus = error.message;
       }
@@ -4093,6 +4276,14 @@
         if (event.target.closest("[data-research-operations-toggle]")) {
           state.researchOperationsOpen = !state.researchOperationsOpen;
           renderResearchTerminal();
+          return;
+        }
+        if (event.target.closest("[data-research-probe]")) {
+          probeResearchResources();
+          return;
+        }
+        if (event.target.closest("[data-research-schedule]")) {
+          scheduleResearchRun();
           return;
         }
         if (event.target.closest("[data-research-save-server]")) {
