@@ -1,4 +1,6 @@
 import json
+import hashlib
+import os
 import subprocess
 import tempfile
 import unittest
@@ -113,6 +115,54 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertTrue(patch_exists)
         self.assertIn("hello changed", patch_text)
         self.assertRegex(snapshot.dirty_patch_sha256 or "", r"^[0-9a-f]{64}$")
+
+    def test_create_code_snapshot_reinspects_workspace_before_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            self.make_git_repo(root)
+            stale_workspace = inspect_workspace_path("current", str(root))
+            stale_commit = stale_workspace.git_commit
+            (root / "README.md").write_text("hello after second commit\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-m", "second"], cwd=root, check=True, capture_output=True, text=True)
+            fresh_commit = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=root,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+            snapshot = create_code_snapshot("current", stale_workspace, sync_policy="git_only")
+
+        self.assertNotEqual(stale_commit, fresh_commit)
+        self.assertEqual(snapshot.commit, fresh_commit)
+
+    def test_create_code_snapshot_dirty_patch_hashes_written_bytes_and_stores_logical_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            self.make_git_repo(root)
+            (root / "README.md").write_text("hello changed\r\n", encoding="utf-8")
+            workspace = inspect_workspace_path("current", str(root))
+            patch_dir = Path(tmp) / "patches"
+
+            snapshot = create_code_snapshot(
+                "current",
+                workspace,
+                sync_policy="git_plus_patch",
+                patches_dir=patch_dir,
+            )
+            patch_path = patch_dir / Path(snapshot.dirty_patch_path or "").name
+            patch_bytes = patch_path.read_bytes()
+
+        self.assertIsNotNone(snapshot.dirty_patch_path)
+        self.assertFalse(os.path.isabs(snapshot.dirty_patch_path or ""))
+        self.assertTrue((snapshot.dirty_patch_path or "").startswith("projects/current/patches/"))
+        self.assertNotIn(str(root), snapshot.dirty_patch_path or "")
+        self.assertNotIn(str(patch_dir), snapshot.dirty_patch_path or "")
+        self.assertEqual(snapshot.dirty_patch_sha256, hashlib.sha256(patch_bytes).hexdigest())
 
     def test_create_code_snapshot_rejects_untracked_dirty_files(self):
         with tempfile.TemporaryDirectory() as tmp:

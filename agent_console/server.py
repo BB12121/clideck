@@ -701,7 +701,7 @@ def create_app() -> FastAPI:
             _research_state_path(app),
         )
         saved_project = save_research_project(
-            replace(project, local_workspace_id=workspace.id),
+            replace(project, local_workspace_id=workspace.id, active_code_snapshot_id=None),
             _research_state_path(app),
         )
         append_project_event(
@@ -775,12 +775,14 @@ def create_app() -> FastAPI:
         try:
             sync_policy = _payload_optional_text(payload, "sync_policy") or "git_only"
             event_id = project_event_id()
+            runs_dir = _research_runs_dir(app)
+            patches_dir = runs_dir / "projects" / project.id / "patches" if runs_dir is not None else None
             snapshot = save_code_snapshot(
                 create_code_snapshot(
                     project.id,
                     workspace,
                     sync_policy=sync_policy,
-                    patches_dir=_research_runs_dir(app) / "projects" / project.id / "patches",
+                    patches_dir=patches_dir,
                     created_by_event_id=event_id,
                 ),
                 _research_state_path(app),
@@ -794,7 +796,7 @@ def create_app() -> FastAPI:
                     source="workspace",
                     subject_id=snapshot.id,
                     payload={
-                        "workspace_id": workspace.id,
+                        "workspace_id": snapshot.workspace_id,
                         "code_snapshot_id": snapshot.id,
                         "sync_policy": snapshot.sync_policy,
                     },

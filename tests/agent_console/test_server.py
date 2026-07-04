@@ -987,6 +987,78 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(chat.json()["code_snapshot"]["id"], snapshot.json()["code_snapshot"]["id"])
         self.assertEqual(chat.json()["code_snapshot"]["git_remote"], "https://github.com/example/my-repro.git")
 
+    def test_research_code_snapshot_endpoint_uses_default_patches_dir_when_runs_dir_unset(self):
+        import subprocess
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            local_root = Path(tmp) / "repo"
+            local_root.mkdir()
+            subprocess.run(["git", "init"], cwd=local_root, check=True, capture_output=True, text=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=local_root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=local_root, check=True)
+            subprocess.run(
+                ["git", "remote", "add", "origin", "https://github.com/example/my-repro.git"],
+                cwd=local_root,
+                check=True,
+            )
+            (local_root / "README.md").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=local_root, check=True)
+            subprocess.run(["git", "commit", "-m", "initial"], cwd=local_root, check=True, capture_output=True, text=True)
+
+            app = server.create_app()
+            app.state.agent_console.research_state_path = state_path
+            client = TestClient(app, raise_server_exceptions=False)
+            client.post("/api/research/projects/current/workspace", json={"local_root": str(local_root)})
+            created = client.post(
+                "/api/research/projects/current/code-snapshots",
+                json={"sync_policy": "git_only"},
+            )
+
+        self.assertEqual(created.status_code, 200)
+        self.assertEqual(created.json()["code_snapshot"]["sync_policy"], "git_only")
+        self.assertEqual(created.json()["project"]["active_code_snapshot_id"], created.json()["code_snapshot"]["id"])
+
+    def test_research_project_workspace_rebind_clears_active_code_snapshot(self):
+        import subprocess
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            first_root = Path(tmp) / "repo-a"
+            second_root = Path(tmp) / "repo-b"
+            first_root.mkdir()
+            second_root.mkdir()
+            for root, remote in (
+                (first_root, "https://github.com/example/repo-a.git"),
+                (second_root, "https://github.com/example/repo-b.git"),
+            ):
+                subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True, text=True)
+                subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
+                subprocess.run(["git", "config", "user.name", "Test User"], cwd=root, check=True)
+                subprocess.run(["git", "remote", "add", "origin", remote], cwd=root, check=True)
+                (root / "README.md").write_text(f"{root.name}\n", encoding="utf-8")
+                subprocess.run(["git", "add", "README.md"], cwd=root, check=True)
+                subprocess.run(["git", "commit", "-m", "initial"], cwd=root, check=True, capture_output=True, text=True)
+
+            app = server.create_app()
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post("/api/research/projects/current/workspace", json={"local_root": str(first_root)})
+            client.post("/api/research/projects/current/workspace/inspect", json={})
+            created = client.post(
+                "/api/research/projects/current/code-snapshots",
+                json={"sync_policy": "git_only"},
+            )
+            rebound = client.post("/api/research/projects/current/workspace", json={"local_root": str(second_root)})
+
+        self.assertEqual(created.status_code, 200)
+        self.assertIsNone(rebound.json()["project"]["active_code_snapshot_id"])
+        self.assertIsNone(rebound.json()["code_snapshot"])
+        self.assertEqual(Path(rebound.json()["workspace"]["local_root"]), second_root)
+
     def test_research_code_snapshot_failure_does_not_persist_success_event(self):
         from agent_console import server
         from agent_console.research import load_project_events

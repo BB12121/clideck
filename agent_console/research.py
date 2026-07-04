@@ -1218,6 +1218,19 @@ def _run_git(root: Path, args: list[str]) -> str:
     return result.stdout.strip()
 
 
+def _run_git_bytes(root: Path, args: list[str]) -> bytes:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=root,
+        capture_output=True,
+        timeout=10,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or b"git command failed").decode("utf-8", errors="replace").strip()
+        raise ValueError(detail)
+    return result.stdout
+
+
 def _git_status_has_untracked_files(status: str) -> bool:
     return any(line.startswith("??") for line in status.splitlines())
 
@@ -1270,32 +1283,39 @@ def create_code_snapshot(
     policy = _choice(sync_policy, SYNC_POLICIES, "sync_policy")
     if workspace.project_id != normalized_project_id:
         raise ValueError("workspace belongs to a different project")
-    if not workspace.git_remote:
+    fresh_workspace = replace(
+        inspect_workspace_path(normalized_project_id, workspace.local_root),
+        id=workspace.id,
+        project_id=workspace.project_id,
+    )
+    if fresh_workspace.inspection_error:
+        raise ValueError(fresh_workspace.inspection_error)
+    if not fresh_workspace.git_remote:
         raise ValueError("workspace has no git remote")
-    if not workspace.git_commit:
+    if not fresh_workspace.git_commit:
         raise ValueError("workspace has no git commit")
     snapshot_id = code_snapshot_id(normalized_project_id)
     dirty_patch_path = None
     dirty_patch_sha256 = None
-    if policy == "git_plus_patch" and workspace.dirty:
-        root = Path(workspace.git_root or workspace.local_root)
+    if policy == "git_plus_patch" and fresh_workspace.dirty:
+        root = Path(fresh_workspace.git_root or fresh_workspace.local_root)
         status = _run_git(root, ["status", "--porcelain"])
         if _git_status_has_untracked_files(status):
             raise ValueError("git_plus_patch cannot capture untracked files")
-        patch_text = _run_git(root, ["diff", "--binary", "HEAD"])
+        patch_bytes = _run_git_bytes(root, ["diff", "--binary", fresh_workspace.git_commit])
         target_dir = patches_dir or (RUNS_DIR / "projects" / slugify(normalized_project_id, "project") / "patches")
         target_dir.mkdir(parents=True, exist_ok=True)
         patch_path = target_dir / f"{snapshot_id}.patch"
-        patch_path.write_text(patch_text, encoding="utf-8")
-        dirty_patch_path = str(patch_path)
-        dirty_patch_sha256 = hashlib.sha256(patch_text.encode("utf-8")).hexdigest()
+        patch_path.write_bytes(patch_bytes)
+        dirty_patch_path = f"projects/{slugify(normalized_project_id, 'project')}/patches/{snapshot_id}.patch"
+        dirty_patch_sha256 = hashlib.sha256(patch_bytes).hexdigest()
     return CodeSnapshot(
         id=snapshot_id,
         project_id=normalized_project_id,
         workspace_id=workspace.id,
-        git_remote=workspace.git_remote,
-        branch=workspace.git_branch,
-        commit=workspace.git_commit,
+        git_remote=fresh_workspace.git_remote,
+        branch=fresh_workspace.git_branch,
+        commit=fresh_workspace.git_commit,
         dirty_patch_path=dirty_patch_path,
         dirty_patch_sha256=dirty_patch_sha256,
         sync_policy=policy,
