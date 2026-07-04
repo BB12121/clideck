@@ -1,4 +1,5 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,9 +23,11 @@ from agent_console.research import (
     apply_plan_patch,
     append_project_event,
     code_snapshot_id,
+    create_code_snapshot,
     delete_research_server,
     generate_plan_patch_from_event,
     import_research_server_from_host,
+    inspect_workspace_path,
     latest_resource_snapshots,
     load_code_snapshots,
     load_local_workspaces,
@@ -56,6 +59,70 @@ from agent_console.research import (
 
 
 class ResearchModelPersistenceTests(unittest.TestCase):
+    def make_git_repo(self, root: Path) -> None:
+        subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True, text=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=root, check=True)
+        subprocess.run(["git", "remote", "add", "origin", "https://github.com/example/my-repro.git"], cwd=root, check=True)
+        (root / "README.md").write_text("hello\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=root, check=True)
+        subprocess.run(["git", "commit", "-m", "initial"], cwd=root, check=True, capture_output=True, text=True)
+
+    def test_inspect_workspace_path_reads_git_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.make_git_repo(root)
+            (root / "README.md").write_text("hello changed\n", encoding="utf-8")
+
+            workspace = inspect_workspace_path("current", str(root))
+
+        self.assertEqual(workspace.id, "ws-current")
+        self.assertEqual(workspace.project_id, "current")
+        self.assertEqual(Path(workspace.local_root), root)
+        self.assertEqual(workspace.git_remote, "https://github.com/example/my-repro.git")
+        self.assertIn(workspace.git_branch, {"main", "master"})
+        self.assertRegex(workspace.git_commit or "", r"^[0-9a-f]{40}$")
+        self.assertTrue(workspace.dirty)
+        self.assertIsNone(workspace.inspection_error)
+
+    def test_create_code_snapshot_writes_dirty_patch_when_requested(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            self.make_git_repo(root)
+            (root / "README.md").write_text("hello changed\n", encoding="utf-8")
+            workspace = inspect_workspace_path("current", str(root))
+            patch_dir = Path(tmp) / "patches"
+
+            snapshot = create_code_snapshot(
+                "current",
+                workspace,
+                sync_policy="git_plus_patch",
+                patches_dir=patch_dir,
+                created_by_event_id="evt-test",
+            )
+            patch_path = patch_dir / Path(snapshot.dirty_patch_path or "").name
+            patch_exists = patch_path.exists()
+            patch_text = patch_path.read_text(encoding="utf-8", errors="replace")
+
+        self.assertEqual(snapshot.project_id, "current")
+        self.assertEqual(snapshot.workspace_id, workspace.id)
+        self.assertEqual(snapshot.git_remote, "https://github.com/example/my-repro.git")
+        self.assertEqual(snapshot.sync_policy, "git_plus_patch")
+        self.assertEqual(snapshot.created_by_event_id, "evt-test")
+        self.assertTrue(patch_exists)
+        self.assertIn("hello changed", patch_text)
+        self.assertRegex(snapshot.dirty_patch_sha256 or "", r"^[0-9a-f]{64}$")
+
+    def test_inspect_workspace_path_records_error_for_non_git_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = inspect_workspace_path("current", tmp)
+
+        self.assertEqual(workspace.id, "ws-current")
+        self.assertIsNone(workspace.git_commit)
+        self.assertFalse(workspace.dirty)
+        self.assertIn("git", workspace.inspection_error or "")
+
     def test_server_round_trip_keeps_password_private_in_public_dict(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "servers.json"

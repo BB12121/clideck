@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import platform
 import re
+import subprocess
 import time
 import calendar
 from dataclasses import asdict, dataclass, field, replace
@@ -1190,6 +1193,107 @@ def workspace_id(project_id: str) -> str:
 
 def code_snapshot_id(project_id: str) -> str:
     return f"snap-{slugify(project_id, 'project')}-{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 100000:05d}"
+
+
+def _workspace_platform() -> str:
+    system = platform.system().lower()
+    if system == "windows":
+        return "windows"
+    if system in {"linux", "darwin"}:
+        return "posix"
+    return "unknown"
+
+
+def _run_git(root: Path, args: list[str]) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "git command failed").strip()
+        raise ValueError(detail)
+    return result.stdout.strip()
+
+
+def inspect_workspace_path(project_id: str, local_root: str) -> LocalWorkspace:
+    normalized_project_id = _required_text(project_id, "project_id")
+    root_text = _required_text(local_root, "local_root")
+    root = Path(root_text).expanduser()
+    base = LocalWorkspace(
+        id=workspace_id(normalized_project_id),
+        project_id=normalized_project_id,
+        local_root=str(root),
+        platform=_workspace_platform(),
+        last_inspected_at=now_iso(),
+    )
+    if not root.exists():
+        return replace(base, inspection_error=f"local_root does not exist: {root}")
+    if not root.is_dir():
+        return replace(base, inspection_error=f"local_root is not a directory: {root}")
+    try:
+        git_root = Path(_run_git(root, ["rev-parse", "--show-toplevel"]))
+        commit = _run_git(root, ["rev-parse", "HEAD"])
+        branch = _run_git(root, ["branch", "--show-current"]) or None
+        try:
+            remote = _run_git(root, ["remote", "get-url", "origin"])
+        except ValueError:
+            remote = None
+        status = _run_git(root, ["status", "--porcelain"])
+        return replace(
+            base,
+            git_root=str(git_root),
+            git_remote=remote,
+            git_branch=branch,
+            git_commit=commit,
+            dirty=bool(status.strip()),
+            inspection_error=None,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return replace(base, inspection_error=f"git inspection failed: {exc}")
+
+
+def create_code_snapshot(
+    project_id: str,
+    workspace: LocalWorkspace,
+    sync_policy: str = "git_only",
+    patches_dir: Path | None = None,
+    created_by_event_id: str | None = None,
+) -> CodeSnapshot:
+    normalized_project_id = _required_text(project_id, "project_id")
+    policy = _choice(sync_policy, SYNC_POLICIES, "sync_policy")
+    if workspace.project_id != normalized_project_id:
+        raise ValueError("workspace belongs to a different project")
+    if not workspace.git_remote:
+        raise ValueError("workspace has no git remote")
+    if not workspace.git_commit:
+        raise ValueError("workspace has no git commit")
+    snapshot_id = code_snapshot_id(normalized_project_id)
+    dirty_patch_path = None
+    dirty_patch_sha256 = None
+    if policy == "git_plus_patch" and workspace.dirty:
+        root = Path(workspace.git_root or workspace.local_root)
+        patch_text = _run_git(root, ["diff", "--binary", "HEAD"])
+        target_dir = patches_dir or (RUNS_DIR / "projects" / slugify(normalized_project_id, "project") / "patches")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        patch_path = target_dir / f"{snapshot_id}.patch"
+        patch_path.write_text(patch_text, encoding="utf-8")
+        dirty_patch_path = str(patch_path)
+        dirty_patch_sha256 = hashlib.sha256(patch_text.encode("utf-8")).hexdigest()
+    return CodeSnapshot(
+        id=snapshot_id,
+        project_id=normalized_project_id,
+        workspace_id=workspace.id,
+        git_remote=workspace.git_remote,
+        branch=workspace.git_branch,
+        commit=workspace.git_commit,
+        dirty_patch_path=dirty_patch_path,
+        dirty_patch_sha256=dirty_patch_sha256,
+        sync_policy=policy,
+        created_by_event_id=created_by_event_id,
+    )
 
 
 def load_research_projects(path: Path | None = None) -> list[ResearchProject]:
