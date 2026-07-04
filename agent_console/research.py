@@ -1188,11 +1188,20 @@ def plan_patch_id() -> str:
 
 
 def workspace_id(project_id: str) -> str:
-    return f"ws-{slugify(project_id, 'project')}"
+    normalized_project_id = _required_text(project_id, "project_id")
+    slug = slugify(normalized_project_id, "project")
+    if slug == normalized_project_id:
+        return f"ws-{slug}"
+    digest = hashlib.sha256(normalized_project_id.encode("utf-8")).hexdigest()[:8]
+    return f"ws-{slug}-{digest}"
 
 
 def code_snapshot_id(project_id: str) -> str:
     return f"snap-{slugify(project_id, 'project')}-{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 100000:05d}"
+
+
+def code_snapshot_patch_relative_dir(project_id: str) -> Path:
+    return Path("projects") / slugify(_required_text(project_id, "project_id"), "project") / "patches"
 
 
 def _workspace_platform() -> str:
@@ -1303,11 +1312,12 @@ def create_code_snapshot(
         if _git_status_has_untracked_files(status):
             raise ValueError("git_plus_patch cannot capture untracked files")
         patch_bytes = _run_git_bytes(root, ["diff", "--binary", fresh_workspace.git_commit])
-        target_dir = patches_dir or (RUNS_DIR / "projects" / slugify(normalized_project_id, "project") / "patches")
+        relative_patch_dir = code_snapshot_patch_relative_dir(normalized_project_id)
+        target_dir = patches_dir or (RUNS_DIR / relative_patch_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         patch_path = target_dir / f"{snapshot_id}.patch"
         patch_path.write_bytes(patch_bytes)
-        dirty_patch_path = f"projects/{slugify(normalized_project_id, 'project')}/patches/{snapshot_id}.patch"
+        dirty_patch_path = (relative_patch_dir / f"{snapshot_id}.patch").as_posix()
         dirty_patch_sha256 = hashlib.sha256(patch_bytes).hexdigest()
     return CodeSnapshot(
         id=snapshot_id,
@@ -1354,7 +1364,11 @@ def load_local_workspaces(path: Path | None = None) -> list[LocalWorkspace]:
 def save_local_workspace(workspace: LocalWorkspace, path: Path | None = None) -> LocalWorkspace:
     target = path or STATE_FILE
     state = load_research_state(target)
-    rows = [row for row in load_local_workspaces(target) if row.id != workspace.id]
+    rows = [
+        row
+        for row in load_local_workspaces(target)
+        if not (row.id == workspace.id and row.project_id == workspace.project_id)
+    ]
     saved = replace(workspace, updated_at=now_iso())
     rows.append(saved)
     rows.sort(key=lambda row: row.created_at)

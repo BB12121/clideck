@@ -40,6 +40,17 @@ class AgentConsoleServerTests(unittest.TestCase):
             ],
         )
 
+    def make_git_repo(self, root: Path, *, remote: str = "https://github.com/example/my-repro.git") -> None:
+        import subprocess
+
+        subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True, text=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=root, check=True)
+        subprocess.run(["git", "remote", "add", "origin", remote], cwd=root, check=True)
+        (root / "README.md").write_text("hello\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=root, check=True)
+        subprocess.run(["git", "commit", "-m", "initial"], cwd=root, check=True, capture_output=True, text=True)
+
     def test_snapshot_returns_serialized_hosts_and_counts(self):
         from agent_console import server
 
@@ -1019,6 +1030,86 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(created.status_code, 200)
         self.assertEqual(created.json()["code_snapshot"]["sync_policy"], "git_only")
         self.assertEqual(created.json()["project"]["active_code_snapshot_id"], created.json()["code_snapshot"]["id"])
+
+    def test_research_code_snapshot_git_plus_patch_records_resolvable_slug_path_for_non_slug_project_id(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            runs_dir = Path(tmp) / "runs"
+            local_root = Path(tmp) / "repo"
+            local_root.mkdir()
+            self.make_git_repo(local_root)
+            (local_root / "README.md").write_text("hello dirty KV cache\n", encoding="utf-8")
+
+            app = server.create_app()
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = runs_dir
+            client = TestClient(app)
+            client.post(
+                "/api/research/projects/KV%20Cache%20Project/workspace",
+                json={"local_root": str(local_root)},
+            )
+            created = client.post(
+                "/api/research/projects/KV%20Cache%20Project/code-snapshots",
+                json={"sync_policy": "git_plus_patch"},
+            )
+
+            snapshot = created.json()["code_snapshot"]
+            dirty_patch_path = snapshot["dirty_patch_path"]
+            recorded_patch = runs_dir / dirty_patch_path
+            raw_project_patch = (
+                runs_dir
+                / "projects"
+                / "KV Cache Project"
+                / "patches"
+                / Path(dirty_patch_path).name
+            )
+            recorded_patch_exists = recorded_patch.exists()
+            raw_project_patch_exists = raw_project_patch.exists()
+
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertIsNotNone(dirty_patch_path)
+        self.assertFalse(Path(dirty_patch_path).is_absolute())
+        self.assertTrue(dirty_patch_path.startswith("projects/KV-Cache-Project/patches/"))
+        self.assertEqual(Path(dirty_patch_path).name, recorded_patch.name)
+        self.assertTrue(recorded_patch_exists, f"recorded dirty patch is missing: {recorded_patch}")
+        self.assertFalse(raw_project_patch_exists)
+
+    def test_research_project_workspace_endpoints_keep_slug_collision_projects_separate(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            root_space = Path(tmp) / "repo-space"
+            root_dash = Path(tmp) / "repo-dash"
+            root_space.mkdir()
+            root_dash.mkdir()
+            app = server.create_app()
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+
+            bound_space = client.post(
+                "/api/research/projects/a%20b/workspace",
+                json={"local_root": str(root_space)},
+            )
+            bound_dash = client.post(
+                "/api/research/projects/a-b/workspace",
+                json={"local_root": str(root_dash)},
+            )
+            listed_space = client.get("/api/research/projects/a%20b/workspace")
+            listed_dash = client.get("/api/research/projects/a-b/workspace")
+
+        self.assertEqual(bound_space.status_code, 200)
+        self.assertEqual(bound_dash.status_code, 200)
+        self.assertEqual(listed_space.status_code, 200)
+        self.assertEqual(listed_dash.status_code, 200)
+        self.assertNotEqual(bound_space.json()["workspace"]["id"], bound_dash.json()["workspace"]["id"])
+        self.assertEqual(listed_space.json()["workspace"]["project_id"], "a b")
+        self.assertEqual(listed_dash.json()["workspace"]["project_id"], "a-b")
+        self.assertEqual(Path(listed_space.json()["workspace"]["local_root"]), root_space)
+        self.assertEqual(Path(listed_dash.json()["workspace"]["local_root"]), root_dash)
 
     def test_research_project_workspace_rebind_clears_active_code_snapshot(self):
         import subprocess

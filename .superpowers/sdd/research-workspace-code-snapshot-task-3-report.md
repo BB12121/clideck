@@ -101,10 +101,10 @@ test_research_code_snapshot_failure_does_not_persist_success_event (tests.agent_
 FAIL: test_research_project_workspace_endpoints_bind_and_inspect_local_root (tests.agent_console.test_server.AgentConsoleServerTests.test_research_project_workspace_endpoints_bind_and_inspect_local_root)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "C:\Users\bihao\Desktop\claude-fleet\.worktrees\agent-console\tests\agent_console\test_server.py", line 902, in test_research_project_workspace_endpoints_bind_and_inspect_local_root
+  File "<local-path>\tests\agent_console\test_server.py", line 902, in test_research_project_workspace_endpoints_bind_and_inspect_local_root
     self.assertEqual(events[0].payload, {"workspace_id": "ws-current"})
-AssertionError: {'local_root': 'C:\\Users\\bihao\\AppData\\[57 chars]ent'} != {'workspace_id': 'ws-current'}
-- {'local_root': 'C:\\Users\\bihao\\AppData\\Local\\Temp\\tmpo6p4xf6y\\repo',
+AssertionError: {'local_root': '<temp-path>\\repo'} != {'workspace_id': 'ws-current'}
+- {'local_root': '<temp-path>\\repo',
 -  'workspace_id': 'ws-current'}
 ? ^
 
@@ -116,7 +116,7 @@ AssertionError: {'local_root': 'C:\\Users\\bihao\\AppData\\[57 chars]ent'} != {'
 FAIL: test_research_code_snapshot_failure_does_not_persist_success_event (tests.agent_console.test_server.AgentConsoleServerTests.test_research_code_snapshot_failure_does_not_persist_success_event)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
-  File "C:\Users\bihao\Desktop\claude-fleet\.worktrees\agent-console\tests\agent_console\test_server.py", line 981, in test_research_code_snapshot_failure_does_not_persist_success_event
+  File "<local-path>\tests\agent_console\test_server.py", line 981, in test_research_code_snapshot_failure_does_not_persist_success_event
     self.assertNotIn("code_snapshot_created", [event.type for event in events])
 AssertionError: 'code_snapshot_created' unexpectedly found in ['workspace_bound', 'code_snapshot_created']
 
@@ -163,7 +163,7 @@ RED output:
 ```text
 test_research_workspace_inspected_event_omits_local_inspection_error (tests.agent_console.test_server.AgentConsoleServerTests.test_research_workspace_inspected_event_omits_local_inspection_error) ... FAIL
 
-AssertionError: 'inspection_error' unexpectedly found in {'dirty': False, 'git_branch': None, 'git_commit': None, 'git_remote': None, 'inspection_error': 'local_root does not exist: C:\\Users\\bihao\\AppData\\Local\\Temp\\tmptp1mz9w6\\missing-repo', 'workspace_id': 'ws-current'}
+AssertionError: 'inspection_error' unexpectedly found in {'dirty': False, 'git_branch': None, 'git_commit': None, 'git_remote': None, 'inspection_error': 'local_root does not exist: <temp-path>\\missing-repo', 'workspace_id': 'ws-current'}
 
 FAILED (failures=1)
 ```

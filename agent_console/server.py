@@ -51,6 +51,7 @@ from agent_console.research import (
     append_project_event,
     active_shard_count,
     active_code_snapshot_for_project,
+    code_snapshot_patch_relative_dir,
     apply_plan_patch,
     build_research_plan_preview,
     create_code_snapshot,
@@ -776,7 +777,7 @@ def create_app() -> FastAPI:
             sync_policy = _payload_optional_text(payload, "sync_policy") or "git_only"
             event_id = project_event_id()
             runs_dir = _research_runs_dir(app)
-            patches_dir = runs_dir / "projects" / project.id / "patches" if runs_dir is not None else None
+            patches_dir = runs_dir / code_snapshot_patch_relative_dir(project.id) if runs_dir is not None else None
             snapshot = save_code_snapshot(
                 create_code_snapshot(
                     project.id,
@@ -1768,7 +1769,7 @@ def _local_workspace_for_project(app: FastAPI, project: ResearchProject) -> Loca
     if not project.local_workspace_id:
         return None
     for workspace in load_local_workspaces(_research_state_path(app)):
-        if workspace.id == project.local_workspace_id:
+        if workspace.id == project.local_workspace_id and workspace.project_id == project.id:
             return workspace
     return None
 
