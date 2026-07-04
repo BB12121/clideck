@@ -144,3 +144,46 @@ Ran 3 tests in 1.388s
 
 OK
 ```
+
+## Re-review Fix: Path-free Workspace Inspection Events
+
+- Replaced `inspection_error` in `workspace_inspected` event payloads with path-free `inspection_ok`.
+- Kept `workspace.inspection_error` in the workspace API response and `LocalWorkspace` metadata.
+- Added a focused missing-local-path regression test that verifies the API response still exposes the inspection error while persisted `workspace_inspected` event payloads omit both `inspection_error` and the local path string.
+- Re-ran prior Task 3 focused tests to preserve the earlier `workspace_bound` and failed snapshot event fixes.
+
+RED command:
+
+```bash
+python -m unittest tests.agent_console.test_server.AgentConsoleServerTests.test_research_workspace_inspected_event_omits_local_inspection_error -v
+```
+
+RED output:
+
+```text
+test_research_workspace_inspected_event_omits_local_inspection_error (tests.agent_console.test_server.AgentConsoleServerTests.test_research_workspace_inspected_event_omits_local_inspection_error) ... FAIL
+
+AssertionError: 'inspection_error' unexpectedly found in {'dirty': False, 'git_branch': None, 'git_commit': None, 'git_remote': None, 'inspection_error': 'local_root does not exist: C:\\Users\\bihao\\AppData\\Local\\Temp\\tmptp1mz9w6\\missing-repo', 'workspace_id': 'ws-current'}
+
+FAILED (failures=1)
+```
+
+GREEN command:
+
+```bash
+python -m unittest tests.agent_console.test_server.AgentConsoleServerTests.test_research_project_workspace_endpoints_bind_and_inspect_local_root tests.agent_console.test_server.AgentConsoleServerTests.test_research_workspace_inspected_event_omits_local_inspection_error tests.agent_console.test_server.AgentConsoleServerTests.test_research_code_snapshot_endpoint_updates_project_and_chat_context tests.agent_console.test_server.AgentConsoleServerTests.test_research_code_snapshot_failure_does_not_persist_success_event -v
+```
+
+GREEN output:
+
+```text
+test_research_project_workspace_endpoints_bind_and_inspect_local_root (tests.agent_console.test_server.AgentConsoleServerTests.test_research_project_workspace_endpoints_bind_and_inspect_local_root) ... ok
+test_research_workspace_inspected_event_omits_local_inspection_error (tests.agent_console.test_server.AgentConsoleServerTests.test_research_workspace_inspected_event_omits_local_inspection_error) ... ok
+test_research_code_snapshot_endpoint_updates_project_and_chat_context (tests.agent_console.test_server.AgentConsoleServerTests.test_research_code_snapshot_endpoint_updates_project_and_chat_context) ... ok
+test_research_code_snapshot_failure_does_not_persist_success_event (tests.agent_console.test_server.AgentConsoleServerTests.test_research_code_snapshot_failure_does_not_persist_success_event) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 1.502s
+
+OK
+```

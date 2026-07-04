@@ -757,7 +757,7 @@ def create_app() -> FastAPI:
                     "git_branch": inspected.git_branch,
                     "git_commit": inspected.git_commit,
                     "dirty": inspected.dirty,
-                    "inspection_error": inspected.inspection_error,
+                    "inspection_ok": inspected.inspection_error is None,
                 },
             ),
             _research_state_path(app),

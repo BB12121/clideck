@@ -907,6 +907,36 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(listed.json()["workspace"]["id"], "ws-current")
         self.assertEqual(listed.json()["code_snapshots"], [])
 
+    def test_research_workspace_inspected_event_omits_local_inspection_error(self):
+        from agent_console import server
+        from agent_console.research import load_project_events
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            missing_root = Path(tmp) / "missing-repo"
+            app = server.create_app()
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+
+            inspected = client.post(
+                "/api/research/projects/current/workspace/inspect",
+                json={"local_root": str(missing_root)},
+            )
+            events = load_project_events("current", state_path)
+
+        self.assertEqual(inspected.status_code, 200)
+        workspace = inspected.json()["workspace"]
+        self.assertEqual(workspace["id"], "ws-current")
+        self.assertIn("inspection_error", workspace)
+        self.assertIn(str(missing_root), workspace["inspection_error"])
+
+        inspected_events = [event for event in events if event.type == "workspace_inspected"]
+        self.assertEqual(len(inspected_events), 1)
+        event_payload = inspected_events[0].payload
+        self.assertNotIn("inspection_error", event_payload)
+        self.assertNotIn(str(missing_root), json.dumps(event_payload))
+
     def test_research_code_snapshot_endpoint_updates_project_and_chat_context(self):
         import subprocess
         from agent_console import server
