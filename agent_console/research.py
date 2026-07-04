@@ -1218,6 +1218,10 @@ def _run_git(root: Path, args: list[str]) -> str:
     return result.stdout.strip()
 
 
+def _git_status_has_untracked_files(status: str) -> bool:
+    return any(line.startswith("??") for line in status.splitlines())
+
+
 def inspect_workspace_path(project_id: str, local_root: str) -> LocalWorkspace:
     normalized_project_id = _required_text(project_id, "project_id")
     root_text = _required_text(local_root, "local_root")
@@ -1275,6 +1279,9 @@ def create_code_snapshot(
     dirty_patch_sha256 = None
     if policy == "git_plus_patch" and workspace.dirty:
         root = Path(workspace.git_root or workspace.local_root)
+        status = _run_git(root, ["status", "--porcelain"])
+        if _git_status_has_untracked_files(status):
+            raise ValueError("git_plus_patch cannot capture untracked files")
         patch_text = _run_git(root, ["diff", "--binary", "HEAD"])
         target_dir = patches_dir or (RUNS_DIR / "projects" / slugify(normalized_project_id, "project") / "patches")
         target_dir.mkdir(parents=True, exist_ok=True)

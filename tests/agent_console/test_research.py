@@ -114,6 +114,24 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertIn("hello changed", patch_text)
         self.assertRegex(snapshot.dirty_patch_sha256 or "", r"^[0-9a-f]{64}$")
 
+    def test_create_code_snapshot_rejects_untracked_dirty_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            self.make_git_repo(root)
+            (root / "notes.txt").write_text("untracked\n", encoding="utf-8")
+            workspace = inspect_workspace_path("current", str(root))
+
+            with self.assertRaisesRegex(ValueError, "untracked files"):
+                create_code_snapshot(
+                    "current",
+                    workspace,
+                    sync_policy="git_plus_patch",
+                    patches_dir=Path(tmp) / "patches",
+                )
+
+        self.assertTrue(workspace.dirty)
+
     def test_inspect_workspace_path_records_error_for_non_git_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             workspace = inspect_workspace_path("current", tmp)
