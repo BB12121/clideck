@@ -5,6 +5,8 @@ from pathlib import Path
 
 from agent_console.config import HostConfig
 from agent_console.research import (
+    CodeSnapshot,
+    LocalWorkspace,
     PlanPatch,
     ProjectEvent,
     ResourceRequest,
@@ -16,12 +18,16 @@ from agent_console.research import (
     ResearchRun,
     ResearchServer,
     ResearchShard,
+    active_code_snapshot_for_project,
     apply_plan_patch,
     append_project_event,
+    code_snapshot_id,
     delete_research_server,
     generate_plan_patch_from_event,
     import_research_server_from_host,
     latest_resource_snapshots,
+    load_code_snapshots,
+    load_local_workspaces,
     load_or_create_research_project,
     load_plan_patches,
     load_project_events,
@@ -36,6 +42,8 @@ from agent_console.research import (
     research_server_to_host_config,
     SchedulerDecision,
     schedule_research_shards,
+    save_code_snapshot,
+    save_local_workspace,
     save_plan_patch,
     save_research_project,
     save_resource_snapshot,
@@ -43,6 +51,7 @@ from agent_console.research import (
     save_research_server,
     save_research_shards,
     validate_plan_patch,
+    workspace_id,
 )
 
 
@@ -199,6 +208,72 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(events[0].payload["message"], "Explore low-bit KV cache compression.")
         self.assertEqual(patch.status, "proposed")
         self.assertEqual(patches[0].operations[0]["op"], "update_intent")
+
+    def test_local_workspace_and_code_snapshot_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            project = save_research_project(
+                ResearchProject(
+                    id="current",
+                    title="Current workspace research",
+                    local_workspace_id="ws-current",
+                    active_code_snapshot_id="snap-current-1",
+                    dataset_plan_ids=["dataset-main"],
+                    memory_summary="baseline explored",
+                ),
+                path,
+            )
+            workspace = save_local_workspace(
+                LocalWorkspace(
+                    id="ws-current",
+                    project_id="current",
+                    local_root="D:/research/my-repro",
+                    platform="windows",
+                    git_root="D:/research/my-repro",
+                    git_remote="https://github.com/example/my-repro.git",
+                    git_branch="main",
+                    git_commit="abc123",
+                    dirty=True,
+                    inspection_error=None,
+                ),
+                path,
+            )
+            snapshot = save_code_snapshot(
+                CodeSnapshot(
+                    id="snap-current-1",
+                    project_id="current",
+                    workspace_id=workspace.id,
+                    git_remote="https://github.com/example/my-repro.git",
+                    branch="main",
+                    commit="abc123",
+                    dirty_patch_path="projects/current/patches/snap-current-1.patch",
+                    dirty_patch_sha256="f" * 64,
+                    sync_policy="git_plus_patch",
+                ),
+                path,
+            )
+
+            loaded_projects = load_research_projects(path)
+            loaded_workspaces = load_local_workspaces(path)
+            loaded_snapshots = load_code_snapshots("current", path)
+            active_snapshot = active_code_snapshot_for_project(project, path)
+
+        self.assertEqual(project.local_workspace_id, "ws-current")
+        self.assertEqual(project.active_code_snapshot_id, "snap-current-1")
+        self.assertEqual(project.dataset_plan_ids, ["dataset-main"])
+        self.assertEqual(project.memory_summary, "baseline explored")
+        self.assertEqual(loaded_projects[0].local_workspace_id, "ws-current")
+        self.assertEqual(loaded_workspaces[0].local_root, "D:/research/my-repro")
+        self.assertTrue(loaded_workspaces[0].dirty)
+        self.assertEqual(snapshot.sync_policy, "git_plus_patch")
+        self.assertEqual(loaded_snapshots[0].dirty_patch_sha256, "f" * 64)
+        self.assertIsNotNone(active_snapshot)
+        self.assertEqual(active_snapshot.id, "snap-current-1")
+
+    def test_workspace_and_snapshot_ids_are_stable_and_project_scoped(self):
+        self.assertEqual(workspace_id("current"), "ws-current")
+        self.assertTrue(code_snapshot_id("current").startswith("snap-current-"))
+        self.assertTrue(code_snapshot_id("KV Cache Project").startswith("snap-KV-Cache-Project-"))
 
     def test_resource_snapshot_round_trip_and_latest_filter(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -29,11 +29,16 @@ RISK_LEVELS = {"low", "medium", "high"}
 ORCHESTRATION_MODES = {"manual", "suggest_next", "auto_safe", "budgeted_auto"}
 RESOURCE_GPU_MODES = {"none", "preferred", "required"}
 RESOURCE_PROBE_STATUSES = {"ok", "partial", "failed"}
+SYNC_POLICIES = {"git_only", "git_plus_patch"}
+WORKSPACE_PLATFORMS = {"windows", "posix", "unknown"}
 SCHEDULER_DECISIONS = {"ready", "queue", "hold", "ask", "blocked"}
 EVENT_TYPES = {
     "user_message",
     "assistant_message",
     "resource_snapshot",
+    "workspace_bound",
+    "workspace_inspected",
+    "code_snapshot_created",
     "shard_started",
     "shard_completed",
     "artifact_collected",
@@ -131,6 +136,10 @@ class ResearchProject:
     active_run_id: str | None = None
     intent: ResearchIntent = field(default_factory=ResearchIntent)
     orchestration_mode: str = "suggest_next"
+    local_workspace_id: str | None = None
+    active_code_snapshot_id: str | None = None
+    dataset_plan_ids: list[str] = field(default_factory=list)
+    memory_summary: str = ""
     created_at: str = field(default_factory=now_iso)
     updated_at: str = field(default_factory=now_iso)
 
@@ -142,6 +151,10 @@ class ResearchProject:
             active_run_id=_optional_text(row.get("active_run_id")),
             intent=ResearchIntent.from_dict(row.get("intent") if isinstance(row.get("intent"), dict) else None),
             orchestration_mode=_choice(_text(row.get("orchestration_mode"), "suggest_next"), ORCHESTRATION_MODES, "orchestration_mode"),
+            local_workspace_id=_optional_text(row.get("local_workspace_id")),
+            active_code_snapshot_id=_optional_text(row.get("active_code_snapshot_id")),
+            dataset_plan_ids=_text_list(row.get("dataset_plan_ids")),
+            memory_summary=_text(row.get("memory_summary"), ""),
             created_at=_text(row.get("created_at"), now_iso()),
             updated_at=_text(row.get("updated_at"), now_iso()),
         )
@@ -204,6 +217,78 @@ class PlanPatch:
             status=_choice(_text(row.get("status"), "proposed"), PLAN_PATCH_STATUSES, "status"),
             created_at=_text(row.get("created_at"), now_iso()),
             applied_at=_optional_text(row.get("applied_at")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class LocalWorkspace:
+    id: str
+    project_id: str
+    local_root: str
+    platform: str = "unknown"
+    git_root: str | None = None
+    git_remote: str | None = None
+    git_branch: str | None = None
+    git_commit: str | None = None
+    dirty: bool = False
+    last_inspected_at: str | None = None
+    inspection_error: str | None = None
+    created_at: str = field(default_factory=now_iso)
+    updated_at: str = field(default_factory=now_iso)
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any]) -> "LocalWorkspace":
+        return cls(
+            id=_required_text(row.get("id"), "id"),
+            project_id=_required_text(row.get("project_id"), "project_id"),
+            local_root=_required_text(row.get("local_root"), "local_root"),
+            platform=_choice(_text(row.get("platform"), "unknown"), WORKSPACE_PLATFORMS, "platform"),
+            git_root=_optional_text(row.get("git_root")),
+            git_remote=_optional_text(row.get("git_remote")),
+            git_branch=_optional_text(row.get("git_branch")),
+            git_commit=_optional_text(row.get("git_commit")),
+            dirty=_bool(row.get("dirty"), False, "dirty"),
+            last_inspected_at=_optional_text(row.get("last_inspected_at")),
+            inspection_error=_optional_text(row.get("inspection_error")),
+            created_at=_text(row.get("created_at"), now_iso()),
+            updated_at=_text(row.get("updated_at"), now_iso()),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class CodeSnapshot:
+    id: str
+    project_id: str
+    workspace_id: str
+    git_remote: str
+    commit: str
+    branch: str | None = None
+    dirty_patch_path: str | None = None
+    dirty_patch_sha256: str | None = None
+    sync_policy: str = "git_only"
+    created_at: str = field(default_factory=now_iso)
+    created_by_event_id: str | None = None
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any]) -> "CodeSnapshot":
+        return cls(
+            id=_required_text(row.get("id"), "id"),
+            project_id=_required_text(row.get("project_id"), "project_id"),
+            workspace_id=_required_text(row.get("workspace_id"), "workspace_id"),
+            git_remote=_required_text(row.get("git_remote"), "git_remote"),
+            commit=_required_text(row.get("commit"), "commit"),
+            branch=_optional_text(row.get("branch")),
+            dirty_patch_path=_optional_text(row.get("dirty_patch_path")),
+            dirty_patch_sha256=_optional_text(row.get("dirty_patch_sha256")),
+            sync_policy=_choice(_text(row.get("sync_policy"), "git_only"), SYNC_POLICIES, "sync_policy"),
+            created_at=_text(row.get("created_at"), now_iso()),
+            created_by_event_id=_optional_text(row.get("created_by_event_id")),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1099,6 +1184,14 @@ def plan_patch_id() -> str:
     return f"patch-{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 100000:05d}"
 
 
+def workspace_id(project_id: str) -> str:
+    return f"ws-{slugify(project_id, 'project')}"
+
+
+def code_snapshot_id(project_id: str) -> str:
+    return f"snap-{slugify(project_id, 'project')}-{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 100000:05d}"
+
+
 def load_research_projects(path: Path | None = None) -> list[ResearchProject]:
     rows = load_research_state(path).get("projects")
     return [ResearchProject.from_dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
@@ -1116,8 +1209,68 @@ def save_research_project(project: ResearchProject, path: Path | None = None) ->
     state.setdefault("shards", {})
     state.setdefault("events", {})
     state.setdefault("patches", {})
+    state.setdefault("workspaces", [workspace.to_dict() for workspace in load_local_workspaces(target)])
+    state.setdefault("code_snapshots", [snapshot.to_dict() for snapshot in load_code_snapshots(None, target)])
     write_research_state(state, target)
     return saved
+
+
+def load_local_workspaces(path: Path | None = None) -> list[LocalWorkspace]:
+    rows = load_research_state(path).get("workspaces")
+    return [LocalWorkspace.from_dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def save_local_workspace(workspace: LocalWorkspace, path: Path | None = None) -> LocalWorkspace:
+    target = path or STATE_FILE
+    state = load_research_state(target)
+    rows = [row for row in load_local_workspaces(target) if row.id != workspace.id]
+    saved = replace(workspace, updated_at=now_iso())
+    rows.append(saved)
+    rows.sort(key=lambda row: row.created_at)
+    state["workspaces"] = [row.to_dict() for row in rows]
+    state.setdefault("projects", [project.to_dict() for project in load_research_projects(target)])
+    state.setdefault("runs", [run.to_dict() for run in load_research_runs(target)])
+    state.setdefault("shards", {})
+    state.setdefault("events", {})
+    state.setdefault("patches", {})
+    state.setdefault("code_snapshots", [])
+    write_research_state(state, target)
+    return saved
+
+
+def load_code_snapshots(project_id: str | None = None, path: Path | None = None) -> list[CodeSnapshot]:
+    rows = load_research_state(path).get("code_snapshots")
+    snapshots = [CodeSnapshot.from_dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    if project_id is None:
+        return snapshots
+    return [snapshot for snapshot in snapshots if snapshot.project_id == project_id]
+
+
+def save_code_snapshot(snapshot: CodeSnapshot, path: Path | None = None) -> CodeSnapshot:
+    target = path or STATE_FILE
+    state = load_research_state(target)
+    rows = [row for row in load_code_snapshots(None, target) if row.id != snapshot.id]
+    saved = CodeSnapshot.from_dict(snapshot.to_dict())
+    rows.append(saved)
+    rows.sort(key=lambda row: row.created_at)
+    state["code_snapshots"] = [row.to_dict() for row in rows]
+    state.setdefault("projects", [project.to_dict() for project in load_research_projects(target)])
+    state.setdefault("runs", [run.to_dict() for run in load_research_runs(target)])
+    state.setdefault("shards", {})
+    state.setdefault("events", {})
+    state.setdefault("patches", {})
+    state.setdefault("workspaces", [workspace.to_dict() for workspace in load_local_workspaces(target)])
+    write_research_state(state, target)
+    return saved
+
+
+def active_code_snapshot_for_project(project: ResearchProject, path: Path | None = None) -> CodeSnapshot | None:
+    if not project.active_code_snapshot_id:
+        return None
+    for snapshot in load_code_snapshots(project.id, path):
+        if snapshot.id == project.active_code_snapshot_id:
+            return snapshot
+    return None
 
 
 def load_or_create_research_project(
