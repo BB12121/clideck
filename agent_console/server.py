@@ -711,7 +711,7 @@ def create_app() -> FastAPI:
                 run_id=saved_project.active_run_id,
                 type="workspace_bound",
                 source="workspace",
-                payload={"workspace_id": workspace.id, "local_root": workspace.local_root},
+                payload={"workspace_id": workspace.id},
             ),
             _research_state_path(app),
         )
@@ -773,24 +773,31 @@ def create_app() -> FastAPI:
         if workspace is None:
             raise HTTPException(status_code=409, detail="research project has no local workspace")
         try:
-            event = append_project_event(
-                ProjectEvent(
-                    id=project_event_id(),
-                    project_id=project.id,
-                    run_id=project.active_run_id,
-                    type="code_snapshot_created",
-                    source="workspace",
-                    payload={"sync_policy": _payload_optional_text(payload, "sync_policy") or "git_only"},
-                ),
-                _research_state_path(app),
-            )
+            sync_policy = _payload_optional_text(payload, "sync_policy") or "git_only"
+            event_id = project_event_id()
             snapshot = save_code_snapshot(
                 create_code_snapshot(
                     project.id,
                     workspace,
-                    sync_policy=_payload_optional_text(payload, "sync_policy") or "git_only",
+                    sync_policy=sync_policy,
                     patches_dir=_research_runs_dir(app) / "projects" / project.id / "patches",
-                    created_by_event_id=event.id,
+                    created_by_event_id=event_id,
+                ),
+                _research_state_path(app),
+            )
+            append_project_event(
+                ProjectEvent(
+                    id=event_id,
+                    project_id=project.id,
+                    run_id=project.active_run_id,
+                    type="code_snapshot_created",
+                    source="workspace",
+                    subject_id=snapshot.id,
+                    payload={
+                        "workspace_id": workspace.id,
+                        "code_snapshot_id": snapshot.id,
+                        "sync_policy": snapshot.sync_policy,
+                    },
                 ),
                 _research_state_path(app),
             )

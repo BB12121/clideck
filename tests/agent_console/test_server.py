@@ -876,6 +876,7 @@ class AgentConsoleServerTests(unittest.TestCase):
 
     def test_research_project_workspace_endpoints_bind_and_inspect_local_root(self):
         from agent_console import server
+        from agent_console.research import load_project_events
 
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "state.json"
@@ -892,10 +893,13 @@ class AgentConsoleServerTests(unittest.TestCase):
             )
             inspected = client.post("/api/research/projects/current/workspace/inspect", json={})
             listed = client.get("/api/research/projects/current/workspace")
+            events = load_project_events("current", state_path)
 
         self.assertEqual(bound.status_code, 200)
         self.assertEqual(bound.json()["project"]["local_workspace_id"], "ws-current")
         self.assertEqual(Path(bound.json()["workspace"]["local_root"]), local_root)
+        self.assertEqual(events[0].type, "workspace_bound")
+        self.assertEqual(events[0].payload, {"workspace_id": "ws-current"})
         self.assertEqual(inspected.status_code, 200)
         self.assertEqual(inspected.json()["workspace"]["id"], "ws-current")
         self.assertIn("inspection_error", inspected.json()["workspace"])
@@ -952,6 +956,29 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(chat.json()["workspace"]["id"], "ws-current")
         self.assertEqual(chat.json()["code_snapshot"]["id"], snapshot.json()["code_snapshot"]["id"])
         self.assertEqual(chat.json()["code_snapshot"]["git_remote"], "https://github.com/example/my-repro.git")
+
+    def test_research_code_snapshot_failure_does_not_persist_success_event(self):
+        from agent_console import server
+        from agent_console.research import load_project_events
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            local_root = Path(tmp) / "repo"
+            local_root.mkdir()
+            app = server.create_app()
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post("/api/research/projects/current/workspace", json={"local_root": str(local_root)})
+
+            failed = client.post(
+                "/api/research/projects/current/code-snapshots",
+                json={"sync_policy": "invalid"},
+            )
+            events = load_project_events("current", state_path)
+
+        self.assertEqual(failed.status_code, 400)
+        self.assertNotIn("code_snapshot_created", [event.type for event in events])
 
     def test_research_project_chat_records_events_patch_and_shards_without_dispatch(self):
         from agent_console import server

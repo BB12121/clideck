@@ -76,3 +76,71 @@ Result: exit code 0.
 ## Concerns
 
 - None.
+
+## Review Fix: Scoped Workspace Events
+
+- Removed `local_root` from `workspace_bound` event payloads; the workspace API payload still returns `workspace.local_root` as local workspace metadata.
+- Changed code snapshot creation so `create_code_snapshot(...)` and `save_code_snapshot(...)` complete before appending `code_snapshot_created`.
+- Preserved `created_by_event_id` by generating the event id before snapshot creation and appending the matching event only on success.
+- Added focused tests for both review findings while preserving the Task 3 endpoint coverage.
+
+RED command:
+
+```bash
+python -m unittest tests.agent_console.test_server.AgentConsoleServerTests.test_research_project_workspace_endpoints_bind_and_inspect_local_root tests.agent_console.test_server.AgentConsoleServerTests.test_research_code_snapshot_endpoint_updates_project_and_chat_context tests.agent_console.test_server.AgentConsoleServerTests.test_research_code_snapshot_failure_does_not_persist_success_event -v
+```
+
+RED output:
+
+```text
+test_research_project_workspace_endpoints_bind_and_inspect_local_root (tests.agent_console.test_server.AgentConsoleServerTests.test_research_project_workspace_endpoints_bind_and_inspect_local_root) ... FAIL
+test_research_code_snapshot_endpoint_updates_project_and_chat_context (tests.agent_console.test_server.AgentConsoleServerTests.test_research_code_snapshot_endpoint_updates_project_and_chat_context) ... ok
+test_research_code_snapshot_failure_does_not_persist_success_event (tests.agent_console.test_server.AgentConsoleServerTests.test_research_code_snapshot_failure_does_not_persist_success_event) ... FAIL
+
+======================================================================
+FAIL: test_research_project_workspace_endpoints_bind_and_inspect_local_root (tests.agent_console.test_server.AgentConsoleServerTests.test_research_project_workspace_endpoints_bind_and_inspect_local_root)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\bihao\Desktop\claude-fleet\.worktrees\agent-console\tests\agent_console\test_server.py", line 902, in test_research_project_workspace_endpoints_bind_and_inspect_local_root
+    self.assertEqual(events[0].payload, {"workspace_id": "ws-current"})
+AssertionError: {'local_root': 'C:\\Users\\bihao\\AppData\\[57 chars]ent'} != {'workspace_id': 'ws-current'}
+- {'local_root': 'C:\\Users\\bihao\\AppData\\Local\\Temp\\tmpo6p4xf6y\\repo',
+-  'workspace_id': 'ws-current'}
+? ^
+
++ {'workspace_id': 'ws-current'}
+? ^
+
+
+======================================================================
+FAIL: test_research_code_snapshot_failure_does_not_persist_success_event (tests.agent_console.test_server.AgentConsoleServerTests.test_research_code_snapshot_failure_does_not_persist_success_event)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "C:\Users\bihao\Desktop\claude-fleet\.worktrees\agent-console\tests\agent_console\test_server.py", line 981, in test_research_code_snapshot_failure_does_not_persist_success_event
+    self.assertNotIn("code_snapshot_created", [event.type for event in events])
+AssertionError: 'code_snapshot_created' unexpectedly found in ['workspace_bound', 'code_snapshot_created']
+
+----------------------------------------------------------------------
+Ran 3 tests in 1.230s
+
+FAILED (failures=2)
+```
+
+GREEN command:
+
+```bash
+python -m unittest tests.agent_console.test_server.AgentConsoleServerTests.test_research_project_workspace_endpoints_bind_and_inspect_local_root tests.agent_console.test_server.AgentConsoleServerTests.test_research_code_snapshot_endpoint_updates_project_and_chat_context tests.agent_console.test_server.AgentConsoleServerTests.test_research_code_snapshot_failure_does_not_persist_success_event -v
+```
+
+GREEN output:
+
+```text
+test_research_project_workspace_endpoints_bind_and_inspect_local_root (tests.agent_console.test_server.AgentConsoleServerTests.test_research_project_workspace_endpoints_bind_and_inspect_local_root) ... ok
+test_research_code_snapshot_endpoint_updates_project_and_chat_context (tests.agent_console.test_server.AgentConsoleServerTests.test_research_code_snapshot_endpoint_updates_project_and_chat_context) ... ok
+test_research_code_snapshot_failure_does_not_persist_success_event (tests.agent_console.test_server.AgentConsoleServerTests.test_research_code_snapshot_failure_does_not_persist_success_event) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 1.388s
+
+OK
+```
