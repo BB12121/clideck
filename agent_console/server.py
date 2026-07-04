@@ -43,19 +43,25 @@ from agent_console.models import CollectorError, HostSnapshot, now_ms
 from agent_console.research import (
     DEFAULT_ARTIFACT_PATTERNS,
     DEFAULT_EXCLUDE_PATTERNS,
+    LocalWorkspace,
     ProjectEvent,
     ResearchRun,
     ResearchShard,
     append_research_message,
     append_project_event,
     active_shard_count,
+    active_code_snapshot_for_project,
     apply_plan_patch,
     build_research_plan_preview,
+    create_code_snapshot,
     delete_research_server,
     effective_permission,
     generate_research_summary,
     generate_plan_patch_from_event,
     import_research_server_from_host,
+    inspect_workspace_path,
+    load_code_snapshots,
+    load_local_workspaces,
     load_or_create_research_project,
     load_project_events,
     load_research_projects,
@@ -74,12 +80,15 @@ from agent_console.research import (
     research_server_from_payload,
     research_server_to_host_config,
     save_resource_snapshot,
+    save_code_snapshot,
+    save_local_workspace,
     save_plan_patch,
     save_research_project,
     save_research_run,
     save_research_server,
     save_research_shards,
     schedule_research_shards,
+    workspace_id,
     write_collected_artifacts,
 )
 
@@ -658,6 +667,141 @@ def create_app() -> FastAPI:
             "preview": preview,
         }
 
+    @app.get("/api/research/projects/{project_id}/workspace")
+    def api_research_project_workspace(project_id: str) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            project = load_or_create_research_project(
+                project_id,
+                "Current workspace research",
+                None,
+                _research_state_path(app),
+            )
+        return _project_workspace_payload(app, project)
+
+    @app.post("/api/research/projects/{project_id}/workspace")
+    def api_save_research_project_workspace(project_id: str, payload: dict[str, Any] = Body(...)) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            project = load_or_create_research_project(
+                project_id,
+                _payload_optional_text(payload, "title") or "Current workspace research",
+                None,
+                _research_state_path(app),
+            )
+        local_root = _payload_optional_text(payload, "local_root")
+        if not local_root:
+            raise HTTPException(status_code=400, detail="local_root is required")
+        workspace = save_local_workspace(
+            LocalWorkspace(
+                id=workspace_id(project.id),
+                project_id=project.id,
+                local_root=local_root,
+            ),
+            _research_state_path(app),
+        )
+        saved_project = save_research_project(
+            replace(project, local_workspace_id=workspace.id),
+            _research_state_path(app),
+        )
+        append_project_event(
+            ProjectEvent(
+                id=project_event_id(),
+                project_id=saved_project.id,
+                run_id=saved_project.active_run_id,
+                type="workspace_bound",
+                source="workspace",
+                payload={"workspace_id": workspace.id, "local_root": workspace.local_root},
+            ),
+            _research_state_path(app),
+        )
+        return _project_workspace_payload(app, saved_project)
+
+    @app.post("/api/research/projects/{project_id}/workspace/inspect")
+    def api_inspect_research_project_workspace(
+        project_id: str,
+        payload: dict[str, Any] = Body(default={}),
+    ) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            project = load_or_create_research_project(
+                project_id,
+                "Current workspace research",
+                None,
+                _research_state_path(app),
+            )
+        local_root = _payload_optional_text(payload, "local_root")
+        workspace = _local_workspace_for_project(app, project)
+        if local_root is None and workspace is not None:
+            local_root = workspace.local_root
+        if not local_root:
+            raise HTTPException(status_code=400, detail="local_root is required")
+        inspected = save_local_workspace(
+            inspect_workspace_path(project.id, local_root),
+            _research_state_path(app),
+        )
+        saved_project = save_research_project(
+            replace(project, local_workspace_id=inspected.id),
+            _research_state_path(app),
+        )
+        append_project_event(
+            ProjectEvent(
+                id=project_event_id(),
+                project_id=saved_project.id,
+                run_id=saved_project.active_run_id,
+                type="workspace_inspected",
+                source="workspace",
+                payload={
+                    "workspace_id": inspected.id,
+                    "git_remote": inspected.git_remote,
+                    "git_branch": inspected.git_branch,
+                    "git_commit": inspected.git_commit,
+                    "dirty": inspected.dirty,
+                    "inspection_error": inspected.inspection_error,
+                },
+            ),
+            _research_state_path(app),
+        )
+        return _project_workspace_payload(app, saved_project)
+
+    @app.post("/api/research/projects/{project_id}/code-snapshots")
+    def api_create_research_code_snapshot(project_id: str, payload: dict[str, Any] = Body(default={})) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="research project not found")
+        workspace = _local_workspace_for_project(app, project)
+        if workspace is None:
+            raise HTTPException(status_code=409, detail="research project has no local workspace")
+        try:
+            event = append_project_event(
+                ProjectEvent(
+                    id=project_event_id(),
+                    project_id=project.id,
+                    run_id=project.active_run_id,
+                    type="code_snapshot_created",
+                    source="workspace",
+                    payload={"sync_policy": _payload_optional_text(payload, "sync_policy") or "git_only"},
+                ),
+                _research_state_path(app),
+            )
+            snapshot = save_code_snapshot(
+                create_code_snapshot(
+                    project.id,
+                    workspace,
+                    sync_policy=_payload_optional_text(payload, "sync_policy") or "git_only",
+                    patches_dir=_research_runs_dir(app) / "projects" / project.id / "patches",
+                    created_by_event_id=event.id,
+                ),
+                _research_state_path(app),
+            )
+            saved_project = save_research_project(
+                replace(project, active_code_snapshot_id=snapshot.id),
+                _research_state_path(app),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _project_workspace_payload(app, saved_project)
+
     @app.post("/api/research/projects/chat")
     def api_research_project_chat(payload: dict[str, Any] = Body(...)) -> dict:
         project_id = _payload_optional_text(payload, "project_id") or "current"
@@ -728,6 +872,8 @@ def create_app() -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        workspace = _local_workspace_for_project(app, saved_project)
+        active_snapshot = active_code_snapshot_for_project(saved_project, _research_state_path(app))
         return {
             "project": saved_project.to_dict(),
             "run": saved_run.to_dict(),
@@ -739,6 +885,11 @@ def create_app() -> FastAPI:
             "shards": [shard.to_dict() for shard in saved_shards],
             "resource_snapshots": [snapshot.to_dict() for snapshot in snapshots],
             "dispatch_decisions": [decision.to_dict() for decision in decisions],
+            "workspace": workspace.to_dict() if workspace else None,
+            "code_snapshot": active_snapshot.to_dict() if active_snapshot else None,
+            "code_snapshots": [
+                snapshot.to_dict() for snapshot in load_code_snapshots(saved_project.id, _research_state_path(app))
+            ],
         }
 
     @app.post("/api/research/runs/{run_id}/plan")
@@ -1595,6 +1746,35 @@ def _research_run_or_404(app: FastAPI, run_id: str) -> ResearchRun:
 
 def _research_projects_for_run(app: FastAPI, run_id: str) -> list[ResearchProject]:
     return [project for project in load_research_projects(_research_state_path(app)) if project.active_run_id == run_id]
+
+
+def _research_project_by_id(app: FastAPI, project_id: str) -> ResearchProject | None:
+    for project in load_research_projects(_research_state_path(app)):
+        if project.id == project_id:
+            return project
+    return None
+
+
+def _local_workspace_for_project(app: FastAPI, project: ResearchProject) -> LocalWorkspace | None:
+    if not project.local_workspace_id:
+        return None
+    for workspace in load_local_workspaces(_research_state_path(app)):
+        if workspace.id == project.local_workspace_id:
+            return workspace
+    return None
+
+
+def _project_workspace_payload(app: FastAPI, project: ResearchProject) -> dict[str, Any]:
+    workspace = _local_workspace_for_project(app, project)
+    active_snapshot = active_code_snapshot_for_project(project, _research_state_path(app))
+    return {
+        "project": project.to_dict(),
+        "workspace": workspace.to_dict() if workspace else None,
+        "code_snapshot": active_snapshot.to_dict() if active_snapshot else None,
+        "code_snapshots": [
+            snapshot.to_dict() for snapshot in load_code_snapshots(project.id, _research_state_path(app))
+        ],
+    }
 
 
 def _research_shard_or_404(shards: list[ResearchShard], shard_id: str) -> ResearchShard:

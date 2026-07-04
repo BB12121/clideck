@@ -874,6 +874,85 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual([row["role"] for row in second.json()["messages"]], ["user", "assistant", "user", "assistant"])
         self.assertEqual(len(runs), 1)
 
+    def test_research_project_workspace_endpoints_bind_and_inspect_local_root(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            local_root = Path(tmp) / "repo"
+            local_root.mkdir()
+            app = server.create_app()
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+
+            bound = client.post(
+                "/api/research/projects/current/workspace",
+                json={"local_root": str(local_root)},
+            )
+            inspected = client.post("/api/research/projects/current/workspace/inspect", json={})
+            listed = client.get("/api/research/projects/current/workspace")
+
+        self.assertEqual(bound.status_code, 200)
+        self.assertEqual(bound.json()["project"]["local_workspace_id"], "ws-current")
+        self.assertEqual(Path(bound.json()["workspace"]["local_root"]), local_root)
+        self.assertEqual(inspected.status_code, 200)
+        self.assertEqual(inspected.json()["workspace"]["id"], "ws-current")
+        self.assertIn("inspection_error", inspected.json()["workspace"])
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(listed.json()["workspace"]["id"], "ws-current")
+        self.assertEqual(listed.json()["code_snapshots"], [])
+
+    def test_research_code_snapshot_endpoint_updates_project_and_chat_context(self):
+        import subprocess
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            local_root = Path(tmp) / "repo"
+            local_root.mkdir()
+            subprocess.run(["git", "init"], cwd=local_root, check=True, capture_output=True, text=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=local_root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=local_root, check=True)
+            subprocess.run(
+                ["git", "remote", "add", "origin", "https://github.com/example/my-repro.git"],
+                cwd=local_root,
+                check=True,
+            )
+            (local_root / "README.md").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=local_root, check=True)
+            subprocess.run(["git", "commit", "-m", "initial"], cwd=local_root, check=True, capture_output=True, text=True)
+
+            app = server.create_app()
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post("/api/research/projects/current/workspace", json={"local_root": str(local_root)})
+            inspected = client.post("/api/research/projects/current/workspace/inspect", json={})
+            snapshot = client.post(
+                "/api/research/projects/current/code-snapshots",
+                json={"sync_policy": "git_only"},
+            )
+            chat = client.post(
+                "/api/research/projects/chat",
+                json={
+                    "project_id": "current",
+                    "message": "Use this local reproduction project as the control workspace.",
+                },
+            )
+
+        self.assertEqual(inspected.status_code, 200)
+        self.assertEqual(snapshot.status_code, 200)
+        self.assertEqual(snapshot.json()["code_snapshot"]["sync_policy"], "git_only")
+        self.assertEqual(
+            snapshot.json()["project"]["active_code_snapshot_id"],
+            snapshot.json()["code_snapshot"]["id"],
+        )
+        self.assertEqual(chat.status_code, 200)
+        self.assertEqual(chat.json()["workspace"]["id"], "ws-current")
+        self.assertEqual(chat.json()["code_snapshot"]["id"], snapshot.json()["code_snapshot"]["id"])
+        self.assertEqual(chat.json()["code_snapshot"]["git_remote"], "https://github.com/example/my-repro.git")
+
     def test_research_project_chat_records_events_patch_and_shards_without_dispatch(self):
         from agent_console import server
 
