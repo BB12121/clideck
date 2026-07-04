@@ -1577,6 +1577,22 @@
       </div>
       <div id="research-operations" class="research-operations" hidden>
         <div class="research-grid">
+          <section class="research-pane" id="research-workspace-panel">
+            <h3>Project Workspace</h3>
+            <div class="form-grid">
+              <input class="field" id="research-workspace-root" placeholder="local project root, e.g. D:\research\my-repro">
+              <select class="field" id="research-snapshot-policy">
+                <option value="git_only" selected>git_only</option>
+                <option value="git_plus_patch">git_plus_patch</option>
+              </select>
+            </div>
+            <div class="button-row">
+              <button class="button compact" type="button" data-research-save-workspace>Save Workspace</button>
+              <button class="button compact" type="button" data-research-inspect-workspace>Inspect Git</button>
+              <button class="button compact" type="button" data-research-create-snapshot>Create Snapshot</button>
+            </div>
+            <div id="research-workspace-summary" class="stack"></div>
+          </section>
           <section class="research-pane">
             <h3>Research Servers</h3>
             <div id="research-server-list" class="stack"></div>
@@ -1754,6 +1770,9 @@
       researchPatch: null,
       researchResourceSnapshots: [],
       researchDispatchDecisions: [],
+      researchWorkspace: null,
+      researchCodeSnapshot: null,
+      researchCodeSnapshots: [],
       researchServerForm: {
         id: "",
         label: "",
@@ -1825,6 +1844,9 @@
       researchEventTimeline: document.getElementById("research-event-timeline"),
       researchResourceSnapshots: document.getElementById("research-resource-snapshots"),
       researchDispatchDecisions: document.getElementById("research-dispatch-decisions"),
+      researchWorkspaceRoot: document.getElementById("research-workspace-root"),
+      researchSnapshotPolicy: document.getElementById("research-snapshot-policy"),
+      researchWorkspaceSummary: document.getElementById("research-workspace-summary"),
       researchServerList: document.getElementById("research-server-list"),
       researchRunChat: document.getElementById("research-run-chat"),
       researchPlanPreview: document.getElementById("research-plan-preview"),
@@ -3292,6 +3314,7 @@
       els.researchTerminal.hidden = !state.researchMode || Boolean(state.routeSessionKey);
       renderResearchProjectHeader();
       renderResearchServers();
+      renderResearchWorkspace();
       renderResearchRunChat();
       renderResearchIntent();
       renderResearchPlanChanges();
@@ -3303,6 +3326,24 @@
       const operations = document.getElementById("research-operations");
       if (operations) operations.hidden = !state.researchOperationsOpen;
       if (els.researchStatus) els.researchStatus.textContent = state.researchStatus || "";
+    }
+
+    function renderResearchWorkspace() {
+      if (!els.researchWorkspaceSummary) return;
+      const workspace = state.researchWorkspace || {};
+      const snapshot = state.researchCodeSnapshot || {};
+      if (els.researchWorkspaceRoot && workspace.local_root && document.activeElement !== els.researchWorkspaceRoot) {
+        els.researchWorkspaceRoot.value = workspace.local_root;
+      }
+      const dirtyText = workspace.dirty === true ? "dirty" : workspace.dirty === false ? "clean" : "unknown";
+      els.researchWorkspaceSummary.innerHTML = `
+        <div class="research-card">
+          <strong>${escapeHtml(workspace.local_root || "No local workspace bound")}</strong>
+          <div class="screen-status">Git: ${escapeHtml(workspace.git_remote || "not inspected")} | ${escapeHtml(workspace.git_branch || "-")} | ${escapeHtml((workspace.git_commit || "").slice(0, 12) || "-")}</div>
+          <div class="muted">Dirty: ${escapeHtml(dirtyText)}${workspace.inspection_error ? ` | ${escapeHtml(workspace.inspection_error)}` : ""}</div>
+          <div class="screen-status">Active snapshot: ${escapeHtml(snapshot.id || "none")} ${snapshot.sync_policy ? `| ${escapeHtml(snapshot.sync_policy)}` : ""}</div>
+        </div>
+      `;
     }
 
     function renderResearchServers() {
@@ -3551,8 +3592,91 @@
         state.researchPatch = data.patch || null;
         state.researchResourceSnapshots = data.resource_snapshots || [];
         state.researchDispatchDecisions = data.dispatch_decisions || [];
+        state.researchWorkspace = data.workspace || state.researchWorkspace || null;
+        state.researchCodeSnapshot = data.code_snapshot || state.researchCodeSnapshot || null;
+        state.researchCodeSnapshots = data.code_snapshots || state.researchCodeSnapshots || [];
         state.researchProjectMessage = "";
         state.researchStatus = "Project plan updated.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function loadResearchWorkspace() {
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/workspace`), {
+          headers: { "Accept": "application/json" },
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchProject = data.project || state.researchProject;
+        state.researchWorkspace = data.workspace || null;
+        state.researchCodeSnapshot = data.code_snapshot || null;
+        state.researchCodeSnapshots = data.code_snapshots || [];
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function saveResearchWorkspace() {
+      const localRoot = els.researchWorkspaceRoot ? els.researchWorkspaceRoot.value.trim() : "";
+      if (!localRoot) {
+        state.researchStatus = "Enter a local project root first.";
+        renderResearchTerminal();
+        return;
+      }
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/workspace`), {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify({ local_root: localRoot, title: state.researchProjectTitle || "Current workspace research" }),
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchProject = data.project || state.researchProject;
+        state.researchWorkspace = data.workspace || null;
+        state.researchCodeSnapshot = data.code_snapshot || null;
+        state.researchCodeSnapshots = data.code_snapshots || [];
+        state.researchStatus = "Workspace saved.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function inspectResearchWorkspace() {
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/workspace/inspect`), {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchProject = data.project || state.researchProject;
+        state.researchWorkspace = data.workspace || null;
+        state.researchCodeSnapshot = data.code_snapshot || null;
+        state.researchCodeSnapshots = data.code_snapshots || [];
+        state.researchStatus = "Workspace inspected.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function createResearchCodeSnapshot() {
+      const policy = els.researchSnapshotPolicy ? els.researchSnapshotPolicy.value : "git_only";
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/code-snapshots`), {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify({ sync_policy: policy }),
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchProject = data.project || state.researchProject;
+        state.researchWorkspace = data.workspace || null;
+        state.researchCodeSnapshot = data.code_snapshot || null;
+        state.researchCodeSnapshots = data.code_snapshots || [];
+        state.researchStatus = "Code snapshot created.";
       } catch (error) {
         state.researchStatus = error.message;
       }
@@ -4259,6 +4383,7 @@
         state.researchMode = true;
         state.addOpen = false;
         await loadResearchState();
+        await loadResearchWorkspace();
         render();
       });
     }
@@ -4278,6 +4403,15 @@
           state.researchOperationsOpen = !state.researchOperationsOpen;
           renderResearchTerminal();
           return;
+        }
+        if (event.target.closest("[data-research-save-workspace]")) {
+          saveResearchWorkspace();
+        }
+        if (event.target.closest("[data-research-inspect-workspace]")) {
+          inspectResearchWorkspace();
+        }
+        if (event.target.closest("[data-research-create-snapshot]")) {
+          createResearchCodeSnapshot();
         }
         if (event.target.closest("[data-research-probe]")) {
           probeResearchResources();

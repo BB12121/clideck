@@ -57,6 +57,21 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("function renderResearchResources", html)
         self.assertIn("function renderResearchDispatchDecisions", html)
 
+    def test_research_workspace_ui_markers_exist(self):
+        html = STATIC_HTML.read_text(encoding="utf-8")
+
+        self.assertIn('id="research-workspace-panel"', html)
+        self.assertIn('id="research-workspace-root"', html)
+        self.assertIn('id="research-workspace-summary"', html)
+        self.assertIn('id="research-snapshot-policy"', html)
+        self.assertIn("data-research-save-workspace", html)
+        self.assertIn("data-research-inspect-workspace", html)
+        self.assertIn("data-research-create-snapshot", html)
+        self.assertIn("function renderResearchWorkspace", html)
+        self.assertIn("function saveResearchWorkspace", html)
+        self.assertIn("function inspectResearchWorkspace", html)
+        self.assertIn("function createResearchCodeSnapshot", html)
+
     def test_research_probe_events_are_preserved_and_dispatch_separator_is_plain_ascii(self):
         html = STATIC_HTML.read_text(encoding="utf-8")
 
