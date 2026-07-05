@@ -2000,6 +2000,8 @@ def _confirm_monitor_action(
 ) -> tuple[ResearchAction, dict[str, Any]]:
     snapshots = _monitor_research_servers(app, project, action_row.server_id)
     result = _monitor_result_from_snapshots(snapshots)
+    reconciliation = _reconcile_research_shards_from_monitor(app, project, snapshots)
+    result.update(reconciliation)
     completed = save_project_action(
         replace(action_row, status="completed", result=result),
         _research_state_path(app),
@@ -2081,6 +2083,123 @@ def _monitor_result_from_snapshots(snapshots: list[dict[str, Any]]) -> dict[str,
     for status, count in statuses.items():
         result[status] = count
     return result
+
+
+def _reconcile_research_shards_from_monitor(
+    app: FastAPI,
+    project: ResearchProject,
+    snapshots: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if not project.active_run_id:
+        return {"reconciled_shards": 0, "completed_shards": 0, "failed_shards": 0, "waiting_shards": 0}
+    shards = load_research_shards(project.active_run_id, _research_state_path(app))
+    sessions_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for snapshot in snapshots:
+        host_id = snapshot.get("host_id")
+        if not isinstance(host_id, str) or not host_id:
+            continue
+        sessions = snapshot.get("sessions") if isinstance(snapshot.get("sessions"), list) else []
+        for session in sessions:
+            if not isinstance(session, dict):
+                continue
+            screen_session = session.get("screen_session")
+            if isinstance(screen_session, str) and screen_session:
+                sessions_by_key[(host_id, screen_session)] = session
+    if not sessions_by_key:
+        return {"reconciled_shards": 0, "completed_shards": 0, "failed_shards": 0, "waiting_shards": 0}
+
+    updated_shards: list[ResearchShard] = []
+    reconciled = 0
+    completed = 0
+    failed = 0
+    waiting = 0
+    terminal_statuses = {"completed", "failed", "collected"}
+    active_statuses = {"dispatching", "running", "waiting", "collecting"}
+    for shard in shards:
+        if not shard.server_id or not shard.screen_session:
+            updated_shards.append(shard)
+            continue
+        session = sessions_by_key.get((shard.server_id, shard.screen_session))
+        if session is None:
+            updated_shards.append(shard)
+            continue
+        session_status = str(session.get("status") or "").strip().lower()
+        next_status = _research_shard_status_from_session(session_status)
+        if next_status is None or shard.status in terminal_statuses or shard.status not in active_statuses:
+            updated_shards.append(shard)
+            continue
+        last_error = _session_error_text(session) if next_status == "failed" else None
+        updated = replace(shard, status=next_status, last_error=last_error)
+        updated_shards.append(updated)
+        if updated.status == shard.status and updated.last_error == shard.last_error:
+            continue
+        reconciled += 1
+        if next_status == "completed":
+            completed += 1
+            _append_reconciled_shard_event(app, project, updated, session, "shard_completed")
+        elif next_status == "failed":
+            failed += 1
+            _append_reconciled_shard_event(app, project, updated, session, "shard_failed")
+        elif next_status == "waiting":
+            waiting += 1
+
+    if reconciled:
+        save_research_shards(project.active_run_id, updated_shards, _research_state_path(app))
+    return {
+        "reconciled_shards": reconciled,
+        "completed_shards": completed,
+        "failed_shards": failed,
+        "waiting_shards": waiting,
+    }
+
+
+def _research_shard_status_from_session(session_status: str) -> str | None:
+    if session_status == "completed":
+        return "completed"
+    if session_status == "failed":
+        return "failed"
+    if session_status == "waiting":
+        return "waiting"
+    if session_status == "running":
+        return "running"
+    return None
+
+
+def _session_error_text(session: dict[str, Any]) -> str:
+    response = session.get("last_response")
+    if isinstance(response, str) and response.strip():
+        return response.strip()
+    event = session.get("last_event")
+    if isinstance(event, str) and event.strip():
+        return event.strip()
+    return "remote session reported failed"
+
+
+def _append_reconciled_shard_event(
+    app: FastAPI,
+    project: ResearchProject,
+    shard: ResearchShard,
+    session: dict[str, Any],
+    event_type: str,
+) -> None:
+    append_project_event(
+        ProjectEvent(
+            id=project_event_id(),
+            project_id=project.id,
+            run_id=project.active_run_id,
+            type=event_type,
+            source="monitor",
+            subject_id=shard.id,
+            payload={
+                "server_id": shard.server_id,
+                "screen_session": shard.screen_session,
+                "session_status": session.get("status"),
+                "last_event": session.get("last_event"),
+                "last_response": session.get("last_response"),
+            },
+        ),
+        _research_state_path(app),
+    )
 
 
 def _confirm_collect_artifacts_action(
