@@ -87,6 +87,7 @@ from agent_console.research import (
     research_server_from_payload,
     research_server_to_host_config,
     save_resource_snapshot,
+    server_readiness_block,
     save_code_snapshot,
     save_dataset_plan,
     save_local_workspace,
@@ -985,6 +986,7 @@ def create_app() -> FastAPI:
                 saved_shards,
                 load_research_servers(_research_servers_path(app)),
                 snapshots,
+                load_server_readiness(saved_project.id, _research_state_path(app)),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1033,15 +1035,18 @@ def create_app() -> FastAPI:
         run = _research_run_or_404(app, run_id)
         shards = load_research_shards(run.id, _research_state_path(app))
         snapshots = latest_resource_snapshots(_research_state_path(app), ttl_seconds=120)
+        readiness = _server_readiness_for_run(app, run.id)
         decisions = schedule_research_shards(
             run,
             shards,
             load_research_servers(_research_servers_path(app)),
             snapshots,
+            readiness,
         )
         return {
             "run": run.to_dict(),
             "resource_snapshots": [snapshot.to_dict() for snapshot in snapshots],
+            "readiness": [row.to_dict() for row in readiness or []],
             "dispatch_decisions": [decision.to_dict() for decision in decisions],
             "shards": [shard.to_dict() for shard in shards],
         }
@@ -1882,6 +1887,21 @@ def _research_project_by_id(app: FastAPI, project_id: str) -> ResearchProject | 
     return None
 
 
+def _server_readiness_for_run(app: FastAPI, run_id: str):
+    projects = _research_projects_for_run(app, run_id)
+    if not projects:
+        return None
+    rows = []
+    seen: set[tuple[str, str]] = set()
+    for project in projects:
+        for row in load_server_readiness(project.id, _research_state_path(app)):
+            key = (row.project_id, row.server_id)
+            if key not in seen:
+                rows.append(row)
+                seen.add(key)
+    return rows
+
+
 def _local_workspace_for_project(app: FastAPI, project: ResearchProject) -> LocalWorkspace | None:
     if not project.local_workspace_id:
         return None
@@ -2072,6 +2092,17 @@ def _dispatch_research_shard(app: FastAPI, run: ResearchRun, shard_id: str, payl
         updated = replace(shard, status="queued", last_error="research server is unavailable")
         _replace_research_shard(run.id, shards, updated, app)
         return {"shard": updated.to_dict(), "queued": True}
+    readiness = _server_readiness_for_run(app, run.id)
+    if readiness is not None:
+        readiness_block = server_readiness_block(
+            shard,
+            research_server,
+            {row.server_id: row for row in readiness},
+        )
+        if readiness_block:
+            updated = replace(shard, status="blocked", last_error=readiness_block)
+            _replace_research_shard(run.id, shards, updated, app)
+            return {"shard": updated.to_dict(), "queued": True, "blocked": True}
     launch_full_access = research_server.codex_command == "codex --dangerously-bypass-approvals-and-sandbox"
     decision = effective_permission(
         run.permission_profile,

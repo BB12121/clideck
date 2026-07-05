@@ -56,6 +56,12 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("function renderResearchEvents", html)
         self.assertIn("function renderResearchResources", html)
         self.assertIn("function renderResearchDispatchDecisions", html)
+        self.assertIn(
+            "state.researchDispatchDecisions = data.dispatch_decisions || [];\n"
+            "        state.researchReadiness = data.readiness || state.researchReadiness || [];\n"
+            "        state.researchShards = data.shards || state.researchShards;",
+            html,
+        )
 
     def test_research_workspace_ui_markers_exist(self):
         html = STATIC_HTML.read_text(encoding="utf-8")
@@ -94,6 +100,7 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("function deleteResearchDatasetPlan", html)
         self.assertIn("function loadResearchReadiness", html)
         self.assertIn("function prepareResearchServer", html)
+        self.assertIn("readiness-blocking-reasons", html)
 
     def test_research_probe_events_are_preserved_and_dispatch_separator_is_plain_ascii(self):
         html = STATIC_HTML.read_text(encoding="utf-8")

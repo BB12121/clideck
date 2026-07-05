@@ -713,6 +713,77 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertIn("dependency shard-lit is incomplete", data["shard"]["last_error"])
         start.assert_not_called()
 
+    def test_research_dispatch_blocks_experiment_when_server_readiness_is_not_ready(self):
+        from agent_console import server
+        from agent_console.research import ResearchProject, ResearchShard, ServerReadiness
+        from agent_console.research import save_research_project, save_research_shards, save_server_readiness
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={
+                    "id": "gpu-a",
+                    "label": "GPU A",
+                    "ssh": "alice@gpu-a",
+                    "remote_cwd": "/repo",
+                    "tags": ["experiment", "gpu"],
+                    "permission_ceiling": "full_auto_within_budget",
+                },
+            )
+            client.post(
+                "/api/research/runs",
+                json={
+                    "id": "rt-test",
+                    "title": "Test",
+                    "objective": "Explore",
+                    "permission_profile": "full_auto_within_budget",
+                },
+            )
+            save_research_project(
+                ResearchProject(id="current", title="Current", active_run_id="rt-test"),
+                app.state.agent_console.research_state_path,
+            )
+            save_research_shards(
+                "rt-test",
+                [
+                    ResearchShard(
+                        id="shard-experiment",
+                        run_id="rt-test",
+                        title="Experiment",
+                        phase="experiment_bridge",
+                        status="ready",
+                        risk="medium",
+                        server_id="gpu-a",
+                    ),
+                ],
+                app.state.agent_console.research_state_path,
+            )
+            save_server_readiness(
+                ServerReadiness(
+                    project_id="current",
+                    server_id="gpu-a",
+                    remote_workspace="/repo",
+                    status="preparing",
+                    last_error="setup still running",
+                ),
+                app.state.agent_console.research_state_path,
+            )
+            started = {"started": True, "screen_session": "rt-rt-test-shard-experiment", "cwd": "/repo", "command": "codex"}
+            with patch.object(server, "start_ssh_screen_session", return_value=(started, None)) as start:
+                response = client.post("/api/research/runs/rt-test/shards/shard-experiment/dispatch", json={"approved": True})
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertTrue(data["queued"])
+        self.assertTrue(data.get("blocked"))
+        self.assertEqual(data["shard"]["status"], "blocked")
+        self.assertIn("server gpu-a readiness is preparing: setup still running", data["shard"]["last_error"])
+        start.assert_not_called()
+
     def test_research_snapshot_uses_transient_host_config(self):
         from agent_console import server
 
@@ -1495,6 +1566,95 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertGreaterEqual(len(response.json()["dispatch_decisions"]), 1)
         self.assertIn(response.json()["dispatch_decisions"][0]["decision"], ["ready", "ask"])
+        start.assert_not_called()
+
+    def test_research_schedule_blocks_experiment_until_server_readiness_is_ready(self):
+        from agent_console import server
+        from agent_console.research import (
+            ResearchProject,
+            ResearchResourceSnapshot,
+            ResearchGpu,
+            ResearchShard,
+            ServerReadiness,
+            save_research_project,
+            save_resource_snapshot,
+            save_research_shards,
+            save_server_readiness,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={
+                    "id": "gpu-a",
+                    "label": "GPU A",
+                    "ssh": "gpu",
+                    "remote_cwd": "/repo",
+                    "tags": ["experiment", "gpu"],
+                    "permission_ceiling": "full_auto_within_budget",
+                },
+            )
+            client.post(
+                "/api/research/runs",
+                json={
+                    "id": "rt-test",
+                    "title": "Test",
+                    "objective": "Explore",
+                    "permission_profile": "full_auto_within_budget",
+                },
+            )
+            save_research_project(ResearchProject(id="current", title="Current", active_run_id="rt-test"), app.state.agent_console.research_state_path)
+            save_research_shards(
+                "rt-test",
+                [
+                    ResearchShard(
+                        id="shard-experiment",
+                        run_id="rt-test",
+                        title="Experiment",
+                        phase="experiment_bridge",
+                        status="draft",
+                        risk="medium",
+                        server_id="gpu-a",
+                    ),
+                ],
+                app.state.agent_console.research_state_path,
+            )
+            save_resource_snapshot(
+                ResearchResourceSnapshot(
+                    server_id="gpu-a",
+                    server_label="GPU A",
+                    online=True,
+                    remote_cwd_ok=True,
+                    disk_free_gb=100,
+                    gpus=[ResearchGpu(index=0, name="RTX 4090", memory_total_mb=24564, memory_free_mb=22000)],
+                    probe_status="ok",
+                ),
+                app.state.agent_console.research_state_path,
+            )
+            save_server_readiness(
+                ServerReadiness(
+                    project_id="current",
+                    server_id="gpu-a",
+                    remote_workspace="/repo",
+                    status="failed",
+                    last_error="dataset check failed",
+                ),
+                app.state.agent_console.research_state_path,
+            )
+            with patch.object(server, "start_ssh_screen_session") as start:
+                response = client.post("/api/research/runs/rt-test/schedule")
+
+        self.assertEqual(response.status_code, 200)
+        decisions = response.json()["dispatch_decisions"]
+        self.assertEqual(decisions[0]["decision"], "blocked")
+        self.assertEqual(decisions[0]["server_id"], "gpu-a")
+        self.assertIn("server gpu-a readiness is failed: dataset check failed", decisions[0]["blocking_reasons"])
+        self.assertEqual(response.json()["readiness"][0]["status"], "failed")
         start.assert_not_called()
 
     def test_research_project_chat_followup_updates_same_project_without_duplicate_shards(self):

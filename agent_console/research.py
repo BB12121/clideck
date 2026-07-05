@@ -1162,14 +1162,42 @@ def active_shard_count(server_id: str, shards: list[ResearchShard]) -> int:
     return sum(1 for shard in shards if shard.server_id == server_id and shard.status in ACTIVE_SHARD_STATUSES)
 
 
+def shard_requires_server_readiness(shard: ResearchShard) -> bool:
+    phase = shard.phase.lower()
+    kind = shard.resource_request.kind.lower()
+    if phase == "setup" or kind == "setup":
+        return False
+    experiment_markers = ("experiment", "train", "eval", "ablation", "bridge", "queue", "smoke")
+    return shard.resource_request.gpu != "none" or any(marker in phase or marker in kind for marker in experiment_markers)
+
+
+def server_readiness_block(
+    shard: ResearchShard,
+    server: ResearchServer,
+    readiness_by_server: dict[str, ServerReadiness],
+) -> str | None:
+    if not shard_requires_server_readiness(shard):
+        return None
+    readiness = readiness_by_server.get(server.id)
+    if readiness is None:
+        return f"server {server.id} readiness is unknown"
+    if readiness.status != "ready":
+        suffix = f": {readiness.last_error}" if readiness.last_error else ""
+        return f"server {server.id} readiness is {readiness.status}{suffix}"
+    return None
+
+
 def schedule_research_shards(
     run: ResearchRun,
     shards: list[ResearchShard],
     servers: list[ResearchServer],
     snapshots: list[ResearchResourceSnapshot],
+    readiness: list[ServerReadiness] | None = None,
 ) -> list[SchedulerDecision]:
     shard_by_id = {shard.id: shard for shard in shards}
     snapshot_by_server = {snapshot.server_id: snapshot for snapshot in snapshots}
+    readiness_by_server = {row.server_id: row for row in readiness or []}
+    use_readiness_gate = readiness is not None
     enabled_servers = [server for server in servers if server.enabled]
     decisions: list[SchedulerDecision] = []
     for shard in shards:
@@ -1186,6 +1214,17 @@ def schedule_research_shards(
         candidates: list[SchedulerDecision] = []
         hold_reasons: list[str] = []
         for server in enabled_servers:
+            readiness_block = server_readiness_block(shard, server, readiness_by_server) if use_readiness_gate else None
+            if readiness_block:
+                candidates.append(
+                    SchedulerDecision(
+                        shard_id=shard.id,
+                        decision="blocked",
+                        server_id=server.id,
+                        blocking_reasons=[readiness_block],
+                    )
+                )
+                continue
             snapshot = snapshot_by_server.get(server.id)
             if snapshot is None:
                 hold_reasons.append("no fresh resource snapshot")

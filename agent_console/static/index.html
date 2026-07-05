@@ -3527,7 +3527,7 @@
         <div class="research-card">
           <strong>${escapeHtml(decision.shard_id || "shard")} - ${escapeHtml(decision.decision || "hold")}</strong>
           <div class="screen-status">${escapeHtml(decision.server_id || "no server selected")}</div>
-          <div class="muted">${escapeHtml([...(decision.reasons || []), ...(decision.blocking_reasons || [])].join(", "))}</div>
+          <div class="muted readiness-blocking-reasons">${escapeHtml([...(decision.reasons || []), ...(decision.blocking_reasons || [])].join(", "))}</div>
         </div>
       `).join("");
     }
@@ -3937,6 +3937,7 @@
         const data = await parseResearchJsonResponse(response);
         state.researchResourceSnapshots = data.resource_snapshots || [];
         state.researchDispatchDecisions = data.dispatch_decisions || [];
+        state.researchReadiness = data.readiness || state.researchReadiness || [];
         state.researchShards = data.shards || state.researchShards;
         state.researchStatus = "Dispatch suggestions refreshed.";
       } catch (error) {

@@ -723,6 +723,80 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(decisions[0].server_id, "gpu-a")
         self.assertIn("requires approval before dispatch", decisions[0].reasons)
 
+    def test_scheduler_blocks_experiment_when_server_readiness_is_not_ready(self):
+        run = ResearchRun(id="rt-test", title="Test", objective="Explore", permission_profile="full_auto_within_budget")
+        shard = ResearchShard(
+            id="shard-experiment",
+            run_id="rt-test",
+            title="Experiment",
+            phase="experiment_bridge",
+            status="draft",
+            risk="medium",
+            resource_request=ResourceRequest(kind="smoke_experiment", gpu="required", min_vram_gb=12, min_disk_free_gb=20),
+        )
+        server = ResearchServer(
+            id="gpu-a",
+            label="GPU A",
+            ssh="gpu",
+            remote_cwd="/repo",
+            tags=["4090"],
+            permission_ceiling="full_auto_within_budget",
+        )
+        snapshot = ResearchResourceSnapshot(
+            server_id="gpu-a",
+            server_label="GPU A",
+            online=True,
+            remote_cwd_ok=True,
+            disk_free_gb=100,
+            gpus=[ResearchGpu(index=0, name="RTX 4090", memory_total_mb=24564, memory_free_mb=22000)],
+            probe_status="ok",
+        )
+        readiness = ServerReadiness(
+            project_id="current",
+            server_id="gpu-a",
+            remote_workspace="/repo",
+            status="failed",
+            last_error="CUDA check failed",
+        )
+
+        decisions = schedule_research_shards(run, [shard], [server], [snapshot], [readiness])
+
+        self.assertEqual(decisions[0].decision, "blocked")
+        self.assertEqual(decisions[0].server_id, "gpu-a")
+        self.assertIn("server gpu-a readiness is failed: CUDA check failed", decisions[0].blocking_reasons)
+
+    def test_scheduler_allows_setup_shard_without_server_readiness(self):
+        run = ResearchRun(id="rt-test", title="Test", objective="Explore", permission_profile="full_auto_within_budget")
+        shard = ResearchShard(
+            id="setup-current-gpu-a",
+            run_id="rt-test",
+            title="Prepare GPU A",
+            phase="setup",
+            status="draft",
+            risk="low",
+            resource_request=ResourceRequest(kind="setup", gpu="none", min_disk_free_gb=5),
+        )
+        server = ResearchServer(
+            id="gpu-a",
+            label="GPU A",
+            ssh="gpu",
+            remote_cwd="/repo",
+            permission_ceiling="full_auto_within_budget",
+        )
+        snapshot = ResearchResourceSnapshot(
+            server_id="gpu-a",
+            server_label="GPU A",
+            online=True,
+            remote_cwd_ok=True,
+            disk_free_gb=20,
+            probe_status="ok",
+        )
+
+        decisions = schedule_research_shards(run, [shard], [server], [snapshot], [])
+
+        self.assertEqual(decisions[0].decision, "ready")
+        self.assertEqual(decisions[0].server_id, "gpu-a")
+
     def test_scheduler_blocks_incomplete_dependencies(self):
         run = ResearchRun(id="rt-test", title="Test", objective="Explore")
         shard = ResearchShard(
