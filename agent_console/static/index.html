@@ -1559,7 +1559,10 @@
         <div id="research-memory-summary"></div>
       </section>
       <section class="research-pane" id="research-next-actions-panel">
-        <h3>Next Actions</h3>
+        <div class="panel-head compact-head">
+          <h3>Next Actions</h3>
+          <button class="button compact" type="button" data-research-monitor>Monitor</button>
+        </div>
         <div id="research-next-actions"></div>
       </section>
       <div class="research-grid">
@@ -4049,15 +4052,7 @@
       renderResearchTerminal();
     }
 
-    async function confirmResearchAction(action, actionId) {
-      if (!action && !actionId) return;
-      try {
-        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/actions/confirm`), {
-          method: "POST",
-          headers: { "Accept": "application/json", "Content-Type": "application/json" },
-          body: JSON.stringify(actionId ? { action_id: actionId } : { action }),
-        });
-        const data = await parseResearchJsonResponse(response);
+    function applyResearchProjectPayload(data) {
         state.researchProject = data.project || state.researchProject;
         state.researchActiveRunId = data.run && data.run.id ? data.run.id : state.researchActiveRunId;
         state.researchActiveRun = data.run || state.researchActiveRun;
@@ -4079,7 +4074,35 @@
         state.researchDatasetPlans = data.dataset_plans || state.researchDatasetPlans || [];
         state.researchReadiness = data.readiness || state.researchReadiness || [];
         state.researchMemory = data.memory || state.researchMemory || null;
+    }
+
+    async function confirmResearchAction(action, actionId) {
+      if (!action && !actionId) return;
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/actions/confirm`), {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify(actionId ? { action_id: actionId } : { action }),
+        });
+        const data = await parseResearchJsonResponse(response);
+        applyResearchProjectPayload(data);
         state.researchStatus = "Confirmed action completed.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function monitorResearchProject() {
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/monitor`), {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        const data = await parseResearchJsonResponse(response);
+        applyResearchProjectPayload(data);
+        state.researchStatus = "Monitor refreshed.";
       } catch (error) {
         state.researchStatus = error.message;
       }
@@ -4832,6 +4855,10 @@
         }
         if (event.target.closest("[data-research-probe]")) {
           probeResearchResources();
+          return;
+        }
+        if (event.target.closest("[data-research-monitor]")) {
+          monitorResearchProject();
           return;
         }
         if (event.target.closest("[data-research-schedule]")) {

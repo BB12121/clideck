@@ -1648,6 +1648,79 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertFalse(any(action["action"] == "collect_artifacts" for action in data["next_actions"]))
         self.assertFalse(any(event.type == "shard_completed" for event in events))
 
+    def test_research_project_monitor_endpoint_reconciles_without_collecting(self):
+        from agent_console import server
+        from agent_console.research import ResearchProject, ResearchShard, load_research_shards, save_research_project, save_research_shards
+
+        snapshot = HostSnapshot(
+            host_id="gpu-a",
+            host_label="GPU A",
+            collected_at_ms=123,
+            sessions=[
+                HostSession(
+                    key="gpu-a-codex-session",
+                    host_id="gpu-a",
+                    platform="codex",
+                    source="cli",
+                    status="completed",
+                    confidence="high",
+                    screen_session="1234.codex",
+                    cwd="/srv/repro",
+                    last_response="Finished experiment sweep.",
+                )
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/srv/repro"},
+            )
+            client.post("/api/research/runs", json={"id": "rt-monitor", "title": "Monitor", "objective": "Watch jobs"})
+            save_research_project(ResearchProject(id="monitor-project", title="Monitor", active_run_id="rt-monitor"), state_path)
+            save_research_shards(
+                "rt-monitor",
+                [
+                    ResearchShard(
+                        id="shard-exp",
+                        run_id="rt-monitor",
+                        title="Experiment",
+                        phase="experiment_bridge",
+                        status="running",
+                        server_id="gpu-a",
+                        screen_session="1234.codex",
+                        remote_cwd="/srv/repro",
+                    )
+                ],
+                state_path,
+            )
+
+            with (
+                patch.object(server, "collect_ssh_snapshot", return_value=snapshot) as collect,
+                patch.object(server, "collect_ssh_artifacts") as collect_artifacts,
+                patch.object(server, "start_ssh_screen_session") as start,
+            ):
+                response = client.post("/api/research/projects/monitor-project/monitor")
+            shards = load_research_shards("rt-monitor", state_path)
+
+        data = response.json()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(shards[0].status, "completed")
+        self.assertEqual(data["action_results"][0]["action"], "monitor")
+        self.assertEqual(data["action_results"][0]["completed_shards"], 1)
+        self.assertEqual(data["memory"]["summary"]["pending_artifact_collections"], 1)
+        actions = {action["action"]: action for action in data["next_actions"]}
+        self.assertEqual(actions["collect_artifacts"]["shard_id"], "shard-exp")
+        collect.assert_called_once_with("gpu-a", "GPU A", "alice@gpu-a", password=None, timeout_seconds=15)
+        collect_artifacts.assert_not_called()
+        start.assert_not_called()
+
     def test_research_project_confirm_collect_action_collects_finished_shards_only(self):
         from agent_console import server
         from agent_console.research import ResearchProject, ResearchShard, save_research_project, save_research_shards

@@ -853,6 +853,20 @@ def create_app() -> FastAPI:
             )
         return _project_memory_payload(app, project)
 
+    @app.post("/api/research/projects/{project_id}/monitor")
+    def api_monitor_research_project(project_id: str, payload: dict[str, Any] = Body(default={})) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="research project not found")
+        server_id = _payload_optional_text(payload, "server_id")
+        result = _monitor_research_project(app, project, server_id)
+        refreshed_project = _research_project_by_id(app, project.id) or project
+        return _research_project_action_payload(
+            app,
+            refreshed_project,
+            action_results=[{"action": "monitor", "status": "completed", **result}],
+        )
+
     @app.post("/api/research/projects/{project_id}/servers/{server_id}/prepare")
     def api_prepare_research_project_server(project_id: str, server_id: str, payload: dict[str, Any] = Body(default={})) -> dict:
         project = _research_project_by_id(app, project_id)
@@ -1998,15 +2012,20 @@ def _confirm_monitor_action(
     project: ResearchProject,
     action_row: ResearchAction,
 ) -> tuple[ResearchAction, dict[str, Any]]:
-    snapshots = _monitor_research_servers(app, project, action_row.server_id)
-    result = _monitor_result_from_snapshots(snapshots)
-    reconciliation = _reconcile_research_shards_from_monitor(app, project, snapshots)
-    result.update(reconciliation)
+    result = _monitor_research_project(app, project, action_row.server_id)
     completed = save_project_action(
         replace(action_row, status="completed", result=result),
         _research_state_path(app),
     )
     return completed, result
+
+
+def _monitor_research_project(app: FastAPI, project: ResearchProject, server_id: str | None = None) -> dict[str, Any]:
+    snapshots = _monitor_research_servers(app, project, server_id)
+    result = _monitor_result_from_snapshots(snapshots)
+    reconciliation = _reconcile_research_shards_from_monitor(app, project, snapshots)
+    result.update(reconciliation)
+    return result
 
 
 def _monitor_research_servers(app: FastAPI, project: ResearchProject, server_id: str | None = None) -> list[dict[str, Any]]:
