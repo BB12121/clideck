@@ -2235,31 +2235,118 @@ def orchestration_mode_from_payload(value: Any, fallback: str = "suggest_next") 
 
 def infer_chat_action_intents(message: str) -> list[dict[str, Any]]:
     lowered = message.lower()
-    probe_markers = (
-        "probe",
-        "resources",
-        "server status",
-        "gpu",
-        "vram",
-        "disk",
-        "看一下服务器",
-        "服务器已有资源",
-        "服务器资源",
-        "资源情况",
-        "显存",
-        "磁盘",
-    )
-    if any(marker in lowered or marker in message for marker in probe_markers):
-        return [
-            {
+    specs = [
+        {
+            "markers": (
+                "probe",
+                "resources",
+                "server status",
+                "gpu",
+                "vram",
+                "disk",
+                "看一下服务器",
+                "服务器已有资源",
+                "服务器资源",
+                "资源情况",
+                "显存",
+                "磁盘",
+            ),
+            "intent": {
                 "action": "probe_resources",
                 "title": "Probe live server resources",
                 "reason": "user asked to inspect server resources",
                 "safe_auto": True,
                 "requires_confirmation": True,
-            }
-        ]
-    return []
+            },
+        },
+        {
+            "markers": (
+                "prepare server",
+                "prepare servers",
+                "setup server",
+                "setup servers",
+                "prepare environment",
+                "prepare env",
+                "准备服务器",
+                "准备环境",
+                "配置环境",
+            ),
+            "intent": {
+                "action": "prepare_server",
+                "title": "Prepare servers for this project",
+                "reason": "user asked to prepare server project environments",
+                "safe_auto": False,
+                "requires_confirmation": True,
+            },
+        },
+        {
+            "markers": (
+                "schedule",
+                "assign experiments",
+                "allocate experiments",
+                "plan dispatch",
+                "根据资源分配",
+                "分配实验",
+                "调度",
+            ),
+            "intent": {
+                "action": "schedule",
+                "title": "Schedule research shards against current resources",
+                "reason": "user asked to schedule or allocate research work",
+                "safe_auto": False,
+                "requires_confirmation": True,
+            },
+        },
+        {
+            "markers": (
+                "monitor",
+                "check progress",
+                "running jobs",
+                "job status",
+                "watch jobs",
+                "看看跑到哪",
+                "监控",
+                "进度",
+            ),
+            "intent": {
+                "action": "monitor",
+                "title": "Monitor running research jobs",
+                "reason": "user asked to inspect running research progress",
+                "safe_auto": True,
+                "requires_confirmation": True,
+            },
+        },
+        {
+            "markers": (
+                "collect",
+                "collect artifacts",
+                "collect results",
+                "fetch results",
+                "pull results",
+                "收结果",
+                "收集结果",
+                "收集产物",
+            ),
+            "intent": {
+                "action": "collect_artifacts",
+                "title": "Collect research artifacts",
+                "reason": "user asked to collect experiment artifacts",
+                "safe_auto": False,
+                "requires_confirmation": True,
+            },
+        },
+    ]
+    intents = []
+    seen: set[str] = set()
+    for spec in specs:
+        if not any(marker in lowered or marker in message for marker in spec["markers"]):
+            continue
+        intent = dict(spec["intent"])
+        if intent["action"] in seen:
+            continue
+        intents.append(intent)
+        seen.add(intent["action"])
+    return intents
 
 
 def load_project_events(project_id: str, path: Path | None = None) -> list[ProjectEvent]:

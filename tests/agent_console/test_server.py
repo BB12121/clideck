@@ -1061,6 +1061,69 @@ class AgentConsoleServerTests(unittest.TestCase):
             )
             self.assertEqual(rejected.status_code, 400)
 
+    def test_research_project_chat_queues_expanded_actions_without_auto_dispatch(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/repo"},
+            )
+
+            with patch.object(
+                server,
+                "probe_ssh_research_resources",
+                return_value=(
+                    {
+                        "online": True,
+                        "remote_cwd_ok": True,
+                        "disk_free_gb": 80,
+                        "gpus": [{"index": 0, "name": "RTX 4090", "memory_total_mb": 24564, "memory_free_mb": 20480}],
+                        "screen_sessions": [],
+                        "active_research_shards": 0,
+                        "probe_status": "ok",
+                    },
+                    None,
+                ),
+            ) as probe:
+                response = client.post(
+                    "/api/research/projects/chat",
+                    json={
+                        "project_id": "flow-project",
+                        "message": "Probe resources, prepare servers, schedule experiments, monitor jobs, and collect artifacts.",
+                        "orchestration_mode": "auto_safe",
+                    },
+                )
+
+            data = response.json()
+            actions = {row["action"]: row for row in data["actions"]}
+            pending = {row["action"]: row for row in data["pending_actions"]}
+            completed = [row for row in data["actions"] if row["status"] == "completed"]
+
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("probe_resources", actions)
+            self.assertIn("prepare_server", actions)
+            self.assertIn("schedule", actions)
+            self.assertIn("monitor", actions)
+            self.assertIn("collect_artifacts", actions)
+            self.assertEqual(actions["probe_resources"]["status"], "completed")
+            self.assertEqual(actions["monitor"]["status"], "pending")
+            self.assertEqual(actions["prepare_server"]["status"], "pending")
+            self.assertEqual(actions["collect_artifacts"]["status"], "pending")
+            self.assertEqual({row["action"] for row in completed}, {"probe_resources"})
+            self.assertNotIn("probe_resources", pending)
+            self.assertIn("prepare_server", pending)
+            self.assertIn("schedule", pending)
+            self.assertIn("monitor", pending)
+            self.assertIn("collect_artifacts", pending)
+            self.assertEqual(data["action_results"][0]["action"], "probe_resources")
+            probe.assert_called_once()
+
     def test_research_project_chat_appends_to_existing_run(self):
         from agent_console import server
 

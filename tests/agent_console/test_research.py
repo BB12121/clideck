@@ -37,6 +37,7 @@ from agent_console.research import (
     delete_dataset_plan,
     generate_plan_patch_from_event,
     import_research_server_from_host,
+    infer_chat_action_intents,
     inspect_workspace_path,
     latest_resource_snapshots,
     load_code_snapshots,
@@ -1347,6 +1348,23 @@ class ResearchModelPersistenceTests(unittest.TestCase):
             self.assertEqual(rows[0].id, "act-probe")
             self.assertEqual(rows[0].status, "completed")
             self.assertEqual(updated.result["snapshots"], 1)
+
+    def test_infer_chat_action_intents_recognizes_research_flow_actions(self):
+        actions = infer_chat_action_intents(
+            "Probe resources, prepare servers, schedule experiments, monitor running jobs, and collect artifacts."
+        )
+        by_action = {row["action"]: row for row in actions}
+
+        self.assertIn("probe_resources", by_action)
+        self.assertIn("prepare_server", by_action)
+        self.assertIn("schedule", by_action)
+        self.assertIn("monitor", by_action)
+        self.assertIn("collect_artifacts", by_action)
+        self.assertTrue(by_action["probe_resources"]["safe_auto"])
+        self.assertTrue(by_action["monitor"]["safe_auto"])
+        self.assertFalse(by_action["prepare_server"]["safe_auto"])
+        self.assertFalse(by_action["collect_artifacts"]["safe_auto"])
+        self.assertTrue(all(row["requires_confirmation"] for row in actions))
 
     def test_generate_plan_patch_updates_intent_and_creates_idempotent_shards(self):
         project = ResearchProject(

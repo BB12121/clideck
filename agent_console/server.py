@@ -2041,8 +2041,6 @@ def _pending_chat_actions(project: ResearchProject, actions: list[ResearchAction
     for action in actions:
         if action.status != "pending":
             continue
-        if project.orchestration_mode == "auto_safe" and action.safe_auto is True:
-            continue
         pending.append(action.to_dict())
     return pending
 
