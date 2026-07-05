@@ -3509,6 +3509,7 @@
       const summary = memory.summary || {};
       const serverRows = Array.isArray(memory.server_memory) ? memory.server_memory.slice(0, 3) : [];
       const dispatchRows = Array.isArray(memory.dispatch_ledger) ? memory.dispatch_ledger.slice(-3).reverse() : [];
+      const completionRows = Array.isArray(memory.completion_memory) ? memory.completion_memory.slice(0, 2) : [];
       if (!Object.keys(summary).length) {
         els.researchMemorySummary.innerHTML = `<div class="muted">Project memory appears after chat, prepare, dispatch, or collect events.</div>`;
         return;
@@ -3517,8 +3518,16 @@
         <div class="research-card">
           <strong>${escapeHtml(summary.memory_summary || "Operational memory")}</strong>
           <div class="screen-status">runs ${escapeHtml(summary.runs || 0)} | shards ${escapeHtml(summary.shards || 0)} | ready servers ${escapeHtml(summary.ready_servers || 0)} | blocked ${escapeHtml(summary.blocked_shards || 0)}</div>
+          <div class="muted">done ${escapeHtml(summary.completed_shards || 0)} | failed ${escapeHtml(summary.failed_shards || 0)} | pending collections ${escapeHtml(summary.pending_artifact_collections || 0)}</div>
           <div class="muted">datasets ${escapeHtml(summary.dataset_plans || 0)} | collected artifacts ${escapeHtml(summary.collected_artifacts || 0)}</div>
         </div>
+        ${completionRows.map((row) => `
+          <div class="research-card">
+            <strong>${escapeHtml(row.shard_id || "finished shard")} - ${escapeHtml(row.status || "")}</strong>
+            <div class="screen-status">${escapeHtml(row.server_id || "unassigned")} | ${escapeHtml(row.artifact_status || "")}</div>
+            <div class="muted">${escapeHtml(row.last_response || row.last_error || (row.needs_collection ? "Ready for artifact collection" : ""))}</div>
+          </div>
+        `).join("")}
         ${serverRows.map((row) => `
           <div class="research-card">
             <strong>${escapeHtml(row.server_id || "server")} - ${escapeHtml(row.readiness_status || "unknown")}</strong>

@@ -1244,6 +1244,85 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(memory["artifact_memory"][0]["shard_id"], "setup-current-gpu-a")
         self.assertEqual(memory["recent_messages"][0]["text"], "try a smoke experiment")
 
+    def test_build_research_project_memory_summarizes_finished_shards_for_collection(self):
+        project = ResearchProject(id="current", title="Current", active_run_id="rt-test")
+        run = ResearchRun(id="rt-test", title="Test", objective="Reproduce and explore")
+        shards = [
+            ResearchShard(
+                id="shard-finished",
+                run_id="rt-test",
+                title="Finished sweep",
+                phase="experiment_bridge",
+                status="completed",
+                server_id="gpu-a",
+                screen_session="1234.codex",
+                remote_cwd="/repo",
+                artifact_status="not_collected",
+            ),
+            ResearchShard(
+                id="shard-failed",
+                run_id="rt-test",
+                title="OOM sweep",
+                phase="experiment_bridge",
+                status="failed",
+                server_id="gpu-b",
+                screen_session="5678.codex",
+                remote_cwd="/repo",
+                artifact_status="partial",
+                last_error="Training failed with CUDA OOM.",
+            ),
+            ResearchShard(
+                id="shard-collected",
+                run_id="rt-test",
+                title="Collected sweep",
+                phase="experiment_bridge",
+                status="collected",
+                server_id="gpu-a",
+                artifact_status="collected",
+            ),
+        ]
+        events = [
+            ProjectEvent(
+                id="evt-done",
+                project_id="current",
+                run_id="rt-test",
+                type="shard_completed",
+                source="monitor",
+                subject_id="shard-finished",
+                payload={"session_status": "completed", "last_response": "Finished experiment sweep."},
+                created_at="2026-07-05T00:00:00Z",
+            ),
+            ProjectEvent(
+                id="evt-failed",
+                project_id="current",
+                run_id="rt-test",
+                type="shard_failed",
+                source="monitor",
+                subject_id="shard-failed",
+                payload={"session_status": "failed", "last_response": "Training failed with CUDA OOM."},
+                created_at="2026-07-05T00:00:01Z",
+            ),
+        ]
+
+        memory = build_research_project_memory(
+            project=project,
+            runs=[run],
+            shards=shards,
+            messages_by_run={},
+            events=events,
+            dataset_plans=[],
+            readiness=[],
+            resource_snapshots=[],
+        )
+
+        self.assertEqual(memory["summary"]["completed_shards"], 1)
+        self.assertEqual(memory["summary"]["failed_shards"], 1)
+        self.assertEqual(memory["summary"]["pending_artifact_collections"], 2)
+        self.assertEqual([row["shard_id"] for row in memory["completion_memory"]], ["shard-failed", "shard-finished"])
+        self.assertEqual(memory["completion_memory"][0]["last_response"], "Training failed with CUDA OOM.")
+        self.assertTrue(memory["completion_memory"][0]["needs_collection"])
+        self.assertTrue(memory["completion_memory"][1]["needs_collection"])
+
     def test_build_research_next_actions_guides_probe_prepare_and_dispatch_review(self):
         project = ResearchProject(id="current", title="Current", active_run_id="rt-current")
         run = ResearchRun(id="rt-current", title="Current", objective="Reproduce and explore", permission_profile="ask_before_dispatch")

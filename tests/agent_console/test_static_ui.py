@@ -71,6 +71,8 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn('id="research-memory-panel"', html)
         self.assertIn('id="research-memory-summary"', html)
         self.assertIn("function renderResearchMemory", html)
+        self.assertIn("completion_memory", html)
+        self.assertIn("pending collections", html)
         self.assertIn("function loadResearchMemory", html)
         self.assertIn("state.researchMemory = data.memory || state.researchMemory || null;", html)
         self.assertIn(

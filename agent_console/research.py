@@ -1471,6 +1471,13 @@ def build_research_project_memory(
     dispatch_ledger = [_dispatch_memory_row(shard, run_by_id.get(shard.run_id)) for shard in sorted(shards, key=lambda row: row.created_at)]
     action_rows = sorted(actions or [], key=lambda row: row.created_at)
     artifact_events = [event for event in events if event.type == "artifact_collected"]
+    completion_events = [event for event in events if event.type in {"shard_completed", "shard_failed"}]
+    completion_event_by_shard = {event.subject_id: event for event in completion_events if event.subject_id}
+    finished_shards = [
+        shard
+        for shard in shards
+        if shard.status in {"completed", "failed"} and shard.artifact_status in {"not_collected", "failed", "partial"}
+    ]
     recent_messages = []
     for run_id, rows in messages_by_run.items():
         for row in rows[-20:]:
@@ -1520,6 +1527,36 @@ def build_research_project_memory(
                 "created_at": event.created_at,
             }
         )
+    completion_memory = []
+
+    def completion_sort_key(shard: ResearchShard) -> tuple[str, str]:
+        event = completion_event_by_shard.get(shard.id)
+        return (event.created_at if event else shard.updated_at, shard.id)
+
+    for shard in sorted(finished_shards, key=completion_sort_key, reverse=True)[:50]:
+        event = completion_event_by_shard.get(shard.id)
+        payload = event.payload if event and isinstance(event.payload, dict) else {}
+        completion_memory.append(
+            {
+                "run_id": shard.run_id,
+                "shard_id": shard.id,
+                "title": shard.title,
+                "phase": shard.phase,
+                "status": shard.status,
+                "server_id": shard.server_id,
+                "screen_session": shard.screen_session,
+                "remote_cwd": shard.remote_cwd,
+                "artifact_status": shard.artifact_status,
+                "needs_collection": shard.artifact_status in {"not_collected", "failed", "partial"},
+                "last_error": shard.last_error,
+                "last_event": _optional_text(payload.get("last_event")),
+                "last_response": _optional_text(payload.get("last_response")),
+                "event_id": event.id if event else None,
+                "event_source": event.source if event else None,
+                "event_created_at": event.created_at if event else None,
+                "updated_at": shard.updated_at,
+            }
+        )
     return {
         "project": project.to_dict(),
         "summary": {
@@ -1527,9 +1564,12 @@ def build_research_project_memory(
             "memory_summary": project.memory_summary,
             "runs": len(runs),
             "shards": len(shards),
+            "completed_shards": sum(1 for shard in shards if shard.status == "completed"),
+            "failed_shards": sum(1 for shard in shards if shard.status == "failed"),
             "ready_servers": sum(1 for row in readiness if row.status == "ready"),
             "blocked_shards": sum(1 for shard in shards if shard.status == "blocked"),
             "collected_artifacts": sum(1 for shard in shards if shard.artifact_status == "collected"),
+            "pending_artifact_collections": len(finished_shards),
             "dataset_plans": len(dataset_plans),
             "pending_actions": sum(1 for action in action_rows if action.status == "pending"),
             "completed_actions": sum(1 for action in action_rows if action.status == "completed"),
@@ -1553,6 +1593,7 @@ def build_research_project_memory(
             for plan in dataset_plans
         ],
         "artifact_memory": artifact_memory,
+        "completion_memory": completion_memory,
         "action_ledger": [
             {
                 "id": action.id,
