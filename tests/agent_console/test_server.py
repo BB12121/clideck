@@ -1375,6 +1375,156 @@ class AgentConsoleServerTests(unittest.TestCase):
         collect.assert_called_once()
         start.assert_not_called()
 
+    def test_research_project_confirm_collect_action_collects_finished_shards_only(self):
+        from agent_console import server
+        from agent_console.research import ResearchProject, ResearchShard, save_research_project, save_research_shards
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/srv/repro"},
+            )
+            client.post("/api/research/runs", json={"id": "rt-collect", "title": "Collect", "objective": "Collect results"})
+            save_research_project(ResearchProject(id="collect-project", title="Collect", active_run_id="rt-collect"), state_path)
+            save_research_shards(
+                "rt-collect",
+                [
+                    ResearchShard(
+                        id="shard-done",
+                        run_id="rt-collect",
+                        title="Done",
+                        phase="experiment_bridge",
+                        status="completed",
+                        server_id="gpu-a",
+                        remote_cwd="/srv/repro",
+                    ),
+                    ResearchShard(
+                        id="shard-running",
+                        run_id="rt-collect",
+                        title="Running",
+                        phase="experiment_bridge",
+                        status="running",
+                        server_id="gpu-a",
+                        remote_cwd="/srv/repro",
+                    ),
+                ],
+                state_path,
+            )
+            chat = client.post(
+                "/api/research/projects/chat",
+                json={
+                    "project_id": "collect-project",
+                    "message": "Collect results.",
+                    "orchestration_mode": "suggest_next",
+                },
+            )
+            pending_action = chat.json()["pending_actions"][0]
+
+            with patch.object(
+                server,
+                "collect_ssh_artifacts",
+                return_value=([{"path": "results/metrics.json", "size": 2, "content": "{}"}], [], None),
+            ) as collect:
+                confirmed = client.post(
+                    "/api/research/projects/collect-project/actions/confirm",
+                    json={"action_id": pending_action["id"]},
+                )
+
+        data = confirmed.json()
+        self.assertEqual(confirmed.status_code, 200)
+        shards = {row["id"]: row for row in data["shards"]}
+        self.assertEqual(data["action_results"][0]["action"], "collect_artifacts")
+        self.assertEqual(data["action_results"][0]["status"], "completed")
+        self.assertEqual(data["action_results"][0]["collected"], 1)
+        self.assertEqual(data["action_results"][0]["attempted"], 1)
+        self.assertEqual(data["actions"][0]["status"], "completed")
+        self.assertEqual(shards["shard-done"]["artifact_status"], "collected")
+        self.assertEqual(shards["shard-running"]["artifact_status"], "not_collected")
+        self.assertTrue(any(event["type"] == "artifact_collected" for event in data["events"]))
+        collect.assert_called_once()
+
+    def test_research_project_confirm_collect_action_can_target_one_shard(self):
+        from agent_console import server
+        from agent_console.research import ResearchAction, ResearchProject, ResearchShard
+        from agent_console.research import save_project_action, save_research_project, save_research_shards
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/srv/repro"},
+            )
+            client.post("/api/research/runs", json={"id": "rt-collect-one", "title": "Collect One", "objective": "Collect one"})
+            save_research_project(ResearchProject(id="collect-one", title="Collect One", active_run_id="rt-collect-one"), state_path)
+            save_research_shards(
+                "rt-collect-one",
+                [
+                    ResearchShard(
+                        id="shard-a",
+                        run_id="rt-collect-one",
+                        title="A",
+                        phase="experiment_bridge",
+                        status="completed",
+                        server_id="gpu-a",
+                        remote_cwd="/srv/repro/a",
+                    ),
+                    ResearchShard(
+                        id="shard-b",
+                        run_id="rt-collect-one",
+                        title="B",
+                        phase="experiment_bridge",
+                        status="completed",
+                        server_id="gpu-a",
+                        remote_cwd="/srv/repro/b",
+                    ),
+                ],
+                state_path,
+            )
+            action = save_project_action(
+                ResearchAction(
+                    id="collect-shard-b",
+                    project_id="collect-one",
+                    run_id="rt-collect-one",
+                    action="collect_artifacts",
+                    title="Collect shard B",
+                    status="pending",
+                    shard_id="shard-b",
+                    server_id="gpu-a",
+                    requires_confirmation=True,
+                ),
+                state_path,
+            )
+
+            with patch.object(
+                server,
+                "collect_ssh_artifacts",
+                return_value=([{"path": "results/metrics.json", "size": 2, "content": "{}"}], [], None),
+            ) as collect:
+                confirmed = client.post(
+                    "/api/research/projects/collect-one/actions/confirm",
+                    json={"action_id": action.id},
+                )
+
+        data = confirmed.json()
+        self.assertEqual(confirmed.status_code, 200)
+        shards = {row["id"]: row for row in data["shards"]}
+        self.assertEqual(data["action_results"][0]["collected"], 1)
+        self.assertEqual(data["action_results"][0]["results"][0]["shard_id"], "shard-b")
+        self.assertEqual(shards["shard-a"]["artifact_status"], "not_collected")
+        self.assertEqual(shards["shard-b"]["artifact_status"], "collected")
+        collect.assert_called_once()
+
     def test_research_project_chat_appends_to_existing_run(self):
         from agent_console import server
 

@@ -1129,52 +1129,7 @@ def create_app() -> FastAPI:
         run = _research_run_or_404(app, run_id)
         shards = load_research_shards(run.id, _research_state_path(app))
         shard = _research_shard_or_404(shards, shard_id)
-        research_server = _research_server_by_id(app, shard.server_id or "")
-        if research_server is None:
-            raise HTTPException(status_code=409, detail="research shard has no available server")
-        files, skipped, error = collect_ssh_artifacts(
-            research_server.ssh,
-            shard.remote_cwd or research_server.remote_cwd,
-            DEFAULT_ARTIFACT_PATTERNS,
-            DEFAULT_EXCLUDE_PATTERNS,
-            password=research_server.password,
-            timeout_seconds=research_server.command_timeout_seconds,
-        )
-        manifest = write_collected_artifacts(run.id, shard.id, files, skipped, _research_runs_dir(app))
-        status = "collected" if files and not error else "partial" if files else "failed"
-        updated = replace(
-            shard,
-            artifact_status=status,
-            status="collected" if status == "collected" else shard.status,
-            last_error=error,
-        )
-        _replace_research_shard(run.id, shards, updated, app)
-        readiness_updates = _update_readiness_from_setup_collection(app, run, updated, files)
-        for project in _research_projects_for_run(app, run.id):
-            append_project_event(
-                ProjectEvent(
-                    id=project_event_id(),
-                    project_id=project.id,
-                    run_id=run.id,
-                    type="artifact_collected",
-                    source="collector",
-                    subject_id=shard.id,
-                    payload={
-                        "artifact_status": status,
-                        "collected_count": manifest.get("collected_count"),
-                        "skipped_count": manifest.get("skipped_count"),
-                        "error": error,
-                    },
-                ),
-                _research_state_path(app),
-            )
-        return {
-            "run": run.to_dict(),
-            "shard": updated.to_dict(),
-            "manifest": manifest,
-            "error": error,
-            "readiness": [row.to_dict() for row in readiness_updates],
-        }
+        return _collect_research_shard_artifacts(app, run, shards, shard)
 
     @app.post("/api/research/runs/{run_id}/summarize")
     def api_research_summarize(run_id: str) -> dict:
@@ -1998,6 +1953,8 @@ def _execute_research_chat_action(
         return _confirm_schedule_action(app, project, action_row)
     if action_row.action == "monitor":
         return _confirm_monitor_action(app, project, action_row)
+    if action_row.action == "collect_artifacts":
+        return _confirm_collect_artifacts_action(app, project, action_row)
     raise HTTPException(status_code=400, detail=f"research action {action_row.action} cannot be confirmed yet")
 
 
@@ -2124,6 +2081,106 @@ def _monitor_result_from_snapshots(snapshots: list[dict[str, Any]]) -> dict[str,
     for status, count in statuses.items():
         result[status] = count
     return result
+
+
+def _confirm_collect_artifacts_action(
+    app: FastAPI,
+    project: ResearchProject,
+    action_row: ResearchAction,
+) -> tuple[ResearchAction, dict[str, Any]]:
+    if not project.active_run_id:
+        raise HTTPException(status_code=400, detail="research project has no active run")
+    run = _research_run_or_404(app, project.active_run_id)
+    shards = load_research_shards(run.id, _research_state_path(app))
+    targets = _collect_artifact_targets(shards, action_row.shard_id)
+    results = []
+    for shard in targets:
+        collected = _collect_research_shard_artifacts(app, run, load_research_shards(run.id, _research_state_path(app)), shard)
+        result = {
+            "shard_id": collected["shard"]["id"],
+            "artifact_status": collected["shard"]["artifact_status"],
+            "collected_count": collected["manifest"].get("collected_count"),
+            "skipped_count": collected["manifest"].get("skipped_count"),
+            "error": collected.get("error"),
+        }
+        results.append(result)
+    summary = {
+        "attempted": len(targets),
+        "collected": sum(1 for result in results if result["artifact_status"] == "collected"),
+        "partial": sum(1 for result in results if result["artifact_status"] == "partial"),
+        "failed": sum(1 for result in results if result["artifact_status"] == "failed"),
+        "results": results,
+    }
+    completed = save_project_action(
+        replace(action_row, status="completed", result=summary),
+        _research_state_path(app),
+    )
+    return completed, summary
+
+
+def _collect_artifact_targets(shards: list[ResearchShard], shard_id: str | None) -> list[ResearchShard]:
+    if shard_id:
+        shard = _research_shard_or_404(shards, shard_id)
+        return [shard]
+    return [
+        shard
+        for shard in shards
+        if shard.status in {"completed", "failed"} and shard.artifact_status in {"not_collected", "failed", "partial"}
+    ]
+
+
+def _collect_research_shard_artifacts(
+    app: FastAPI,
+    run: ResearchRun,
+    shards: list[ResearchShard],
+    shard: ResearchShard,
+) -> dict[str, Any]:
+    research_server = _research_server_by_id(app, shard.server_id or "")
+    if research_server is None:
+        raise HTTPException(status_code=409, detail="research shard has no available server")
+    files, skipped, error = collect_ssh_artifacts(
+        research_server.ssh,
+        shard.remote_cwd or research_server.remote_cwd,
+        DEFAULT_ARTIFACT_PATTERNS,
+        DEFAULT_EXCLUDE_PATTERNS,
+        password=research_server.password,
+        timeout_seconds=research_server.command_timeout_seconds,
+    )
+    manifest = write_collected_artifacts(run.id, shard.id, files, skipped, _research_runs_dir(app))
+    status = "collected" if files and not error else "partial" if files else "failed"
+    updated = replace(
+        shard,
+        artifact_status=status,
+        status="collected" if status == "collected" else shard.status,
+        last_error=error,
+    )
+    _replace_research_shard(run.id, shards, updated, app)
+    readiness_updates = _update_readiness_from_setup_collection(app, run, updated, files)
+    for project in _research_projects_for_run(app, run.id):
+        append_project_event(
+            ProjectEvent(
+                id=project_event_id(),
+                project_id=project.id,
+                run_id=run.id,
+                type="artifact_collected",
+                source="collector",
+                subject_id=shard.id,
+                payload={
+                    "artifact_status": status,
+                    "collected_count": manifest.get("collected_count"),
+                    "skipped_count": manifest.get("skipped_count"),
+                    "error": error,
+                },
+            ),
+            _research_state_path(app),
+        )
+    return {
+        "run": run.to_dict(),
+        "shard": updated.to_dict(),
+        "manifest": manifest,
+        "error": error,
+        "readiness": [row.to_dict() for row in readiness_updates],
+    }
 
 
 def _confirm_schedule_action(
