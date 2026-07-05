@@ -56,6 +56,11 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("function renderResearchEvents", html)
         self.assertIn("function renderResearchResources", html)
         self.assertIn("function renderResearchDispatchDecisions", html)
+        self.assertIn('id="research-memory-panel"', html)
+        self.assertIn('id="research-memory-summary"', html)
+        self.assertIn("function renderResearchMemory", html)
+        self.assertIn("function loadResearchMemory", html)
+        self.assertIn("state.researchMemory = data.memory || state.researchMemory || null;", html)
         self.assertIn(
             "state.researchDispatchDecisions = data.dispatch_decisions || [];\n"
             "        state.researchReadiness = data.readiness || state.researchReadiness || [];\n"

@@ -1400,6 +1400,137 @@ def generate_research_summary(run: ResearchRun, shards: list[ResearchShard], run
     return summary
 
 
+def build_research_project_memory(
+    *,
+    project: ResearchProject,
+    runs: list[ResearchRun],
+    shards: list[ResearchShard],
+    messages_by_run: dict[str, list[dict[str, Any]]],
+    events: list[ProjectEvent],
+    dataset_plans: list[DatasetPlan],
+    readiness: list[ServerReadiness],
+    resource_snapshots: list[ResearchResourceSnapshot],
+) -> dict[str, Any]:
+    run_by_id = {run.id: run for run in runs}
+    snapshot_by_server = {snapshot.server_id: snapshot for snapshot in resource_snapshots}
+    dispatch_ledger = [_dispatch_memory_row(shard, run_by_id.get(shard.run_id)) for shard in sorted(shards, key=lambda row: row.created_at)]
+    artifact_events = [event for event in events if event.type == "artifact_collected"]
+    recent_messages = []
+    for run_id, rows in messages_by_run.items():
+        for row in rows[-20:]:
+            if isinstance(row, dict):
+                recent_messages.append(
+                    {
+                        "run_id": run_id,
+                        "role": _text(row.get("role"), ""),
+                        "text": _text(row.get("text"), ""),
+                        "created_at": _text(row.get("created_at"), ""),
+                    }
+                )
+    recent_messages = sorted(recent_messages, key=lambda row: row.get("created_at") or "")[-20:]
+    server_memory = []
+    for row in readiness:
+        snapshot = snapshot_by_server.get(row.server_id)
+        server_memory.append(
+            {
+                "server_id": row.server_id,
+                "remote_workspace": row.remote_workspace,
+                "readiness_status": row.status,
+                "code_status": row.code_status,
+                "data_status": row.data_status,
+                "env_status": row.env_status,
+                "smoke_status": row.smoke_status,
+                "last_setup_shard_id": row.last_setup_shard_id,
+                "last_error": row.last_error,
+                "online": snapshot.online if snapshot else None,
+                "disk_free_gb": snapshot.disk_free_gb if snapshot else None,
+                "gpu_summary": _gpu_summary(snapshot) if snapshot else "",
+                "probe_status": snapshot.probe_status if snapshot else "unknown",
+                "updated_at": row.updated_at,
+            }
+        )
+    artifact_memory = []
+    for event in artifact_events[-50:]:
+        payload = event.payload if isinstance(event.payload, dict) else {}
+        artifact_memory.append(
+            {
+                "event_id": event.id,
+                "run_id": event.run_id,
+                "shard_id": event.subject_id,
+                "artifact_status": _text(payload.get("artifact_status"), ""),
+                "collected_count": payload.get("collected_count"),
+                "skipped_count": payload.get("skipped_count"),
+                "error": _optional_text(payload.get("error")),
+                "created_at": event.created_at,
+            }
+        )
+    return {
+        "project": project.to_dict(),
+        "summary": {
+            "active_run_id": project.active_run_id,
+            "memory_summary": project.memory_summary,
+            "runs": len(runs),
+            "shards": len(shards),
+            "ready_servers": sum(1 for row in readiness if row.status == "ready"),
+            "blocked_shards": sum(1 for shard in shards if shard.status == "blocked"),
+            "collected_artifacts": sum(1 for shard in shards if shard.artifact_status == "collected"),
+            "dataset_plans": len(dataset_plans),
+            "recent_events": len(events),
+        },
+        "recent_messages": recent_messages,
+        "dispatch_ledger": dispatch_ledger,
+        "server_memory": server_memory,
+        "dataset_memory": [
+            {
+                "id": plan.id,
+                "label": plan.label,
+                "source_type": plan.source_type,
+                "target_path": plan.target_path,
+                "check_command": plan.check_command,
+                "estimated_size_gb": plan.estimated_size_gb,
+                "requires_secret": plan.requires_secret,
+                "notes": plan.notes,
+                "updated_at": plan.updated_at,
+            }
+            for plan in dataset_plans
+        ],
+        "artifact_memory": artifact_memory,
+        "recent_events": [event.to_dict() for event in events[-20:]],
+    }
+
+
+def _dispatch_memory_row(shard: ResearchShard, run: ResearchRun | None) -> dict[str, Any]:
+    return {
+        "run_id": shard.run_id,
+        "run_title": run.title if run else "",
+        "shard_id": shard.id,
+        "title": shard.title,
+        "phase": shard.phase,
+        "status": shard.status,
+        "server_id": shard.server_id,
+        "remote_cwd": shard.remote_cwd,
+        "artifact_status": shard.artifact_status,
+        "screen_session": shard.screen_session,
+        "depends_on": list(shard.depends_on),
+        "expected_artifacts": list(shard.expected_artifacts),
+        "last_error": shard.last_error,
+        "created_at": shard.created_at,
+        "updated_at": shard.updated_at,
+    }
+
+
+def _gpu_summary(snapshot: ResearchResourceSnapshot | None) -> str:
+    if snapshot is None or not snapshot.gpus:
+        return ""
+    parts = []
+    for gpu in snapshot.gpus:
+        free_gb = int((gpu.memory_free_mb or 0) / 1024)
+        total_gb = int((gpu.memory_total_mb or 0) / 1024) if gpu.memory_total_mb else None
+        suffix = f"{free_gb}/{total_gb}GB free" if total_gb else f"{free_gb}GB free"
+        parts.append(f"{gpu.name or 'GPU'} {suffix}")
+    return ", ".join(parts)
+
+
 def append_research_message(run_id: str, role: str, text: str, runs_dir: Path | None = None) -> dict[str, Any]:
     if role not in {"user", "assistant", "system"}:
         raise ValueError("role must be user, assistant, or system")

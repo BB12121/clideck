@@ -1549,6 +1549,10 @@
         <h3>Project Intent</h3>
         <div id="research-intent-summary"></div>
       </section>
+      <section class="research-pane" id="research-memory-panel">
+        <h3>Project Memory</h3>
+        <div id="research-memory-summary"></div>
+      </section>
       <div class="research-grid">
         <section class="research-pane">
           <div class="panel-head compact-head">
@@ -1805,6 +1809,7 @@
       researchCodeSnapshots: [],
       researchDatasetPlans: [],
       researchReadiness: [],
+      researchMemory: null,
       researchServerForm: {
         id: "",
         label: "",
@@ -1889,6 +1894,7 @@
       researchDatasetRequiresSecret: document.getElementById("research-dataset-requires-secret"),
       researchDatasetNotes: document.getElementById("research-dataset-notes"),
       researchReadinessList: document.getElementById("research-readiness-list"),
+      researchMemorySummary: document.getElementById("research-memory-summary"),
       researchServerList: document.getElementById("research-server-list"),
       researchRunChat: document.getElementById("research-run-chat"),
       researchPlanPreview: document.getElementById("research-plan-preview"),
@@ -3361,6 +3367,7 @@
       renderResearchReadiness();
       renderResearchRunChat();
       renderResearchIntent();
+      renderResearchMemory();
       renderResearchPlanChanges();
       renderResearchResources();
       renderResearchDispatchDecisions();
@@ -3473,6 +3480,39 @@
           <div class="muted">${constraints.length ? `Constraints: ${escapeHtml(constraints.join(", "))}` : "Constraints will appear as the project conversation evolves."}</div>
           <div class="muted">${workflows.length ? `ARIS workflows: ${escapeHtml(workflows.join(", "))}` : "ARIS workflow hints will appear here."}</div>
         </div>
+      `;
+    }
+
+    function renderResearchMemory() {
+      if (!els.researchMemorySummary) return;
+      const memory = state.researchMemory || {};
+      const summary = memory.summary || {};
+      const serverRows = Array.isArray(memory.server_memory) ? memory.server_memory.slice(0, 3) : [];
+      const dispatchRows = Array.isArray(memory.dispatch_ledger) ? memory.dispatch_ledger.slice(-3).reverse() : [];
+      if (!Object.keys(summary).length) {
+        els.researchMemorySummary.innerHTML = `<div class="muted">Project memory appears after chat, prepare, dispatch, or collect events.</div>`;
+        return;
+      }
+      els.researchMemorySummary.innerHTML = `
+        <div class="research-card">
+          <strong>${escapeHtml(summary.memory_summary || "Operational memory")}</strong>
+          <div class="screen-status">runs ${escapeHtml(summary.runs || 0)} | shards ${escapeHtml(summary.shards || 0)} | ready servers ${escapeHtml(summary.ready_servers || 0)} | blocked ${escapeHtml(summary.blocked_shards || 0)}</div>
+          <div class="muted">datasets ${escapeHtml(summary.dataset_plans || 0)} | collected artifacts ${escapeHtml(summary.collected_artifacts || 0)}</div>
+        </div>
+        ${serverRows.map((row) => `
+          <div class="research-card">
+            <strong>${escapeHtml(row.server_id || "server")} - ${escapeHtml(row.readiness_status || "unknown")}</strong>
+            <div class="screen-status">${escapeHtml(row.remote_workspace || "")}${row.disk_free_gb != null ? ` | disk ${escapeHtml(row.disk_free_gb)} GB` : ""}</div>
+            <div class="muted">${escapeHtml(row.gpu_summary || row.last_error || "")}</div>
+          </div>
+        `).join("")}
+        ${dispatchRows.map((row) => `
+          <div class="research-card">
+            <strong>${escapeHtml(row.shard_id || "shard")} - ${escapeHtml(row.status || "")}</strong>
+            <div class="screen-status">${escapeHtml(row.phase || "")} | ${escapeHtml(row.server_id || "unassigned")}</div>
+            <div class="muted">${escapeHtml(row.last_error || row.artifact_status || "")}</div>
+          </div>
+        `).join("")}
       `;
     }
 
@@ -3687,8 +3727,23 @@
         state.researchCodeSnapshots = data.code_snapshots || state.researchCodeSnapshots || [];
         state.researchDatasetPlans = data.dataset_plans || state.researchDatasetPlans || [];
         state.researchReadiness = data.readiness || state.researchReadiness || [];
+        state.researchMemory = data.memory || state.researchMemory || null;
         state.researchProjectMessage = "";
         state.researchStatus = "Project plan updated.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function loadResearchMemory() {
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/memory`), {
+          headers: { "Accept": "application/json" },
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchProject = data.project || state.researchProject;
+        state.researchMemory = data.memory || null;
       } catch (error) {
         state.researchStatus = error.message;
       }
@@ -4610,6 +4665,7 @@
         await loadResearchWorkspace();
         await loadResearchDatasets();
         await loadResearchReadiness();
+        await loadResearchMemory();
         render();
       });
     }

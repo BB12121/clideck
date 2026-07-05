@@ -54,6 +54,7 @@ from agent_console.research import (
     code_snapshot_patch_relative_dir,
     apply_plan_patch,
     build_research_plan_preview,
+    build_research_project_memory,
     create_code_snapshot,
     create_setup_shard,
     dataset_plan_from_payload,
@@ -882,6 +883,18 @@ def create_app() -> FastAPI:
             )
         return _project_readiness_payload(app, project)
 
+    @app.get("/api/research/projects/{project_id}/memory")
+    def api_research_project_memory(project_id: str) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            project = load_or_create_research_project(
+                project_id,
+                "Current workspace research",
+                None,
+                _research_state_path(app),
+            )
+        return _project_memory_payload(app, project)
+
     @app.post("/api/research/projects/{project_id}/servers/{server_id}/prepare")
     def api_prepare_research_project_server(project_id: str, server_id: str, payload: dict[str, Any] = Body(default={})) -> dict:
         project = _research_project_by_id(app, project_id)
@@ -1012,6 +1025,7 @@ def create_app() -> FastAPI:
             ],
             "dataset_plans": [plan.to_dict() for plan in dataset_plans],
             "readiness": [row.to_dict() for row in readiness],
+            "memory": _project_memory_payload(app, saved_project)["memory"],
         }
 
     @app.post("/api/research/runs/{run_id}/plan")
@@ -1939,6 +1953,26 @@ def _project_readiness_payload(app: FastAPI, project: ResearchProject) -> dict[s
             row.to_dict() for row in load_server_readiness(project.id, _research_state_path(app))
         ],
     }
+
+
+def _project_memory_payload(app: FastAPI, project: ResearchProject) -> dict[str, Any]:
+    runs = [run for run in load_research_runs(_research_state_path(app)) if run.id == project.active_run_id]
+    shards: list[ResearchShard] = []
+    messages_by_run: dict[str, list[dict[str, Any]]] = {}
+    for run in runs:
+        shards.extend(load_research_shards(run.id, _research_state_path(app)))
+        messages_by_run[run.id] = load_research_messages(run.id, _research_runs_dir(app))
+    memory = build_research_project_memory(
+        project=project,
+        runs=runs,
+        shards=shards,
+        messages_by_run=messages_by_run,
+        events=load_project_events(project.id, _research_state_path(app)),
+        dataset_plans=load_dataset_plans(project.id, _research_state_path(app)),
+        readiness=load_server_readiness(project.id, _research_state_path(app)),
+        resource_snapshots=load_resource_snapshots(_research_state_path(app)),
+    )
+    return {"project": project.to_dict(), "memory": memory}
 
 
 def _prepare_research_project_server(

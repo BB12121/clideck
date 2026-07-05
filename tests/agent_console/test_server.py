@@ -1318,6 +1318,78 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(readiness.json()["readiness"][0]["status"], "ready")
         self.assertEqual(readiness.json()["readiness"][0]["smoke_status"], "passed")
 
+    def test_research_project_memory_endpoint_and_chat_context_include_dispatch_ledger(self):
+        from agent_console import server
+        from agent_console.research import ProjectEvent, ResearchProject, ResearchRun, ResearchShard, ServerReadiness
+        from agent_console.research import append_project_event, append_research_message, save_research_project
+        from agent_console.research import save_research_run, save_research_shards, save_server_readiness
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            runs_dir = Path(tmp) / "runs"
+            app = server.create_app()
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = runs_dir
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            save_research_project(
+                ResearchProject(id="current", title="Current", active_run_id="rt-current", memory_summary="baseline started"),
+                state_path,
+            )
+            save_research_run(
+                ResearchRun(id="rt-current", title="Current", objective="Reproduce and explore"),
+                state_path,
+            )
+            save_research_shards(
+                "rt-current",
+                [
+                    ResearchShard(
+                        id="shard-experiment",
+                        run_id="rt-current",
+                        title="Smoke experiment",
+                        phase="experiment_bridge",
+                        status="blocked",
+                        server_id="gpu-a",
+                        last_error="server gpu-a readiness is failed: dataset check failed",
+                    )
+                ],
+                state_path,
+            )
+            save_server_readiness(
+                ServerReadiness(
+                    project_id="current",
+                    server_id="gpu-a",
+                    remote_workspace="/repo",
+                    status="failed",
+                    last_error="dataset check failed",
+                ),
+                state_path,
+            )
+            append_research_message("rt-current", "user", "What failed?", runs_dir)
+            append_project_event(
+                ProjectEvent(
+                    id="evt-artifact",
+                    project_id="current",
+                    run_id="rt-current",
+                    type="artifact_collected",
+                    source="collector",
+                    subject_id="shard-experiment",
+                    payload={"artifact_status": "partial", "collected_count": 1, "skipped_count": 0},
+                ),
+                state_path,
+            )
+            client = TestClient(app)
+            memory = client.get("/api/research/projects/current/memory")
+            chat = client.post("/api/research/projects/chat", json={"project_id": "current", "message": "Summarize current blockers."})
+
+        self.assertEqual(memory.status_code, 200)
+        self.assertEqual(memory.json()["memory"]["summary"]["memory_summary"], "baseline started")
+        self.assertEqual(memory.json()["memory"]["dispatch_ledger"][0]["shard_id"], "shard-experiment")
+        self.assertEqual(memory.json()["memory"]["server_memory"][0]["readiness_status"], "failed")
+        self.assertEqual(memory.json()["memory"]["artifact_memory"][0]["collected_count"], 1)
+        self.assertEqual(chat.status_code, 200)
+        self.assertIn("memory", chat.json())
+        self.assertEqual(chat.json()["memory"]["summary"]["blocked_shards"], 1)
+
     def test_research_code_snapshot_endpoint_uses_default_patches_dir_when_runs_dir_unset(self):
         import subprocess
         from agent_console import server

@@ -26,6 +26,7 @@ from agent_console.research import (
     active_code_snapshot_for_project,
     apply_plan_patch,
     append_project_event,
+    build_research_project_memory,
     code_snapshot_id,
     create_code_snapshot,
     dataset_plan_from_payload,
@@ -1146,6 +1147,97 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertIn("# Research Run Summary: Test", summary)
         self.assertIn("shard-idea", summary)
         self.assertTrue(summary_exists)
+
+    def test_build_research_project_memory_aggregates_dispatch_readiness_and_artifacts(self):
+        project = ResearchProject(
+            id="current",
+            title="Current",
+            active_run_id="rt-test",
+            memory_summary="baseline reproduction started",
+        )
+        run = ResearchRun(id="rt-test", title="Test", objective="Reproduce and explore")
+        shards = [
+            ResearchShard(
+                id="setup-current-gpu-a",
+                run_id="rt-test",
+                title="Prepare GPU A",
+                phase="setup",
+                status="collected",
+                server_id="gpu-a",
+                remote_cwd="/repo",
+                artifact_status="collected",
+                expected_artifacts=["setup/status.json"],
+            ),
+            ResearchShard(
+                id="shard-experiment",
+                run_id="rt-test",
+                title="Smoke experiment",
+                phase="experiment_bridge",
+                status="blocked",
+                server_id="gpu-a",
+                remote_cwd="/repo",
+                artifact_status="not_collected",
+                last_error="server gpu-a readiness is failed: dataset check failed",
+            ),
+        ]
+        dataset_plan = DatasetPlan(
+            id="data-current-main",
+            project_id="current",
+            label="main",
+            source_type="existing_path",
+            target_path="/data/main",
+            check_command="test -d /data/main",
+        )
+        readiness = ServerReadiness(
+            project_id="current",
+            server_id="gpu-a",
+            remote_workspace="/repo",
+            status="failed",
+            data_status="failed",
+            last_setup_shard_id="setup-current-gpu-a",
+            last_error="dataset check failed",
+        )
+        snapshot = ResearchResourceSnapshot(
+            server_id="gpu-a",
+            server_label="GPU A",
+            online=True,
+            remote_cwd_ok=True,
+            disk_free_gb=120,
+            gpus=[ResearchGpu(index=0, name="RTX 4090", memory_total_mb=24564, memory_free_mb=22000)],
+            probe_status="ok",
+        )
+        event = ProjectEvent(
+            id="evt-artifact",
+            project_id="current",
+            run_id="rt-test",
+            type="artifact_collected",
+            source="collector",
+            subject_id="setup-current-gpu-a",
+            payload={"artifact_status": "collected", "collected_count": 2, "skipped_count": 0},
+            created_at="2026-07-05T00:00:00Z",
+        )
+
+        memory = build_research_project_memory(
+            project=project,
+            runs=[run],
+            shards=shards,
+            messages_by_run={"rt-test": [{"role": "user", "text": "try a smoke experiment", "created_at": "2026-07-05T00:00:01Z"}]},
+            events=[event],
+            dataset_plans=[dataset_plan],
+            readiness=[readiness],
+            resource_snapshots=[snapshot],
+        )
+
+        self.assertEqual(memory["summary"]["memory_summary"], "baseline reproduction started")
+        self.assertEqual(memory["summary"]["ready_servers"], 0)
+        self.assertEqual(memory["summary"]["blocked_shards"], 1)
+        self.assertEqual(memory["dispatch_ledger"][0]["shard_id"], "setup-current-gpu-a")
+        self.assertEqual(memory["dispatch_ledger"][1]["last_error"], "server gpu-a readiness is failed: dataset check failed")
+        self.assertEqual(memory["server_memory"][0]["server_id"], "gpu-a")
+        self.assertEqual(memory["server_memory"][0]["disk_free_gb"], 120)
+        self.assertEqual(memory["dataset_memory"][0]["target_path"], "/data/main")
+        self.assertEqual(memory["artifact_memory"][0]["shard_id"], "setup-current-gpu-a")
+        self.assertEqual(memory["recent_messages"][0]["text"], "try a smoke experiment")
 
     def test_generate_plan_patch_updates_intent_and_creates_idempotent_shards(self):
         project = ResearchProject(
