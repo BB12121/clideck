@@ -1074,23 +1074,33 @@ class AgentConsoleServerTests(unittest.TestCase):
                 "/api/research/servers",
                 json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/repo"},
             )
+            monitor_snapshot = HostSnapshot(
+                host_id="gpu-a",
+                host_label="GPU A",
+                collected_at_ms=123,
+                sessions=[],
+                screen_sessions=[],
+            )
 
-            with patch.object(
-                server,
-                "probe_ssh_research_resources",
-                return_value=(
-                    {
-                        "online": True,
-                        "remote_cwd_ok": True,
-                        "disk_free_gb": 80,
-                        "gpus": [{"index": 0, "name": "RTX 4090", "memory_total_mb": 24564, "memory_free_mb": 20480}],
-                        "screen_sessions": [],
-                        "active_research_shards": 0,
-                        "probe_status": "ok",
-                    },
-                    None,
-                ),
-            ) as probe:
+            with (
+                patch.object(
+                    server,
+                    "probe_ssh_research_resources",
+                    return_value=(
+                        {
+                            "online": True,
+                            "remote_cwd_ok": True,
+                            "disk_free_gb": 80,
+                            "gpus": [{"index": 0, "name": "RTX 4090", "memory_total_mb": 24564, "memory_free_mb": 20480}],
+                            "screen_sessions": [],
+                            "active_research_shards": 0,
+                            "probe_status": "ok",
+                        },
+                        None,
+                    ),
+                ) as probe,
+                patch.object(server, "collect_ssh_snapshot", return_value=monitor_snapshot) as monitor,
+            ):
                 response = client.post(
                     "/api/research/projects/chat",
                     json={
@@ -1112,17 +1122,19 @@ class AgentConsoleServerTests(unittest.TestCase):
             self.assertIn("monitor", actions)
             self.assertIn("collect_artifacts", actions)
             self.assertEqual(actions["probe_resources"]["status"], "completed")
-            self.assertEqual(actions["monitor"]["status"], "pending")
+            self.assertEqual(actions["monitor"]["status"], "completed")
             self.assertEqual(actions["prepare_server"]["status"], "pending")
             self.assertEqual(actions["collect_artifacts"]["status"], "pending")
-            self.assertEqual({row["action"] for row in completed}, {"probe_resources"})
+            self.assertEqual({row["action"] for row in completed}, {"probe_resources", "monitor"})
             self.assertNotIn("probe_resources", pending)
+            self.assertNotIn("monitor", pending)
             self.assertIn("prepare_server", pending)
             self.assertIn("schedule", pending)
-            self.assertIn("monitor", pending)
             self.assertIn("collect_artifacts", pending)
             self.assertEqual(data["action_results"][0]["action"], "probe_resources")
+            self.assertEqual(data["action_results"][1]["action"], "monitor")
             probe.assert_called_once()
+            monitor.assert_called_once()
 
     def test_research_project_confirm_prepare_action_creates_setup_shards(self):
         from agent_console import server
@@ -1239,6 +1251,128 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(data["actions"][0]["status"], "completed")
         self.assertTrue(data["dispatch_decisions"])
         self.assertIn(data["dispatch_decisions"][0]["decision"], ["ready", "ask"])
+        start.assert_not_called()
+
+    def test_research_project_confirm_monitor_action_records_server_snapshot(self):
+        from agent_console import server
+        from agent_console.research import load_project_events
+
+        snapshot = HostSnapshot(
+            host_id="gpu-a",
+            host_label="GPU A",
+            collected_at_ms=123,
+            sessions=[
+                HostSession(
+                    key="gpu-a-codex-session",
+                    host_id="gpu-a",
+                    platform="codex",
+                    source="cli",
+                    status="running",
+                    confidence="high",
+                    screen_session="1234.codex",
+                    cwd="/srv/repro",
+                )
+            ],
+            screen_sessions=[{"screen_session": "1234.codex", "name": "codex", "cwd": "/srv/repro"}],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/srv/repro"},
+            )
+            chat = client.post(
+                "/api/research/projects/chat",
+                json={
+                    "project_id": "confirm-monitor",
+                    "message": "Monitor running jobs.",
+                    "orchestration_mode": "suggest_next",
+                },
+            )
+            pending_action = chat.json()["pending_actions"][0]
+
+            with (
+                patch.object(server, "collect_ssh_snapshot", return_value=snapshot) as collect,
+                patch.object(server, "start_ssh_screen_session") as start,
+            ):
+                confirmed = client.post(
+                    "/api/research/projects/confirm-monitor/actions/confirm",
+                    json={"action_id": pending_action["id"]},
+                )
+            events = load_project_events("confirm-monitor", state_path)
+
+        data = confirmed.json()
+        self.assertEqual(confirmed.status_code, 200)
+        self.assertEqual(data["action_results"][0]["action"], "monitor")
+        self.assertEqual(data["action_results"][0]["status"], "completed")
+        self.assertEqual(data["action_results"][0]["servers"], 1)
+        self.assertEqual(data["action_results"][0]["sessions"], 1)
+        self.assertEqual(data["action_results"][0]["running"], 1)
+        self.assertEqual(data["actions"][0]["status"], "completed")
+        self.assertTrue(any(event.type == "monitor_snapshot" for event in events))
+        self.assertTrue(any(event["type"] == "monitor_snapshot" for event in data["memory"]["recent_events"]))
+        collect.assert_called_once_with("gpu-a", "GPU A", "alice@gpu-a", password=None, timeout_seconds=15)
+        start.assert_not_called()
+
+    def test_research_project_chat_auto_safe_runs_monitor_without_dispatch(self):
+        from agent_console import server
+
+        snapshot = HostSnapshot(
+            host_id="gpu-a",
+            host_label="GPU A",
+            collected_at_ms=123,
+            sessions=[
+                HostSession(
+                    key="gpu-a-codex-session",
+                    host_id="gpu-a",
+                    platform="codex",
+                    source="cli",
+                    status="waiting",
+                    confidence="high",
+                    screen_session="1234.codex",
+                )
+            ],
+            screen_sessions=[{"screen_session": "1234.codex", "name": "codex"}],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/srv/repro"},
+            )
+
+            with (
+                patch.object(server, "collect_ssh_snapshot", return_value=snapshot) as collect,
+                patch.object(server, "start_ssh_screen_session") as start,
+            ):
+                response = client.post(
+                    "/api/research/projects/chat",
+                    json={
+                        "project_id": "auto-monitor",
+                        "message": "Monitor running jobs.",
+                        "orchestration_mode": "auto_safe",
+                    },
+                )
+
+        data = response.json()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(data["action_results"][0]["action"], "monitor")
+        self.assertEqual(data["action_results"][0]["status"], "completed")
+        self.assertEqual(data["action_results"][0]["waiting"], 1)
+        self.assertEqual(data["actions"][0]["status"], "completed")
+        self.assertEqual(data["pending_actions"], [])
+        collect.assert_called_once()
         start.assert_not_called()
 
     def test_research_project_chat_appends_to_existing_run(self):

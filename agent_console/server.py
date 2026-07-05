@@ -898,14 +898,7 @@ def create_app() -> FastAPI:
         action_row = _research_action_from_payload(app, project, payload)
         if action_row.status != "pending":
             raise HTTPException(status_code=409, detail="research action is not pending")
-        if action_row.action == "probe_resources":
-            completed, action_result = _confirm_probe_resources_action(app, project, action_row)
-        elif action_row.action == "prepare_server":
-            completed, action_result = _confirm_prepare_server_action(app, project, action_row, payload)
-        elif action_row.action == "schedule":
-            completed, action_result = _confirm_schedule_action(app, project, action_row)
-        else:
-            raise HTTPException(status_code=400, detail=f"research action {action_row.action} cannot be confirmed yet")
+        completed, action_result = _execute_research_chat_action(app, project, action_row, payload)
         refreshed_project = _research_project_by_id(app, project.id) or project
         return _research_project_action_payload(
             app,
@@ -986,27 +979,10 @@ def create_app() -> FastAPI:
             action_results = []
             if saved_project.orchestration_mode == "auto_safe":
                 for action_row in saved_actions:
-                    if action_row.action == "probe_resources" and action_row.safe_auto is True:
-                        probe_result = _probe_research_servers_payload(app, {"project_id": saved_project.id})
-                        completed = save_project_action(
-                            replace(
-                                action_row,
-                                status="completed",
-                                result={
-                                    "snapshots": probe_result["snapshots"],
-                                    "events": probe_result["events"],
-                                },
-                            ),
-                            _research_state_path(app),
-                        )
+                    if action_row.action in {"probe_resources", "monitor"} and action_row.safe_auto is True:
+                        completed, action_result = _execute_research_chat_action(app, saved_project, action_row, {})
                         action_results.append(
-                            {
-                                "action_id": completed.id,
-                                "action": "probe_resources",
-                                "status": "completed",
-                                "snapshots": probe_result["snapshots"],
-                                "events": probe_result["events"],
-                            }
+                            {"action_id": completed.id, "action": completed.action, "status": completed.status, **action_result}
                         )
             snapshots = latest_resource_snapshots(_research_state_path(app), ttl_seconds=120)
             decisions = schedule_research_shards(
@@ -2008,6 +1984,23 @@ def _confirm_probe_resources_action(
     return completed, result
 
 
+def _execute_research_chat_action(
+    app: FastAPI,
+    project: ResearchProject,
+    action_row: ResearchAction,
+    payload: dict[str, Any],
+) -> tuple[ResearchAction, dict[str, Any]]:
+    if action_row.action == "probe_resources":
+        return _confirm_probe_resources_action(app, project, action_row)
+    if action_row.action == "prepare_server":
+        return _confirm_prepare_server_action(app, project, action_row, payload)
+    if action_row.action == "schedule":
+        return _confirm_schedule_action(app, project, action_row)
+    if action_row.action == "monitor":
+        return _confirm_monitor_action(app, project, action_row)
+    raise HTTPException(status_code=400, detail=f"research action {action_row.action} cannot be confirmed yet")
+
+
 def _confirm_prepare_server_action(
     app: FastAPI,
     project: ResearchProject,
@@ -2041,6 +2034,96 @@ def _confirm_prepare_server_action(
         _research_state_path(app),
     )
     return completed, result
+
+
+def _confirm_monitor_action(
+    app: FastAPI,
+    project: ResearchProject,
+    action_row: ResearchAction,
+) -> tuple[ResearchAction, dict[str, Any]]:
+    snapshots = _monitor_research_servers(app, project, action_row.server_id)
+    result = _monitor_result_from_snapshots(snapshots)
+    completed = save_project_action(
+        replace(action_row, status="completed", result=result),
+        _research_state_path(app),
+    )
+    return completed, result
+
+
+def _monitor_research_servers(app: FastAPI, project: ResearchProject, server_id: str | None = None) -> list[dict[str, Any]]:
+    servers = [
+        research_server
+        for research_server in load_research_servers(_research_servers_path(app))
+        if research_server.enabled and (server_id is None or research_server.id == server_id)
+    ]
+    if server_id and not servers:
+        raise HTTPException(status_code=404, detail="research server not found")
+    snapshots = []
+    for research_server in servers:
+        snapshot = collect_ssh_snapshot(
+            research_server.id,
+            research_server.label,
+            research_server.ssh,
+            password=research_server.password,
+            timeout_seconds=research_server.command_timeout_seconds,
+        )
+        snapshots.append(snapshot.to_dict())
+    result = _monitor_result_from_snapshots(snapshots)
+    append_project_event(
+        ProjectEvent(
+            id=project_event_id(),
+            project_id=project.id,
+            run_id=project.active_run_id,
+            type="monitor_snapshot",
+            source="monitor",
+            subject_id=server_id,
+            payload=result,
+        ),
+        _research_state_path(app),
+    )
+    return snapshots
+
+
+def _monitor_result_from_snapshots(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
+    statuses: dict[str, int] = {}
+    sessions = 0
+    screen_sessions = 0
+    errors = 0
+    hosts = []
+    for snapshot in snapshots:
+        host_sessions = snapshot.get("sessions") if isinstance(snapshot.get("sessions"), list) else []
+        host_screen_sessions = snapshot.get("screen_sessions") if isinstance(snapshot.get("screen_sessions"), list) else []
+        host_errors = snapshot.get("errors") if isinstance(snapshot.get("errors"), list) else []
+        sessions += len(host_sessions)
+        screen_sessions += len(host_screen_sessions)
+        errors += len(host_errors)
+        status_counts: dict[str, int] = {}
+        for session in host_sessions:
+            if not isinstance(session, dict):
+                continue
+            status = str(session.get("status") or "unknown")
+            statuses[status] = statuses.get(status, 0) + 1
+            status_counts[status] = status_counts.get(status, 0) + 1
+        hosts.append(
+            {
+                "host_id": snapshot.get("host_id"),
+                "host_label": snapshot.get("host_label"),
+                "sessions": len(host_sessions),
+                "screen_sessions": len(host_screen_sessions),
+                "errors": len(host_errors),
+                "statuses": status_counts,
+            }
+        )
+    result = {
+        "servers": len(snapshots),
+        "sessions": sessions,
+        "screen_sessions": screen_sessions,
+        "errors": errors,
+        "hosts": hosts,
+    }
+    for status, count in statuses.items():
+        result[status] = count
+    return result
 
 
 def _confirm_schedule_action(

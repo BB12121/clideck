@@ -57,6 +57,7 @@ EVENT_TYPES = {
     "approval_denied",
     "review_verdict",
     "summary_created",
+    "monitor_snapshot",
 }
 PLAN_PATCH_STATUSES = {"proposed", "applied", "rejected"}
 ACTIVE_SHARD_STATUSES = {"dispatching", "running", "waiting", "collecting"}
