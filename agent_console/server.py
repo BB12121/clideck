@@ -896,35 +896,21 @@ def create_app() -> FastAPI:
         if project is None:
             raise HTTPException(status_code=404, detail="research project not found")
         action_row = _research_action_from_payload(app, project, payload)
-        if action_row.action != "probe_resources":
-            raise HTTPException(status_code=400, detail="only safe resource probes can be confirmed from chat actions")
         if action_row.status != "pending":
             raise HTTPException(status_code=409, detail="research action is not pending")
-        probe_result = _probe_research_servers_payload(app, {"project_id": project.id})
-        completed = save_project_action(
-            replace(
-                action_row,
-                status="completed",
-                result={
-                    "snapshots": probe_result["snapshots"],
-                    "events": probe_result["events"],
-                },
-            ),
-            _research_state_path(app),
-        )
+        if action_row.action == "probe_resources":
+            completed, action_result = _confirm_probe_resources_action(app, project, action_row)
+        elif action_row.action == "prepare_server":
+            completed, action_result = _confirm_prepare_server_action(app, project, action_row, payload)
+        elif action_row.action == "schedule":
+            completed, action_result = _confirm_schedule_action(app, project, action_row)
+        else:
+            raise HTTPException(status_code=400, detail=f"research action {action_row.action} cannot be confirmed yet")
         refreshed_project = _research_project_by_id(app, project.id) or project
         return _research_project_action_payload(
             app,
             refreshed_project,
-            action_results=[
-                {
-                    "action_id": completed.id,
-                    "action": "probe_resources",
-                    "status": "completed",
-                    "snapshots": probe_result["snapshots"],
-                    "events": probe_result["events"],
-                }
-            ],
+            action_results=[{"action_id": completed.id, "action": completed.action, "status": completed.status, **action_result}],
         )
 
     @app.post("/api/research/projects/chat")
@@ -2000,6 +1986,93 @@ def _probe_research_servers_payload(app: FastAPI, payload: dict[str, Any]) -> di
             )
             events.append(event.to_dict())
     return {"snapshots": snapshots, "events": events}
+
+
+def _confirm_probe_resources_action(
+    app: FastAPI,
+    project: ResearchProject,
+    action_row: ResearchAction,
+) -> tuple[ResearchAction, dict[str, Any]]:
+    probe_result = _probe_research_servers_payload(
+        app,
+        {"project_id": project.id, "server_id": action_row.server_id} if action_row.server_id else {"project_id": project.id},
+    )
+    result = {
+        "snapshots": probe_result["snapshots"],
+        "events": probe_result["events"],
+    }
+    completed = save_project_action(
+        replace(action_row, status="completed", result=result),
+        _research_state_path(app),
+    )
+    return completed, result
+
+
+def _confirm_prepare_server_action(
+    app: FastAPI,
+    project: ResearchProject,
+    action_row: ResearchAction,
+    payload: dict[str, Any],
+) -> tuple[ResearchAction, dict[str, Any]]:
+    requested_ids = [action_row.server_id] if action_row.server_id else None
+    if requested_ids is None and isinstance(payload.get("server_ids"), list):
+        requested_ids = [item for item in payload["server_ids"] if isinstance(item, str) and item.strip()]
+    selected_ids = set(requested_ids) if requested_ids else None
+    servers = [
+        research_server
+        for research_server in load_research_servers(_research_servers_path(app))
+        if research_server.enabled and (selected_ids is None or research_server.id in selected_ids)
+    ]
+    if selected_ids and len(servers) != len(selected_ids):
+        raise HTTPException(status_code=404, detail="one or more research servers were not found")
+    results = []
+    try:
+        for research_server in servers:
+            results.append(_prepare_research_project_server(app, project, research_server, payload))
+    except ValueError as exc:
+        failed = save_project_action(
+            replace(action_row, status="failed", error=str(exc), result={"prepared": len(results), "results": results}),
+            _research_state_path(app),
+        )
+        return failed, {"prepared": len(results), "results": results, "error": str(exc)}
+    result = {"prepared": len(results), "results": results}
+    completed = save_project_action(
+        replace(action_row, status="completed", result=result),
+        _research_state_path(app),
+    )
+    return completed, result
+
+
+def _confirm_schedule_action(
+    app: FastAPI,
+    project: ResearchProject,
+    action_row: ResearchAction,
+) -> tuple[ResearchAction, dict[str, Any]]:
+    if not project.active_run_id:
+        raise HTTPException(status_code=400, detail="research project has no active run")
+    run = _research_run_or_404(app, project.active_run_id)
+    shards = load_research_shards(run.id, _research_state_path(app))
+    snapshots = latest_resource_snapshots(_research_state_path(app), ttl_seconds=120)
+    readiness = _server_readiness_for_run(app, run.id) or []
+    decisions = schedule_research_shards(
+        run,
+        shards,
+        load_research_servers(_research_servers_path(app)),
+        snapshots,
+        readiness,
+    )
+    result = {
+        "decisions": len(decisions),
+        "ready": sum(1 for decision in decisions if decision.decision == "ready"),
+        "ask": sum(1 for decision in decisions if decision.decision == "ask"),
+        "blocked": sum(1 for decision in decisions if decision.decision == "blocked"),
+        "hold": sum(1 for decision in decisions if decision.decision == "hold"),
+    }
+    completed = save_project_action(
+        replace(action_row, status="completed", result=result),
+        _research_state_path(app),
+    )
+    return completed, result
 
 
 def _record_chat_actions(

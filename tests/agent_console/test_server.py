@@ -1124,6 +1124,123 @@ class AgentConsoleServerTests(unittest.TestCase):
             self.assertEqual(data["action_results"][0]["action"], "probe_resources")
             probe.assert_called_once()
 
+    def test_research_project_confirm_prepare_action_creates_setup_shards(self):
+        from agent_console import server
+        from agent_console.research import CodeSnapshot, ResearchProject, save_code_snapshot, save_research_project
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            save_research_project(
+                ResearchProject(id="confirm-prepare", title="Confirm Prepare", active_code_snapshot_id="snap-prepare-1"),
+                state_path,
+            )
+            save_code_snapshot(
+                CodeSnapshot(
+                    id="snap-prepare-1",
+                    project_id="confirm-prepare",
+                    workspace_id="ws-prepare",
+                    git_remote="https://github.com/example/repro.git",
+                    branch="main",
+                    commit="a" * 40,
+                ),
+                state_path,
+            )
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/srv/repro"},
+            )
+            chat = client.post(
+                "/api/research/projects/chat",
+                json={
+                    "project_id": "confirm-prepare",
+                    "title": "Confirm Prepare",
+                    "message": "Prepare servers for this project.",
+                    "orchestration_mode": "suggest_next",
+                },
+            )
+            pending_action = chat.json()["pending_actions"][0]
+
+            with patch.object(server, "start_ssh_screen_session") as start:
+                confirmed = client.post(
+                    "/api/research/projects/confirm-prepare/actions/confirm",
+                    json={"action_id": pending_action["id"]},
+                )
+
+        data = confirmed.json()
+        self.assertEqual(confirmed.status_code, 200)
+        self.assertEqual(data["action_results"][0]["action"], "prepare_server")
+        self.assertEqual(data["action_results"][0]["status"], "completed")
+        self.assertEqual(data["action_results"][0]["prepared"], 1)
+        self.assertEqual(data["actions"][0]["status"], "completed")
+        self.assertEqual(data["pending_actions"], [])
+        self.assertEqual(data["readiness"][0]["server_id"], "gpu-a")
+        self.assertEqual(data["readiness"][0]["status"], "preparing")
+        setup_shards = [row for row in data["shards"] if row["phase"] == "setup"]
+        self.assertEqual(len(setup_shards), 1)
+        self.assertEqual(setup_shards[0]["server_id"], "gpu-a")
+        start.assert_not_called()
+
+    def test_research_project_confirm_schedule_action_returns_decisions_without_dispatch(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "cpu-a", "label": "CPU A", "ssh": "cpu", "remote_cwd": "/repo"},
+            )
+            chat = client.post(
+                "/api/research/projects/chat",
+                json={
+                    "project_id": "confirm-schedule",
+                    "message": "Explore KV cache compression, then schedule experiments.",
+                    "orchestration_mode": "suggest_next",
+                },
+            )
+            pending_action = next(row for row in chat.json()["pending_actions"] if row["action"] == "schedule")
+            with patch.object(
+                server,
+                "probe_ssh_research_resources",
+                return_value=(
+                    {
+                        "online": True,
+                        "remote_cwd_ok": True,
+                        "disk_free_gb": 30,
+                        "gpus": [],
+                        "screen_sessions": [],
+                        "active_research_shards": 0,
+                        "probe_status": "ok",
+                    },
+                    None,
+                ),
+            ):
+                client.post("/api/research/servers/probe", json={"server_id": "cpu-a"})
+
+            with patch.object(server, "start_ssh_screen_session") as start:
+                confirmed = client.post(
+                    "/api/research/projects/confirm-schedule/actions/confirm",
+                    json={"action_id": pending_action["id"]},
+                )
+
+        data = confirmed.json()
+        self.assertEqual(confirmed.status_code, 200)
+        self.assertEqual(data["action_results"][0]["action"], "schedule")
+        self.assertEqual(data["action_results"][0]["status"], "completed")
+        self.assertGreaterEqual(data["action_results"][0]["decisions"], 1)
+        self.assertEqual(data["actions"][0]["status"], "completed")
+        self.assertTrue(data["dispatch_decisions"])
+        self.assertIn(data["dispatch_decisions"][0]["decision"], ["ready", "ask"])
+        start.assert_not_called()
+
     def test_research_project_chat_appends_to_existing_run(self):
         from agent_console import server
 
