@@ -65,6 +65,7 @@ from agent_console.research import (
     effective_permission,
     generate_research_summary,
     generate_plan_patch_from_event,
+    infer_chat_action_intents,
     import_research_server_from_host,
     inspect_workspace_path,
     load_code_snapshots,
@@ -103,6 +104,7 @@ from agent_console.research import (
     schedule_research_shards,
     slugify,
     now_iso,
+    orchestration_mode_from_payload,
     workspace_id,
     write_collected_artifacts,
 )
@@ -579,57 +581,7 @@ def create_app() -> FastAPI:
 
     @app.post("/api/research/servers/probe")
     def api_probe_research_servers(payload: dict[str, Any] = Body(default={})) -> dict:
-        requested_id = _payload_optional_text(payload, "server_id")
-        requested_project_id = _payload_optional_text(payload, "project_id")
-        servers = load_research_servers(_research_servers_path(app))
-        selected = [server for server in servers if server.enabled and (requested_id is None or server.id == requested_id)]
-        if requested_id and not selected:
-            raise HTTPException(status_code=404, detail="research server not found")
-        project = None
-        if requested_project_id:
-            for candidate in load_research_projects(_research_state_path(app)):
-                if candidate.id == requested_project_id:
-                    project = candidate
-                    break
-        else:
-            for candidate in load_research_projects(_research_state_path(app)):
-                if candidate.id == "current":
-                    project = candidate
-                    break
-        snapshots = []
-        events = []
-        for research_server in selected:
-            probe_payload, error = probe_ssh_research_resources(
-                research_server.ssh,
-                research_server.remote_cwd,
-                password=research_server.password,
-                timeout_seconds=research_server.command_timeout_seconds,
-            )
-            snapshot = resource_snapshot_from_probe_payload(research_server, probe_payload, error)
-            saved = save_resource_snapshot(snapshot, _research_state_path(app))
-            snapshots.append(saved.to_dict())
-            if project is not None:
-                event = append_project_event(
-                    ProjectEvent(
-                        id=project_event_id(),
-                        project_id=project.id,
-                        run_id=project.active_run_id,
-                        type="resource_snapshot",
-                        source="probe",
-                        subject_id=research_server.id,
-                        payload={
-                            "server_id": saved.server_id,
-                            "probe_status": saved.probe_status,
-                            "online": saved.online,
-                            "remote_cwd_ok": saved.remote_cwd_ok,
-                            "error": saved.error,
-                            "observed_at": saved.observed_at,
-                        },
-                    ),
-                    _research_state_path(app),
-                )
-                events.append(event.to_dict())
-        return {"snapshots": snapshots, "events": events}
+        return _probe_research_servers_payload(app, payload)
 
     @app.get("/api/research/servers/resources")
     def api_research_server_resources() -> dict:
@@ -934,6 +886,29 @@ def create_app() -> FastAPI:
         refreshed_project = _research_project_by_id(app, project.id) or project
         return {**_project_readiness_payload(app, refreshed_project), "results": results}
 
+    @app.post("/api/research/projects/{project_id}/actions/confirm")
+    def api_confirm_research_project_action(project_id: str, payload: dict[str, Any] = Body(default={})) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="research project not found")
+        action = _payload_text(payload, "action")
+        if action != "probe_resources":
+            raise HTTPException(status_code=400, detail="only safe resource probes can be confirmed from chat actions")
+        probe_result = _probe_research_servers_payload(app, {"project_id": project.id})
+        refreshed_project = _research_project_by_id(app, project.id) or project
+        return _research_project_action_payload(
+            app,
+            refreshed_project,
+            action_results=[
+                {
+                    "action": "probe_resources",
+                    "status": "completed",
+                    "snapshots": probe_result["snapshots"],
+                    "events": probe_result["events"],
+                }
+            ],
+        )
+
     @app.post("/api/research/projects/chat")
     def api_research_project_chat(payload: dict[str, Any] = Body(...)) -> dict:
         project_id = _payload_optional_text(payload, "project_id") or "current"
@@ -955,6 +930,12 @@ def create_app() -> FastAPI:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
             project = load_or_create_research_project(project_id, project_title, run.id, _research_state_path(app))
+            requested_mode = payload.get("orchestration_mode")
+            if requested_mode is not None:
+                project = save_research_project(
+                    replace(project, orchestration_mode=orchestration_mode_from_payload(requested_mode, project.orchestration_mode)),
+                    _research_state_path(app),
+                )
             user_message = append_research_message(run.id, "user", message, _research_runs_dir(app))
             user_event = append_project_event(
                 ProjectEvent(
@@ -995,8 +976,23 @@ def create_app() -> FastAPI:
                 _research_state_path(app),
             )
             preview = build_research_plan_preview(saved_run, load_research_servers(_research_servers_path(app)), _aris_inventory())
-            snapshots = latest_resource_snapshots(_research_state_path(app), ttl_seconds=120)
             research_servers = load_research_servers(_research_servers_path(app))
+            action_intents = infer_chat_action_intents(message)
+            pending_actions = _pending_chat_actions(saved_project, action_intents)
+            action_results = []
+            if saved_project.orchestration_mode == "auto_safe":
+                for intent in action_intents:
+                    if intent.get("action") == "probe_resources" and intent.get("safe_auto") is True:
+                        probe_result = _probe_research_servers_payload(app, {"project_id": saved_project.id})
+                        action_results.append(
+                            {
+                                "action": "probe_resources",
+                                "status": "completed",
+                                "snapshots": probe_result["snapshots"],
+                                "events": probe_result["events"],
+                            }
+                        )
+            snapshots = latest_resource_snapshots(_research_state_path(app), ttl_seconds=120)
             decisions = schedule_research_shards(
                 saved_run,
                 saved_shards,
@@ -1039,6 +1035,8 @@ def create_app() -> FastAPI:
             "readiness": [row.to_dict() for row in readiness],
             "memory": _project_memory_payload(app, saved_project)["memory"],
             "next_actions": next_actions,
+            "pending_actions": pending_actions,
+            "action_results": action_results,
         }
 
     @app.post("/api/research/runs/{run_id}/plan")
@@ -1929,6 +1927,64 @@ def _research_project_by_id(app: FastAPI, project_id: str) -> ResearchProject | 
     return None
 
 
+def _probe_research_servers_payload(app: FastAPI, payload: dict[str, Any]) -> dict[str, Any]:
+    requested_id = _payload_optional_text(payload, "server_id")
+    requested_project_id = _payload_optional_text(payload, "project_id")
+    servers = load_research_servers(_research_servers_path(app))
+    selected = [server for server in servers if server.enabled and (requested_id is None or server.id == requested_id)]
+    if requested_id and not selected:
+        raise HTTPException(status_code=404, detail="research server not found")
+    project = _research_project_by_id(app, requested_project_id) if requested_project_id else _research_project_by_id(app, "current")
+    snapshots = []
+    events = []
+    for research_server in selected:
+        probe_payload, error = probe_ssh_research_resources(
+            research_server.ssh,
+            research_server.remote_cwd,
+            password=research_server.password,
+            timeout_seconds=research_server.command_timeout_seconds,
+        )
+        snapshot = resource_snapshot_from_probe_payload(research_server, probe_payload, error)
+        saved = save_resource_snapshot(snapshot, _research_state_path(app))
+        snapshots.append(saved.to_dict())
+        if project is not None:
+            event = append_project_event(
+                ProjectEvent(
+                    id=project_event_id(),
+                    project_id=project.id,
+                    run_id=project.active_run_id,
+                    type="resource_snapshot",
+                    source="probe",
+                    subject_id=research_server.id,
+                    payload={
+                        "server_id": saved.server_id,
+                        "probe_status": saved.probe_status,
+                        "online": saved.online,
+                        "remote_cwd_ok": saved.remote_cwd_ok,
+                        "error": saved.error,
+                        "observed_at": saved.observed_at,
+                    },
+                ),
+                _research_state_path(app),
+            )
+            events.append(event.to_dict())
+    return {"snapshots": snapshots, "events": events}
+
+
+def _pending_chat_actions(project: ResearchProject, action_intents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if project.orchestration_mode == "manual":
+        return []
+    pending = []
+    for intent in action_intents:
+        if project.orchestration_mode == "auto_safe" and intent.get("safe_auto") is True:
+            continue
+        row = dict(intent)
+        row["requires_confirmation"] = True
+        row["project_id"] = project.id
+        pending.append(row)
+    return pending
+
+
 def _primary_research_project_for_run(app: FastAPI, run: ResearchRun) -> ResearchProject | None:
     projects = _research_projects_for_run(app, run.id)
     return projects[0] if projects else None
@@ -2006,6 +2062,55 @@ def _project_memory_payload(app: FastAPI, project: ResearchProject) -> dict[str,
         resource_snapshots=load_resource_snapshots(_research_state_path(app)),
     )
     return {"project": project.to_dict(), "memory": memory}
+
+
+def _research_project_action_payload(
+    app: FastAPI,
+    project: ResearchProject,
+    action_results: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if not project.active_run_id:
+        raise HTTPException(status_code=400, detail="research project has no active run")
+    run = _research_run_or_404(app, project.active_run_id)
+    shards = load_research_shards(run.id, _research_state_path(app))
+    research_servers = load_research_servers(_research_servers_path(app))
+    snapshots = latest_resource_snapshots(_research_state_path(app), ttl_seconds=120)
+    readiness = load_server_readiness(project.id, _research_state_path(app))
+    decisions = schedule_research_shards(run, shards, research_servers, snapshots, readiness)
+    workspace = _local_workspace_for_project(app, project)
+    active_snapshot = active_code_snapshot_for_project(project, _research_state_path(app))
+    dataset_plans = load_dataset_plans(project.id, _research_state_path(app))
+    return {
+        "project": project.to_dict(),
+        "run": run.to_dict(),
+        "messages": load_research_messages(run.id, _research_runs_dir(app)),
+        "preview": build_research_plan_preview(run, research_servers, _aris_inventory()),
+        "intent": project.intent.to_dict(),
+        "events": [event.to_dict() for event in load_project_events(project.id, _research_state_path(app))],
+        "patch": None,
+        "shards": [shard.to_dict() for shard in shards],
+        "resource_snapshots": [snapshot.to_dict() for snapshot in snapshots],
+        "dispatch_decisions": [decision.to_dict() for decision in decisions],
+        "workspace": workspace.to_dict() if workspace else None,
+        "code_snapshot": active_snapshot.to_dict() if active_snapshot else None,
+        "code_snapshots": [
+            snapshot.to_dict() for snapshot in load_code_snapshots(project.id, _research_state_path(app))
+        ],
+        "dataset_plans": [plan.to_dict() for plan in dataset_plans],
+        "readiness": [row.to_dict() for row in readiness],
+        "memory": _project_memory_payload(app, project)["memory"],
+        "next_actions": build_research_next_actions(
+            project=project,
+            run=run,
+            shards=shards,
+            servers=research_servers,
+            resource_snapshots=snapshots,
+            readiness=readiness,
+            dispatch_decisions=decisions,
+        ),
+        "pending_actions": [],
+        "action_results": action_results,
+    }
 
 
 def _prepare_research_project_server(

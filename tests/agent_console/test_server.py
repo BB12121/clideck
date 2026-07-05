@@ -904,6 +904,154 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(data["next_actions"][0]["action"], "probe_resources")
         start.assert_not_called()
 
+    def test_research_project_chat_modes_control_safe_probe_actions(self):
+        from agent_console import server
+
+        def make_app(tmp: str):
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/repo"},
+            )
+            return app, client
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app, client = make_app(tmp)
+            with patch.object(server, "probe_ssh_research_resources") as probe:
+                manual = client.post(
+                    "/api/research/projects/chat",
+                    json={
+                        "project_id": "manual-project",
+                        "message": "先看一下服务器已有资源",
+                        "orchestration_mode": "manual",
+                    },
+                )
+            manual_data = manual.json()
+            self.assertEqual(manual.status_code, 200)
+            self.assertEqual(manual_data["project"]["orchestration_mode"], "manual")
+            self.assertEqual(manual_data["action_results"], [])
+            self.assertEqual(manual_data["pending_actions"], [])
+            self.assertEqual(manual_data["next_actions"][0]["action"], "probe_resources")
+            probe.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app, client = make_app(tmp)
+            with patch.object(server, "probe_ssh_research_resources") as probe:
+                suggest = client.post(
+                    "/api/research/projects/chat",
+                    json={
+                        "project_id": "suggest-project",
+                        "message": "先看一下服务器已有资源",
+                        "orchestration_mode": "suggest_next",
+                    },
+                )
+            suggest_data = suggest.json()
+            self.assertEqual(suggest.status_code, 200)
+            self.assertEqual(suggest_data["project"]["orchestration_mode"], "suggest_next")
+            self.assertEqual(suggest_data["action_results"], [])
+            self.assertEqual(suggest_data["pending_actions"][0]["action"], "probe_resources")
+            self.assertTrue(suggest_data["pending_actions"][0]["requires_confirmation"])
+            probe.assert_not_called()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app, client = make_app(tmp)
+            with patch.object(
+                server,
+                "probe_ssh_research_resources",
+                return_value=(
+                    {
+                        "online": True,
+                        "remote_cwd_ok": True,
+                        "disk_free_gb": 100,
+                        "gpus": [{"index": 0, "name": "RTX 4090", "memory_total_mb": 24564, "memory_free_mb": 22000}],
+                        "screen_sessions": [],
+                        "active_research_shards": 0,
+                        "probe_status": "ok",
+                    },
+                    None,
+                ),
+            ) as probe:
+                auto = client.post(
+                    "/api/research/projects/chat",
+                    json={
+                        "project_id": "auto-project",
+                        "message": "先看一下服务器已有资源",
+                        "orchestration_mode": "auto_safe",
+                    },
+                )
+            auto_data = auto.json()
+            self.assertEqual(auto.status_code, 200)
+            self.assertEqual(auto_data["project"]["orchestration_mode"], "auto_safe")
+            self.assertEqual(auto_data["pending_actions"], [])
+            self.assertEqual(auto_data["action_results"][0]["action"], "probe_resources")
+            self.assertEqual(auto_data["action_results"][0]["status"], "completed")
+            self.assertEqual(auto_data["resource_snapshots"][0]["server_id"], "gpu-a")
+            probe.assert_called_once_with("alice@gpu-a", "/repo", password=None, timeout_seconds=15)
+
+    def test_research_project_confirm_action_runs_safe_probe(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/repo"},
+            )
+            chat = client.post(
+                "/api/research/projects/chat",
+                json={
+                    "project_id": "confirm-project",
+                    "message": "先看一下服务器已有资源",
+                    "orchestration_mode": "suggest_next",
+                },
+            )
+            self.assertEqual(chat.status_code, 200)
+            self.assertEqual(chat.json()["pending_actions"][0]["action"], "probe_resources")
+
+            with patch.object(
+                server,
+                "probe_ssh_research_resources",
+                return_value=(
+                    {
+                        "online": True,
+                        "remote_cwd_ok": True,
+                        "disk_free_gb": 80,
+                        "gpus": [{"index": 0, "name": "RTX 4090", "memory_total_mb": 24564, "memory_free_mb": 20480}],
+                        "screen_sessions": [],
+                        "active_research_shards": 0,
+                        "probe_status": "ok",
+                    },
+                    None,
+                ),
+            ) as probe:
+                confirmed = client.post(
+                    "/api/research/projects/confirm-project/actions/confirm",
+                    json={"action": "probe_resources"},
+                )
+
+            data = confirmed.json()
+            self.assertEqual(confirmed.status_code, 200)
+            self.assertEqual(data["action_results"][0]["action"], "probe_resources")
+            self.assertEqual(data["action_results"][0]["status"], "completed")
+            self.assertEqual(data["resource_snapshots"][0]["server_id"], "gpu-a")
+            self.assertTrue(data["next_actions"])
+            self.assertNotEqual(data["next_actions"][0]["action"], "probe_resources")
+            probe.assert_called_once_with("alice@gpu-a", "/repo", password=None, timeout_seconds=15)
+
+            rejected = client.post(
+                "/api/research/projects/confirm-project/actions/confirm",
+                json={"action": "dispatch"},
+            )
+            self.assertEqual(rejected.status_code, 400)
+
     def test_research_project_chat_appends_to_existing_run(self):
         from agent_console import server
 

@@ -34,11 +34,13 @@ class StaticUiTests(unittest.TestCase):
 
         self.assertIn('id="research-project-chat"', html)
         self.assertIn('id="research-project-message"', html)
+        self.assertIn('id="research-orchestration-mode"', html)
         self.assertIn("Describe where to push this research project next", html)
         self.assertIn("data-research-project-send", html)
         self.assertIn("data-research-operations-toggle", html)
         self.assertIn("function sendResearchProjectMessage", html)
         self.assertIn("function renderResearchProjectHeader", html)
+        self.assertIn("orchestration_mode: els.researchOrchestrationMode.value", html)
         self.assertIn('"/api/research/projects/chat"', html)
 
     def test_research_continuous_orchestrator_ui_markers_exist(self):
@@ -59,6 +61,10 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("function renderResearchDispatchDecisions", html)
         self.assertIn("function renderResearchNextActions", html)
         self.assertIn("state.researchNextActions = data.next_actions || [];", html)
+        self.assertIn("data-research-confirm-action", html)
+        self.assertIn("function confirmResearchAction", html)
+        self.assertIn("/actions/confirm", html)
+        self.assertIn("pending_actions", html)
         self.assertIn('id="research-memory-panel"', html)
         self.assertIn('id="research-memory-summary"', html)
         self.assertIn("function renderResearchMemory", html)

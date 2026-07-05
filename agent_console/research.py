@@ -2143,6 +2143,39 @@ def load_or_create_research_project(
     )
 
 
+def orchestration_mode_from_payload(value: Any, fallback: str = "suggest_next") -> str:
+    return _choice(_text(value, fallback), ORCHESTRATION_MODES, "orchestration_mode")
+
+
+def infer_chat_action_intents(message: str) -> list[dict[str, Any]]:
+    lowered = message.lower()
+    probe_markers = (
+        "probe",
+        "resources",
+        "server status",
+        "gpu",
+        "vram",
+        "disk",
+        "看一下服务器",
+        "服务器已有资源",
+        "服务器资源",
+        "资源情况",
+        "显存",
+        "磁盘",
+    )
+    if any(marker in lowered or marker in message for marker in probe_markers):
+        return [
+            {
+                "action": "probe_resources",
+                "title": "Probe live server resources",
+                "reason": "user asked to inspect server resources",
+                "safe_auto": True,
+                "requires_confirmation": True,
+            }
+        ]
+    return []
+
+
 def load_project_events(project_id: str, path: Path | None = None) -> list[ProjectEvent]:
     rows = load_research_state(path).get("events", {}).get(project_id)
     return [ProjectEvent.from_dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []

@@ -1539,6 +1539,11 @@
       <section id="research-project-chat" class="research-pane">
         <div id="research-project-header" class="research-project-header"></div>
         <div id="research-run-chat" class="chat-transcript"></div>
+        <select class="field" id="research-orchestration-mode">
+          <option value="manual">plan_only</option>
+          <option value="suggest_next" selected>ask_before_action</option>
+          <option value="auto_safe">auto_safe</option>
+        </select>
         <textarea class="field" id="research-project-message" placeholder="Describe where to push this research project next"></textarea>
         <div class="button-row">
           <button class="button" type="button" data-research-project-send>Send</button>
@@ -1803,12 +1808,15 @@
       researchProjectMessage: "",
       researchOperationsOpen: false,
       researchProject: null,
+      researchOrchestrationMode: "suggest_next",
       researchIntent: null,
       researchEvents: [],
       researchPatch: null,
       researchResourceSnapshots: [],
       researchDispatchDecisions: [],
       researchNextActions: [],
+      researchPendingActions: [],
+      researchActionResults: [],
       researchWorkspace: null,
       researchCodeSnapshot: null,
       researchCodeSnapshots: [],
@@ -1881,6 +1889,7 @@
       researchProjectChat: document.getElementById("research-project-chat"),
       researchProjectMessage: document.getElementById("research-project-message"),
       researchProjectHeader: document.getElementById("research-project-header"),
+      researchOrchestrationMode: document.getElementById("research-orchestration-mode"),
       researchIntentSummary: document.getElementById("research-intent-summary"),
       researchPlanChanges: document.getElementById("research-plan-changes"),
       researchEventTimeline: document.getElementById("research-event-timeline"),
@@ -3357,6 +3366,9 @@
     function renderResearchProjectHeader() {
       if (!els.researchProjectHeader) return;
       const activeRun = state.researchActiveRun;
+      if (els.researchOrchestrationMode && document.activeElement !== els.researchOrchestrationMode) {
+        els.researchOrchestrationMode.value = state.researchOrchestrationMode || "suggest_next";
+      }
       els.researchProjectHeader.innerHTML = `
         <div class="research-project-title">${escapeHtml(state.researchProjectTitle || "Current workspace research")}</div>
         <div class="muted">${escapeHtml(activeRun ? `Active run: ${activeRun.id}` : "Start by describing the direction you want ARIS to explore.")}</div>
@@ -3526,11 +3538,26 @@
     function renderResearchNextActions() {
       if (!els.researchNextActions) return;
       const actions = state.researchNextActions || [];
-      if (!actions.length) {
+      const pending = state.researchPendingActions || [];
+      const results = state.researchActionResults || [];
+      if (!actions.length && !pending.length && !results.length) {
         els.researchNextActions.innerHTML = `<div class="muted">Next actions appear after chat, schedule, prepare, or collect updates.</div>`;
         return;
       }
-      els.researchNextActions.innerHTML = actions.slice(0, 5).map((action) => {
+      const resultHtml = results.map((result) => `
+        <div class="research-card">
+          <strong>${escapeHtml(result.action || "action")} - ${escapeHtml(result.status || "completed")}</strong>
+          <div class="muted">${escapeHtml(Array.isArray(result.snapshots) ? `${result.snapshots.length} server snapshots updated` : "")}</div>
+        </div>
+      `).join("");
+      const pendingHtml = pending.map((action) => `
+        <div class="research-card">
+          <strong>${escapeHtml(action.title || action.action || "pending action")}</strong>
+          <div class="muted">${escapeHtml(action.reason || "")}</div>
+          <button class="button compact" type="button" data-research-confirm-action="${escapeHtml(action.action || "")}">Confirm</button>
+        </div>
+      `).join("");
+      const actionHtml = actions.slice(0, 5).map((action) => {
         const target = [action.server_label || action.server_id, action.shard_id].filter(Boolean).join(" | ");
         return `
           <div class="research-card">
@@ -3540,6 +3567,7 @@
           </div>
         `;
       }).join("");
+      els.researchNextActions.innerHTML = `${resultHtml}${pendingHtml}${actionHtml}`;
     }
 
     function renderResearchPlanChanges() {
@@ -3731,6 +3759,7 @@
             title: state.researchProjectTitle || "Current workspace research",
             message,
             permission_profile: document.getElementById("research-run-permission").value,
+            orchestration_mode: els.researchOrchestrationMode.value,
           }),
         });
         const data = await parseResearchJsonResponse(response);
@@ -3743,12 +3772,15 @@
         state.researchPreview = data.preview || null;
         state.researchShards = data.shards || [];
         state.researchProject = data.project || null;
+        state.researchOrchestrationMode = (data.project && data.project.orchestration_mode) || state.researchOrchestrationMode || "suggest_next";
         state.researchIntent = data.intent || null;
         state.researchEvents = data.events || [];
         state.researchPatch = data.patch || null;
         state.researchResourceSnapshots = data.resource_snapshots || [];
         state.researchDispatchDecisions = data.dispatch_decisions || [];
         state.researchNextActions = data.next_actions || [];
+        state.researchPendingActions = data.pending_actions || [];
+        state.researchActionResults = data.action_results || [];
         state.researchWorkspace = data.workspace || state.researchWorkspace || null;
         state.researchCodeSnapshot = data.code_snapshot || state.researchCodeSnapshot || null;
         state.researchCodeSnapshots = data.code_snapshots || state.researchCodeSnapshots || [];
@@ -3999,6 +4031,42 @@
         state.researchResourceSnapshots = data.snapshots || [];
         state.researchEvents = data.events || state.researchEvents || [];
         state.researchStatus = "Resource probe updated.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function confirmResearchAction(action) {
+      if (!action) return;
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/actions/confirm`), {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify({ action }),
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchProject = data.project || state.researchProject;
+        state.researchActiveRunId = data.run && data.run.id ? data.run.id : state.researchActiveRunId;
+        state.researchActiveRun = data.run || state.researchActiveRun;
+        state.researchMessages = data.messages || state.researchMessages || [];
+        state.researchPreview = data.preview || state.researchPreview || null;
+        state.researchIntent = data.intent || state.researchIntent || null;
+        state.researchEvents = data.events || state.researchEvents || [];
+        state.researchPatch = data.patch || state.researchPatch || null;
+        state.researchShards = data.shards || state.researchShards || [];
+        state.researchResourceSnapshots = data.resource_snapshots || state.researchResourceSnapshots || [];
+        state.researchDispatchDecisions = data.dispatch_decisions || [];
+        state.researchNextActions = data.next_actions || [];
+        state.researchPendingActions = data.pending_actions || [];
+        state.researchActionResults = data.action_results || [];
+        state.researchWorkspace = data.workspace || state.researchWorkspace || null;
+        state.researchCodeSnapshot = data.code_snapshot || state.researchCodeSnapshot || null;
+        state.researchCodeSnapshots = data.code_snapshots || state.researchCodeSnapshots || [];
+        state.researchDatasetPlans = data.dataset_plans || state.researchDatasetPlans || [];
+        state.researchReadiness = data.readiness || state.researchReadiness || [];
+        state.researchMemory = data.memory || state.researchMemory || null;
+        state.researchStatus = "Confirmed action completed.";
       } catch (error) {
         state.researchStatus = error.message;
       }
@@ -4709,6 +4777,11 @@
           sendResearchProjectMessage();
           return;
         }
+        const confirmAction = event.target.closest("[data-research-confirm-action]");
+        if (confirmAction) {
+          confirmResearchAction(confirmAction.getAttribute("data-research-confirm-action"));
+          return;
+        }
         if (event.target.closest("[data-research-operations-toggle]")) {
           state.researchOperationsOpen = !state.researchOperationsOpen;
           renderResearchTerminal();
@@ -4783,6 +4856,10 @@
         const projectMessage = event.target.closest("#research-project-message");
         if (projectMessage) {
           state.researchProjectMessage = projectMessage.value;
+        }
+        const orchestrationMode = event.target.closest("#research-orchestration-mode");
+        if (orchestrationMode) {
+          state.researchOrchestrationMode = orchestrationMode.value;
         }
       });
     }
