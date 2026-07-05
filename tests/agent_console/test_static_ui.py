@@ -115,6 +115,7 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn('id="research-readiness-list"', html)
         self.assertIn("data-research-save-dataset", html)
         self.assertIn("data-research-delete-dataset", html)
+        self.assertIn("data-research-inspect-server", html)
         self.assertIn("data-research-prepare-server", html)
         self.assertIn("data-research-prepare-all", html)
         self.assertIn("function renderResearchDatasets", html)
@@ -122,6 +123,8 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("function saveResearchDatasetPlan", html)
         self.assertIn("function deleteResearchDatasetPlan", html)
         self.assertIn("function loadResearchReadiness", html)
+        self.assertIn("function inspectResearchServer", html)
+        self.assertIn("/inspect", html)
         self.assertIn("function prepareResearchServer", html)
         self.assertIn("readiness-blocking-reasons", html)
 

@@ -1121,6 +1121,143 @@ main()
 """
 
 
+REMOTE_PROJECT_INSPECTION_PROBE = r"""
+import json
+import os
+import shlex
+import subprocess
+
+REMOTE_WORKSPACE = __REMOTE_WORKSPACE_JSON__
+DATASETS = __DATASETS_JSON__
+EXPECTED_COMMIT = __EXPECTED_COMMIT_JSON__
+
+
+def run(argv, cwd=None, timeout=8):
+    try:
+        return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except Exception as exc:
+        class Result:
+            returncode = 999
+            stdout = ""
+            stderr = str(exc)
+        return Result()
+
+
+def safe_check_command(command):
+    text = command if isinstance(command, str) else ""
+    blocked = [";", "&&", "||", "`", "$(", ">", "<", "|", "\n", "\r"]
+    if not text or any(token in text for token in blocked):
+        return False, "unsafe check command"
+    try:
+        argv = shlex.split(text)
+    except ValueError as exc:
+        return False, str(exc)
+    if not argv or argv[0] not in {"test", "["}:
+        return False, "unsupported check command"
+    result = run(argv, timeout=12)
+    detail = (result.stderr or result.stdout or "").strip()
+    return result.returncode == 0, detail
+
+
+def git_info(workspace):
+    if not os.path.isdir(workspace):
+        return {"is_repo": False}
+    result = run(["git", "-C", workspace, "rev-parse", "--is-inside-work-tree"])
+    if result.returncode != 0 or result.stdout.strip() != "true":
+        return {"is_repo": False}
+    commit = run(["git", "-C", workspace, "rev-parse", "HEAD"]).stdout.strip()
+    branch = run(["git", "-C", workspace, "rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
+    remote = run(["git", "-C", workspace, "config", "--get", "remote.origin.url"]).stdout.strip()
+    dirty = run(["git", "-C", workspace, "status", "--porcelain"]).stdout.strip()
+    return {
+        "is_repo": True,
+        "commit": commit or None,
+        "branch": branch or None,
+        "remote": remote or None,
+        "dirty": bool(dirty),
+    }
+
+
+def inspect_datasets():
+    rows = []
+    for item in DATASETS if isinstance(DATASETS, list) else []:
+        if not isinstance(item, dict):
+            continue
+        target_path = item.get("target_path")
+        check_command = item.get("check_command")
+        exists = os.path.exists(target_path) if isinstance(target_path, str) else False
+        ok, detail = safe_check_command(check_command)
+        status = "ready" if ok else "missing" if not exists else "failed"
+        rows.append({
+            "id": item.get("id"),
+            "label": item.get("label"),
+            "target_path": target_path,
+            "exists": exists,
+            "status": status,
+            "error": None if ok else detail,
+        })
+    return rows
+
+
+def environment_info():
+    python = run(["python3", "--version"])
+    if python.returncode != 0:
+        python = run(["python", "--version"])
+    nvidia = run(["nvidia-smi", "-L"])
+    return {
+        "python": (python.stdout or python.stderr).strip() or None,
+        "cuda_available": nvidia.returncode == 0,
+        "nvidia_smi": nvidia.stdout.strip().splitlines()[:4] if nvidia.returncode == 0 else [],
+    }
+
+
+def main():
+    workspace = os.path.expanduser(REMOTE_WORKSPACE or "~")
+    workspace_exists = os.path.isdir(workspace)
+    git = git_info(workspace)
+    datasets = inspect_datasets()
+    env = environment_info()
+    if not workspace_exists:
+        code_status = "failed"
+        error = "remote workspace is missing"
+    elif EXPECTED_COMMIT and git.get("commit") and git.get("commit") != EXPECTED_COMMIT:
+        code_status = "stale"
+        error = "git commit does not match active code snapshot"
+    elif git.get("is_repo") or not EXPECTED_COMMIT:
+        code_status = "ready"
+        error = None
+    else:
+        code_status = "unknown"
+        error = "remote workspace is not a git repository"
+    data_status = "ready" if all(row.get("status") == "ready" for row in datasets) else "failed" if datasets else "unknown"
+    env_status = "ready" if env.get("python") else "failed"
+    if code_status == "ready" and data_status in {"ready", "unknown"} and env_status == "ready":
+        status = "ready"
+    elif code_status == "stale":
+        status = "stale"
+    else:
+        status = "failed"
+    if status == "ready":
+        error = None
+    print(json.dumps({
+        "remote_workspace": workspace,
+        "workspace_exists": workspace_exists,
+        "git": git,
+        "datasets": datasets,
+        "environment": env,
+        "code_status": code_status,
+        "data_status": data_status,
+        "env_status": env_status,
+        "smoke_status": "skipped",
+        "status": status,
+        "error": error,
+    }))
+
+
+main()
+"""
+
+
 def collect_ssh_snapshot(
     host_id: str,
     host_label: str,
@@ -1182,6 +1319,35 @@ def probe_ssh_research_resources(
         return {}, f"invalid resource probe JSON: {exc}"
     if not isinstance(payload, dict):
         return {}, "resource probe returned non-object JSON"
+    return payload, None
+
+
+def inspect_ssh_research_project(
+    ssh_target: str,
+    remote_workspace: str,
+    datasets: list[dict[str, Any]] | None = None,
+    expected_commit: str | None = None,
+    password: str | None = None,
+    timeout_seconds: int = 15,
+) -> tuple[dict[str, Any], str | None]:
+    probe = (
+        REMOTE_PROJECT_INSPECTION_PROBE.replace("__REMOTE_WORKSPACE_JSON__", json.dumps(remote_workspace or "~"))
+        .replace("__DATASETS_JSON__", json.dumps(datasets or []))
+        .replace("__EXPECTED_COMMIT_JSON__", json.dumps(expected_commit))
+    )
+    try:
+        result = _run_probe(ssh_target, probe, password, timeout_seconds)
+    except Exception as exc:
+        return {}, str(exc)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        return {}, detail or f"ssh exited with code {result.returncode}"
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        return {}, f"invalid project inspection JSON: {exc}"
+    if not isinstance(payload, dict):
+        return {}, "project inspection returned non-object JSON"
     return payload, None
 
 

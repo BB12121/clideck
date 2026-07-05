@@ -3460,6 +3460,7 @@
             <strong>${escapeHtml(server.label || server.id)} - ${escapeHtml(status)}</strong>
             <div class="screen-status">${escapeHtml(row.remote_workspace || server.remote_cwd || "~")}</div>
             <div class="muted">${escapeHtml(detail)}${row.last_error ? ` | ${escapeHtml(row.last_error)}` : ""}</div>
+            <button class="button compact" type="button" data-research-inspect-server="${escapeHtml(server.id)}">Inspect</button>
             <button class="button compact" type="button" data-research-prepare-server="${escapeHtml(server.id)}">Prepare</button>
           </div>
         `;
@@ -3910,6 +3911,24 @@
         const data = await parseResearchJsonResponse(response);
         state.researchProject = data.project || state.researchProject;
         state.researchReadiness = data.readiness || [];
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function inspectResearchServer(serverId) {
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/servers/${encodeURIComponent(serverId)}/inspect`), {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchProject = data.project || state.researchProject;
+        state.researchReadiness = mergeResearchReadiness(state.researchReadiness || [], data.readiness);
+        state.researchMemory = data.memory || state.researchMemory || null;
+        state.researchStatus = "Server project inspection updated.";
       } catch (error) {
         state.researchStatus = error.message;
       }
@@ -4842,6 +4861,11 @@
         const datasetDelete = event.target.closest("[data-research-delete-dataset]");
         if (datasetDelete) {
           deleteResearchDatasetPlan(datasetDelete.getAttribute("data-research-delete-dataset"));
+          return;
+        }
+        const inspectServer = event.target.closest("[data-research-inspect-server]");
+        if (inspectServer) {
+          inspectResearchServer(inspectServer.getAttribute("data-research-inspect-server"));
           return;
         }
         const prepareServer = event.target.closest("[data-research-prepare-server]");

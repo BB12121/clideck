@@ -8,11 +8,13 @@ from unittest.mock import patch
 from agent_console.config import delete_host, discover_ssh_hosts, load_hosts, save_host
 from agent_console.collectors.ssh import (
     REMOTE_PROBE,
+    REMOTE_PROJECT_INSPECTION_PROBE,
     REMOTE_SCREEN_INPUT_PROBE,
     REMOTE_START_SCREEN_PROBE,
     REMOTE_TIMELINE_PROBE,
     collect_ssh_artifacts,
     collect_ssh_snapshot,
+    inspect_ssh_research_project,
     read_ssh_screen_capture,
     read_ssh_timeline,
     send_ssh_screen_input,
@@ -412,6 +414,56 @@ class ConfigAndSshCollectorTests(unittest.TestCase):
         self.assertIn("def send_text", REMOTE_START_SCREEN_PROBE)
         self.assertIn("screen session exited before it was ready", REMOTE_START_SCREEN_PROBE)
         self.assertIn("screen session disappeared before initial prompt", REMOTE_START_SCREEN_PROBE)
+
+    def test_project_inspection_probe_is_read_only_and_reports_project_state(self):
+        self.assertIn("def safe_check_command", REMOTE_PROJECT_INSPECTION_PROBE)
+        self.assertIn('"git", "-C"', REMOTE_PROJECT_INSPECTION_PROBE)
+        self.assertIn("nvidia-smi", REMOTE_PROJECT_INSPECTION_PROBE)
+        self.assertIn('elif code_status == "stale":\n        status = "stale"', REMOTE_PROJECT_INSPECTION_PROBE)
+        self.assertNotIn("git clone", REMOTE_PROJECT_INSPECTION_PROBE)
+        self.assertNotIn("pip install", REMOTE_PROJECT_INSPECTION_PROBE)
+        self.assertNotIn("conda install", REMOTE_PROJECT_INSPECTION_PROBE)
+        self.assertNotIn("rm -rf", REMOTE_PROJECT_INSPECTION_PROBE)
+        self.assertNotIn("python -c", REMOTE_PROJECT_INSPECTION_PROBE)
+        self.assertNotIn("python3 -c", REMOTE_PROJECT_INSPECTION_PROBE)
+        self.assertNotIn('"sh", "-lc"', REMOTE_PROJECT_INSPECTION_PROBE)
+
+    def test_inspect_ssh_research_project_parses_payload(self):
+        payload = {
+            "remote_workspace": "/srv/repro",
+            "workspace_exists": True,
+            "git": {"is_repo": True, "commit": "a" * 40, "remote": "https://github.com/example/repro.git"},
+            "datasets": [{"id": "data-current-main", "label": "main", "target_path": "/data/main", "status": "ready"}],
+            "environment": {"python": "Python 3.11.8", "cuda_available": True},
+            "code_status": "ready",
+            "data_status": "ready",
+            "env_status": "ready",
+            "smoke_status": "skipped",
+            "status": "ready",
+            "error": None,
+        }
+        with patch(
+            "agent_console.collectors.ssh._run_probe",
+            return_value=SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr=""),
+        ) as run_probe:
+            result, error = inspect_ssh_research_project(
+                "user@gpu-a",
+                "/srv/repro",
+                datasets=[{"id": "data-current-main", "label": "main", "target_path": "/data/main", "check_command": "test -d /data/main"}],
+                expected_commit="a" * 40,
+                password="secret",
+                timeout_seconds=8,
+            )
+
+        self.assertIsNone(error)
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(result["datasets"][0]["status"], "ready")
+        args = run_probe.call_args.args
+        self.assertEqual(args[0], "user@gpu-a")
+        self.assertIn('"/srv/repro"', args[1])
+        self.assertIn('"data-current-main"', args[1])
+        self.assertEqual(args[2], "secret")
+        self.assertEqual(args[3], 8)
 
     def test_start_ssh_screen_session_rejects_unsafe_screen_name(self):
         result, error = start_ssh_screen_session("user@gpu-a", screen_name="bad name; rm")

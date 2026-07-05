@@ -24,6 +24,7 @@ from agent_console.collectors.local import collect_local_snapshot
 from agent_console.collectors.ssh import (
     collect_ssh_artifacts,
     collect_ssh_snapshot,
+    inspect_ssh_research_project,
     probe_ssh_research_resources,
     read_ssh_screen_capture,
     read_ssh_timeline,
@@ -48,6 +49,7 @@ from agent_console.research import (
     ResearchAction,
     ResearchProject,
     ResearchRun,
+    ServerReadiness,
     ResearchShard,
     append_research_message,
     append_project_event,
@@ -866,6 +868,16 @@ def create_app() -> FastAPI:
             refreshed_project,
             action_results=[{"action": "monitor", "status": "completed", **result}],
         )
+
+    @app.post("/api/research/projects/{project_id}/servers/{server_id}/inspect")
+    def api_inspect_research_project_server(project_id: str, server_id: str) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="research project not found")
+        research_server = _research_server_by_id(app, server_id)
+        if research_server is None or not research_server.enabled:
+            raise HTTPException(status_code=404, detail="research server not found")
+        return _inspect_research_project_server(app, project, research_server)
 
     @app.post("/api/research/projects/{project_id}/servers/{server_id}/prepare")
     def api_prepare_research_project_server(project_id: str, server_id: str, payload: dict[str, Any] = Body(default={})) -> dict:
@@ -2600,6 +2612,135 @@ def _prepare_research_project_server(
         "queued": True,
         "dispatched": False,
     }
+
+
+def _inspect_research_project_server(
+    app: FastAPI,
+    project: ResearchProject,
+    research_server,
+) -> dict[str, Any]:
+    state_path = _research_state_path(app)
+    code_snapshot = active_code_snapshot_for_project(project, state_path)
+    dataset_plans = load_dataset_plans(project.id, state_path)
+    datasets = [
+        {
+            "id": plan.id,
+            "label": plan.label,
+            "target_path": plan.target_path,
+            "check_command": plan.check_command,
+        }
+        for plan in dataset_plans
+    ]
+    inspection, error = inspect_ssh_research_project(
+        research_server.ssh,
+        research_server.remote_cwd,
+        datasets,
+        code_snapshot.commit if code_snapshot else None,
+        password=research_server.password,
+        timeout_seconds=research_server.command_timeout_seconds,
+    )
+    existing = next(
+        (
+            row
+            for row in load_server_readiness(project.id, state_path)
+            if row.server_id == research_server.id
+        ),
+        None,
+    )
+    status = "failed" if error else _readiness_value(
+        inspection,
+        "status",
+        {"unknown", "preparing", "ready", "failed", "stale"},
+        "unknown",
+    )
+    if status == "unknown" and not error and inspection:
+        status = _derive_inspection_readiness_status(inspection)
+    observed_at = now_iso()
+    remote_workspace = _inspection_remote_workspace(inspection, research_server, existing)
+    last_error = error or _payload_optional_text(inspection, "error")
+    readiness = save_server_readiness(
+        ServerReadiness(
+            project_id=project.id,
+            server_id=research_server.id,
+            remote_workspace=remote_workspace,
+            code_snapshot_id=code_snapshot.id if code_snapshot else None,
+            dataset_plan_ids=[plan.id for plan in dataset_plans],
+            status=status,
+            code_status=_readiness_value(inspection, "code_status", {"unknown", "ready", "failed", "stale"}, "failed" if error else "unknown"),
+            data_status=_readiness_value(inspection, "data_status", {"unknown", "ready", "failed", "partial"}, "failed" if error else "unknown"),
+            env_status=_readiness_value(inspection, "env_status", {"unknown", "ready", "failed"}, "failed" if error else "unknown"),
+            smoke_status=_readiness_value(inspection, "smoke_status", {"unknown", "passed", "failed", "skipped"}, "unknown"),
+            last_setup_shard_id=existing.last_setup_shard_id if existing else None,
+            last_probe_at=observed_at,
+            last_ready_at=observed_at if status == "ready" else existing.last_ready_at if existing else None,
+            last_error=last_error,
+        ),
+        state_path,
+    )
+    append_project_event(
+        ProjectEvent(
+            id=project_event_id(),
+            project_id=project.id,
+            run_id=project.active_run_id,
+            type="resource_snapshot",
+            source="inspect",
+            subject_id=research_server.id,
+            payload={
+                "server_id": research_server.id,
+                "readiness_status": readiness.status,
+                "code_status": readiness.code_status,
+                "data_status": readiness.data_status,
+                "env_status": readiness.env_status,
+                "smoke_status": readiness.smoke_status,
+                "remote_workspace": readiness.remote_workspace,
+                "code_snapshot_id": readiness.code_snapshot_id,
+                "dataset_plan_ids": readiness.dataset_plan_ids,
+                "git": inspection.get("git") if isinstance(inspection.get("git"), dict) else {},
+                "datasets": inspection.get("datasets") if isinstance(inspection.get("datasets"), list) else [],
+                "error": last_error,
+            },
+        ),
+        state_path,
+    )
+    refreshed_project = _research_project_by_id(app, project.id) or project
+    return {
+        "project": refreshed_project.to_dict(),
+        "readiness": readiness.to_dict(),
+        "inspection": inspection,
+        "error": error,
+        "memory": _project_memory_payload(app, refreshed_project)["memory"],
+    }
+
+
+def _inspection_remote_workspace(payload: dict[str, Any], research_server, existing: ServerReadiness | None) -> str:
+    for candidate in (
+        _payload_optional_text(payload, "remote_workspace"),
+        research_server.remote_cwd,
+        existing.remote_workspace if existing else None,
+    ):
+        if isinstance(candidate, str):
+            normalized = candidate.strip().replace("\\", "/")
+            if normalized.startswith("/") and "/../" not in f"{normalized}/" and not normalized.endswith("/.."):
+                return normalized.rstrip("/") or "/"
+    return "/"
+
+
+def _derive_inspection_readiness_status(payload: dict[str, Any]) -> str:
+    statuses = [
+        _readiness_value(payload, "code_status", {"unknown", "ready", "failed", "stale"}, "unknown"),
+        _readiness_value(payload, "data_status", {"unknown", "ready", "failed", "partial"}, "unknown"),
+        _readiness_value(payload, "env_status", {"unknown", "ready", "failed"}, "unknown"),
+    ]
+    smoke_status = _readiness_value(payload, "smoke_status", {"unknown", "passed", "failed", "skipped"}, "unknown")
+    if "failed" in statuses or smoke_status == "failed":
+        return "failed"
+    if "stale" in statuses:
+        return "stale"
+    if "partial" in statuses:
+        return "failed"
+    if all(status == "ready" for status in statuses) and smoke_status in {"passed", "skipped", "unknown"}:
+        return "ready"
+    return "unknown"
 
 
 def _project_active_run_or_create(app: FastAPI, project: ResearchProject, payload: dict[str, Any]) -> ResearchRun:
