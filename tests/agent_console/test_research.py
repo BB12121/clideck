@@ -9,6 +9,7 @@ from pathlib import Path
 from agent_console.config import HostConfig
 from agent_console.research import (
     CodeSnapshot,
+    DatasetPlan,
     LocalWorkspace,
     PlanPatch,
     ProjectEvent,
@@ -20,18 +21,23 @@ from agent_console.research import (
     ResearchResourceSnapshot,
     ResearchRun,
     ResearchServer,
+    ServerReadiness,
     ResearchShard,
     active_code_snapshot_for_project,
     apply_plan_patch,
     append_project_event,
     code_snapshot_id,
     create_code_snapshot,
+    dataset_plan_from_payload,
+    dataset_plan_id,
     delete_research_server,
+    delete_dataset_plan,
     generate_plan_patch_from_event,
     import_research_server_from_host,
     inspect_workspace_path,
     latest_resource_snapshots,
     load_code_snapshots,
+    load_dataset_plans,
     load_local_workspaces,
     load_or_create_research_project,
     load_plan_patches,
@@ -48,15 +54,20 @@ from agent_console.research import (
     SchedulerDecision,
     schedule_research_shards,
     save_code_snapshot,
+    save_dataset_plan,
     save_local_workspace,
     save_plan_patch,
     save_research_project,
     save_resource_snapshot,
+    save_server_readiness,
     save_research_run,
     save_research_server,
     save_research_shards,
+    create_setup_shard,
     validate_plan_patch,
     workspace_id,
+    load_server_readiness,
+    mark_readiness_stale_for_snapshot,
 )
 
 
@@ -409,6 +420,203 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(workspace_id("current"), "ws-current")
         self.assertTrue(code_snapshot_id("current").startswith("snap-current-"))
         self.assertTrue(code_snapshot_id("KV Cache Project").startswith("snap-KV-Cache-Project-"))
+
+    def test_dataset_plan_round_trip_and_project_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            project = save_research_project(ResearchProject(id="current", title="Current"), path)
+            plan = save_dataset_plan(
+                dataset_plan_from_payload(
+                    "current",
+                    {
+                        "label": "main-data",
+                        "source_type": "project_script",
+                        "target_path": "/data/datasets/main-data",
+                        "command": "bash scripts/download_data.sh /data/datasets/main-data",
+                        "check_command": "test -f /data/datasets/main-data/READY",
+                        "estimated_size_gb": 42.5,
+                        "requires_secret": True,
+                        "notes": "Server downloads this itself.",
+                    },
+                ),
+                path,
+            )
+            saved_project = save_research_project(
+                ResearchProject(
+                    id=project.id,
+                    title=project.title,
+                    dataset_plan_ids=[plan.id],
+                ),
+                path,
+            )
+            loaded_plans = load_dataset_plans("current", path)
+            loaded_projects = load_research_projects(path)
+
+        self.assertTrue(plan.id.startswith("data-current-main-data-"))
+        self.assertEqual(saved_project.dataset_plan_ids, [plan.id])
+        self.assertEqual(loaded_projects[0].dataset_plan_ids, [plan.id])
+        self.assertEqual(loaded_plans[0].label, "main-data")
+        self.assertEqual(loaded_plans[0].source_type, "project_script")
+        self.assertEqual(loaded_plans[0].target_path, "/data/datasets/main-data")
+        self.assertEqual(loaded_plans[0].estimated_size_gb, 42.5)
+        self.assertTrue(loaded_plans[0].requires_secret)
+
+    def test_dataset_plan_rejects_windows_paths_and_unsafe_command_fields(self):
+        with self.assertRaisesRegex(ValueError, "target_path must be a Linux absolute path"):
+            dataset_plan_from_payload(
+                "current",
+                {
+                    "label": "bad",
+                    "source_type": "existing_path",
+                    "target_path": r"C:\Users\bihao\data",
+                    "check_command": "test -d /data",
+                },
+            )
+
+        with self.assertRaisesRegex(ValueError, "command must not contain Windows paths"):
+            dataset_plan_from_payload(
+                "current",
+                {
+                    "label": "bad-command",
+                    "source_type": "custom_command",
+                    "target_path": "/data/datasets/main",
+                    "command": r"python C:\Users\bihao\download.py",
+                    "check_command": "test -d /data/datasets/main",
+                },
+            )
+
+        with self.assertRaisesRegex(ValueError, "command must not contain Windows paths"):
+            dataset_plan_from_payload(
+                "current",
+                {
+                    "label": "bad-forward-slash-command",
+                    "source_type": "custom_command",
+                    "target_path": "/data/datasets/main",
+                    "command": "python C:/Users/bihao/download.py",
+                    "check_command": "test -d /data/datasets/main",
+                },
+            )
+
+        with self.assertRaisesRegex(ValueError, "check_command is required"):
+            dataset_plan_from_payload(
+                "current",
+                {
+                    "label": "missing-check",
+                    "source_type": "huggingface",
+                    "target_path": "/data/hf/main",
+                    "command": "huggingface-cli download org/dataset --local-dir /data/hf/main",
+                },
+            )
+
+    def test_delete_dataset_plan_removes_project_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            plan = save_dataset_plan(
+                DatasetPlan(
+                    id=dataset_plan_id("current", "main"),
+                    project_id="current",
+                    label="main",
+                    source_type="existing_path",
+                    target_path="/data/main",
+                    check_command="test -d /data/main",
+                ),
+                path,
+            )
+            save_research_project(
+                ResearchProject(id="current", title="Current", dataset_plan_ids=[plan.id]),
+                path,
+            )
+
+            remaining = delete_dataset_plan("current", plan.id, path)
+            projects = load_research_projects(path)
+
+        self.assertEqual(remaining, [])
+        self.assertEqual(projects[0].dataset_plan_ids, [])
+
+    def test_server_readiness_round_trip_and_stale_on_snapshot_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            readiness = save_server_readiness(
+                ServerReadiness(
+                    project_id="current",
+                    server_id="gpu-a",
+                    remote_workspace="/srv/research/current",
+                    code_snapshot_id="snap-current-1",
+                    dataset_plan_ids=["data-current-main"],
+                    status="ready",
+                    code_status="ready",
+                    data_status="ready",
+                    env_status="ready",
+                    smoke_status="passed",
+                    last_setup_shard_id="setup-gpu-a",
+                ),
+                path,
+            )
+
+            stale = mark_readiness_stale_for_snapshot("current", "snap-current-2", path)
+            loaded = load_server_readiness("current", path)
+
+        self.assertEqual(readiness.status, "ready")
+        self.assertEqual(stale[0].status, "stale")
+        self.assertEqual(stale[0].code_status, "stale")
+        self.assertIn("code snapshot changed", stale[0].last_error or "")
+        self.assertEqual(loaded[0].status, "stale")
+
+    def test_create_setup_shard_uses_remote_workspace_and_dataset_plans_without_windows_paths(self):
+        run = ResearchRun(id="rt-current", title="Current", objective="Reproduce and extend a paper.")
+        server = ResearchServer(
+            id="gpu-a",
+            label="GPU A",
+            ssh="alice@gpu-a",
+            remote_cwd="/home/alice/research/current",
+            env_setup="conda activate aris",
+            permission_ceiling="ask_before_dispatch",
+        )
+        snapshot = CodeSnapshot(
+            id="snap-current-1",
+            project_id="current",
+            workspace_id="ws-current",
+            git_remote="https://github.com/example/repro.git",
+            branch="main",
+            commit="a" * 40,
+            dirty_patch_path="projects/current/patches/snap-current-1.patch",
+            dirty_patch_sha256="f" * 64,
+            sync_policy="git_plus_patch",
+        )
+        dataset = DatasetPlan(
+            id="data-current-main",
+            project_id="current",
+            label="main-data",
+            source_type="project_script",
+            target_path="/data/datasets/main",
+            command="bash scripts/download_data.sh /data/datasets/main",
+            check_command="test -f /data/datasets/main/READY",
+        )
+
+        shard, readiness = create_setup_shard(
+            project_id="current",
+            run=run,
+            server=server,
+            code_snapshot=snapshot,
+            dataset_plans=[dataset],
+            local_workspace_root=r"C:\Users\bihao\Desktop\my-repro",
+        )
+
+        self.assertEqual(shard.phase, "setup")
+        self.assertEqual(shard.server_id, "gpu-a")
+        self.assertEqual(shard.remote_cwd, "/home/alice/research/current")
+        self.assertEqual(shard.expected_artifacts, ["SETUP_REPORT.md", "DATA_REPORT.md", "ENV_REPORT.md", "SMOKE_TEST_REPORT.md", "setup/status.json"])
+        self.assertIn("Remote workspace: /home/alice/research/current", shard.prompt)
+        self.assertIn("https://github.com/example/repro.git", shard.prompt)
+        self.assertIn("commit: " + "a" * 40, shard.prompt)
+        self.assertIn("main-data", shard.prompt)
+        self.assertIn("/data/datasets/main", shard.prompt)
+        self.assertIn("setup/status.json", shard.prompt)
+        self.assertIn("Do not use any Windows path", shard.prompt)
+        self.assertNotIn(r"C:\Users\bihao", shard.prompt)
+        self.assertEqual(readiness.status, "preparing")
+        self.assertEqual(readiness.code_snapshot_id, "snap-current-1")
+        self.assertEqual(readiness.dataset_plan_ids, ["data-current-main"])
 
     def test_resource_snapshot_round_trip_and_latest_filter(self):
         with tempfile.TemporaryDirectory() as tmp:

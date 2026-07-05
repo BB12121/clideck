@@ -55,13 +55,17 @@ from agent_console.research import (
     apply_plan_patch,
     build_research_plan_preview,
     create_code_snapshot,
+    create_setup_shard,
+    dataset_plan_from_payload,
     delete_research_server,
+    delete_dataset_plan,
     effective_permission,
     generate_research_summary,
     generate_plan_patch_from_event,
     import_research_server_from_host,
     inspect_workspace_path,
     load_code_snapshots,
+    load_dataset_plans,
     load_local_workspaces,
     load_or_create_research_project,
     load_project_events,
@@ -72,6 +76,8 @@ from agent_console.research import (
     load_research_runs,
     load_research_servers,
     load_research_shards,
+    load_server_readiness,
+    mark_readiness_stale_for_snapshot,
     project_event_id,
     render_shard_prompt,
     resource_snapshot_from_probe_payload,
@@ -82,13 +88,17 @@ from agent_console.research import (
     research_server_to_host_config,
     save_resource_snapshot,
     save_code_snapshot,
+    save_dataset_plan,
     save_local_workspace,
     save_plan_patch,
     save_research_project,
     save_research_run,
     save_research_server,
     save_research_shards,
+    save_server_readiness,
     schedule_research_shards,
+    slugify,
+    now_iso,
     workspace_id,
     write_collected_artifacts,
 )
@@ -812,6 +822,102 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return _project_workspace_payload(app, saved_project)
 
+    @app.get("/api/research/projects/{project_id}/datasets")
+    def api_research_project_datasets(project_id: str) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            project = load_or_create_research_project(
+                project_id,
+                "Current workspace research",
+                None,
+                _research_state_path(app),
+            )
+        return _project_dataset_payload(app, project)
+
+    @app.post("/api/research/projects/{project_id}/datasets")
+    def api_save_research_project_dataset(project_id: str, payload: dict[str, Any] = Body(...)) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            project = load_or_create_research_project(
+                project_id,
+                _payload_optional_text(payload, "title") or "Current workspace research",
+                None,
+                _research_state_path(app),
+            )
+        existing = None
+        requested_id = _payload_optional_text(payload, "id")
+        if requested_id:
+            existing = next(
+                (plan for plan in load_dataset_plans(project.id, _research_state_path(app)) if plan.id == requested_id),
+                None,
+            )
+        try:
+            plan = save_dataset_plan(dataset_plan_from_payload(project.id, payload, existing), _research_state_path(app))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        ids = [item for item in project.dataset_plan_ids if item != plan.id]
+        ids.append(plan.id)
+        saved_project = save_research_project(replace(project, dataset_plan_ids=ids), _research_state_path(app))
+        return {**_project_dataset_payload(app, saved_project), "dataset_plan": plan.to_dict()}
+
+    @app.delete("/api/research/projects/{project_id}/datasets/{dataset_id}")
+    def api_delete_research_project_dataset(project_id: str, dataset_id: str) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="research project not found")
+        delete_dataset_plan(project.id, dataset_id, _research_state_path(app))
+        updated = _research_project_by_id(app, project.id) or project
+        return _project_dataset_payload(app, updated)
+
+    @app.get("/api/research/projects/{project_id}/readiness")
+    def api_research_project_readiness(project_id: str) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            project = load_or_create_research_project(
+                project_id,
+                "Current workspace research",
+                None,
+                _research_state_path(app),
+            )
+        return _project_readiness_payload(app, project)
+
+    @app.post("/api/research/projects/{project_id}/servers/{server_id}/prepare")
+    def api_prepare_research_project_server(project_id: str, server_id: str, payload: dict[str, Any] = Body(default={})) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="research project not found")
+        research_server = _research_server_by_id(app, server_id)
+        if research_server is None or not research_server.enabled:
+            raise HTTPException(status_code=404, detail="research server not found")
+        try:
+            result = _prepare_research_project_server(app, project, research_server, payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return result
+
+    @app.post("/api/research/projects/{project_id}/prepare")
+    def api_prepare_research_project(project_id: str, payload: dict[str, Any] = Body(default={})) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="research project not found")
+        requested_ids = payload.get("server_ids")
+        selected_ids = set(item for item in requested_ids if isinstance(item, str) and item.strip()) if isinstance(requested_ids, list) else None
+        servers = [
+            research_server
+            for research_server in load_research_servers(_research_servers_path(app))
+            if research_server.enabled and (selected_ids is None or research_server.id in selected_ids)
+        ]
+        if selected_ids and len(servers) != len(selected_ids):
+            raise HTTPException(status_code=404, detail="one or more research servers were not found")
+        results = []
+        try:
+            for research_server in servers:
+                results.append(_prepare_research_project_server(app, project, research_server, payload))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        refreshed_project = _research_project_by_id(app, project.id) or project
+        return {**_project_readiness_payload(app, refreshed_project), "results": results}
+
     @app.post("/api/research/projects/chat")
     def api_research_project_chat(payload: dict[str, Any] = Body(...)) -> dict:
         project_id = _payload_optional_text(payload, "project_id") or "current"
@@ -884,6 +990,8 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         workspace = _local_workspace_for_project(app, saved_project)
         active_snapshot = active_code_snapshot_for_project(saved_project, _research_state_path(app))
+        dataset_plans = load_dataset_plans(saved_project.id, _research_state_path(app))
+        readiness = load_server_readiness(saved_project.id, _research_state_path(app))
         return {
             "project": saved_project.to_dict(),
             "run": saved_run.to_dict(),
@@ -900,6 +1008,8 @@ def create_app() -> FastAPI:
             "code_snapshots": [
                 snapshot.to_dict() for snapshot in load_code_snapshots(saved_project.id, _research_state_path(app))
             ],
+            "dataset_plans": [plan.to_dict() for plan in dataset_plans],
+            "readiness": [row.to_dict() for row in readiness],
         }
 
     @app.post("/api/research/runs/{run_id}/plan")
@@ -1001,6 +1111,7 @@ def create_app() -> FastAPI:
             last_error=error,
         )
         _replace_research_shard(run.id, shards, updated, app)
+        readiness_updates = _update_readiness_from_setup_collection(app, run, updated, files)
         for project in _research_projects_for_run(app, run.id):
             append_project_event(
                 ProjectEvent(
@@ -1019,7 +1130,13 @@ def create_app() -> FastAPI:
                 ),
                 _research_state_path(app),
             )
-        return {"run": run.to_dict(), "shard": updated.to_dict(), "manifest": manifest, "error": error}
+        return {
+            "run": run.to_dict(),
+            "shard": updated.to_dict(),
+            "manifest": manifest,
+            "error": error,
+            "readiness": [row.to_dict() for row in readiness_updates],
+        }
 
     @app.post("/api/research/runs/{run_id}/summarize")
     def api_research_summarize(run_id: str) -> dict:
@@ -1785,6 +1902,144 @@ def _project_workspace_payload(app: FastAPI, project: ResearchProject) -> dict[s
             snapshot.to_dict() for snapshot in load_code_snapshots(project.id, _research_state_path(app))
         ],
     }
+
+
+def _project_dataset_payload(app: FastAPI, project: ResearchProject) -> dict[str, Any]:
+    plans = load_dataset_plans(project.id, _research_state_path(app))
+    return {
+        "project": project.to_dict(),
+        "dataset_plans": [plan.to_dict() for plan in plans],
+    }
+
+
+def _project_readiness_payload(app: FastAPI, project: ResearchProject) -> dict[str, Any]:
+    return {
+        "project": project.to_dict(),
+        "readiness": [
+            row.to_dict() for row in load_server_readiness(project.id, _research_state_path(app))
+        ],
+    }
+
+
+def _prepare_research_project_server(
+    app: FastAPI,
+    project: ResearchProject,
+    research_server,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    run = _project_active_run_or_create(app, project, payload)
+    code_snapshot = active_code_snapshot_for_project(project, _research_state_path(app))
+    if code_snapshot is None:
+        raise ValueError("research project has no active code snapshot")
+    mark_readiness_stale_for_snapshot(project.id, code_snapshot.id, _research_state_path(app))
+    plans = load_dataset_plans(project.id, _research_state_path(app))
+    workspace = _local_workspace_for_project(app, project)
+    shard, readiness = create_setup_shard(
+        project_id=project.id,
+        run=run,
+        server=research_server,
+        code_snapshot=code_snapshot,
+        dataset_plans=plans,
+        local_workspace_root=workspace.local_root if workspace else None,
+    )
+    existing = [candidate for candidate in load_research_shards(run.id, _research_state_path(app)) if candidate.id != shard.id]
+    saved_shards = save_research_shards(run.id, [*existing, shard], _research_state_path(app))
+    saved_readiness = save_server_readiness(readiness, _research_state_path(app))
+    append_project_event(
+        ProjectEvent(
+            id=project_event_id(),
+            project_id=project.id,
+            run_id=run.id,
+            type="shard_started",
+            source="prepare",
+            subject_id=shard.id,
+            payload={
+                "server_id": research_server.id,
+                "phase": "setup",
+                "dispatched": False,
+                "code_snapshot_id": code_snapshot.id,
+                "dataset_plan_ids": [plan.id for plan in plans],
+            },
+        ),
+        _research_state_path(app),
+    )
+    return {
+        "run": run.to_dict(),
+        "shard": next(row for row in saved_shards if row.id == shard.id).to_dict(),
+        "readiness": saved_readiness.to_dict(),
+        "queued": True,
+        "dispatched": False,
+    }
+
+
+def _project_active_run_or_create(app: FastAPI, project: ResearchProject, payload: dict[str, Any]) -> ResearchRun:
+    if project.active_run_id:
+        return _research_run_or_404(app, project.active_run_id)
+    title = _payload_optional_text(payload, "title") or project.title or "Current workspace research"
+    objective = _payload_optional_text(payload, "objective") or project.intent.direction or title
+    run = save_research_run(
+        ResearchRun(
+            id=_payload_optional_text(payload, "run_id") or f"rt-{slugify(project.id, 'project')}",
+            title=title,
+            objective=objective,
+            permission_profile=_payload_optional_text(payload, "permission_profile") or "ask_before_dispatch",
+        ),
+        _research_state_path(app),
+    )
+    save_research_project(replace(project, active_run_id=run.id), _research_state_path(app))
+    return run
+
+
+def _update_readiness_from_setup_collection(
+    app: FastAPI,
+    run: ResearchRun,
+    shard: ResearchShard,
+    files: list[dict[str, Any]],
+) -> list:
+    if shard.phase != "setup" or not shard.server_id:
+        return []
+    status_file = next((item for item in files if item.get("path") == "setup/status.json"), None)
+    if status_file is None:
+        return []
+    try:
+        status_payload = json.loads(str(status_file.get("content") or "{}"))
+    except json.JSONDecodeError:
+        status_payload = {"status": "failed", "error": "setup/status.json is not valid JSON"}
+    updates = []
+    for project in _research_projects_for_run(app, run.id):
+        matching = next(
+            (
+                row
+                for row in load_server_readiness(project.id, _research_state_path(app))
+                if row.server_id == shard.server_id and row.last_setup_shard_id == shard.id
+            ),
+            None,
+        )
+        if matching is None:
+            continue
+        status = str(status_payload.get("status") or "failed")
+        if status not in {"ready", "failed"}:
+            status = "failed"
+        updated = save_server_readiness(
+            replace(
+                matching,
+                status=status,
+                code_status=_readiness_value(status_payload, "code_status", {"unknown", "ready", "failed", "stale"}, "unknown"),
+                data_status=_readiness_value(status_payload, "data_status", {"unknown", "ready", "failed", "partial"}, "unknown"),
+                env_status=_readiness_value(status_payload, "env_status", {"unknown", "ready", "failed"}, "unknown"),
+                smoke_status=_readiness_value(status_payload, "smoke_status", {"unknown", "passed", "failed", "skipped"}, "unknown"),
+                last_ready_at=now_iso() if status == "ready" else matching.last_ready_at,
+                last_error=_payload_optional_text(status_payload, "error"),
+            ),
+            _research_state_path(app),
+        )
+        updates.append(updated)
+    return updates
+
+
+def _readiness_value(payload: dict[str, Any], key: str, choices: set[str], default: str) -> str:
+    value = payload.get(key)
+    return value if isinstance(value, str) and value in choices else default
 
 
 def _research_shard_or_404(shards: list[ResearchShard], shard_id: str) -> ResearchShard:

@@ -72,6 +72,29 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("function inspectResearchWorkspace", html)
         self.assertIn("function createResearchCodeSnapshot", html)
 
+    def test_research_dataset_and_readiness_ui_markers_exist(self):
+        html = STATIC_HTML.read_text(encoding="utf-8")
+
+        self.assertIn('id="research-dataset-panel"', html)
+        self.assertIn('id="research-dataset-list"', html)
+        self.assertIn('id="research-dataset-label"', html)
+        self.assertIn('id="research-dataset-source-type"', html)
+        self.assertIn('id="research-dataset-target-path"', html)
+        self.assertIn('id="research-dataset-command"', html)
+        self.assertIn('id="research-dataset-check-command"', html)
+        self.assertIn('id="research-readiness-panel"', html)
+        self.assertIn('id="research-readiness-list"', html)
+        self.assertIn("data-research-save-dataset", html)
+        self.assertIn("data-research-delete-dataset", html)
+        self.assertIn("data-research-prepare-server", html)
+        self.assertIn("data-research-prepare-all", html)
+        self.assertIn("function renderResearchDatasets", html)
+        self.assertIn("function renderResearchReadiness", html)
+        self.assertIn("function saveResearchDatasetPlan", html)
+        self.assertIn("function deleteResearchDatasetPlan", html)
+        self.assertIn("function loadResearchReadiness", html)
+        self.assertIn("function prepareResearchServer", html)
+
     def test_research_probe_events_are_preserved_and_dispatch_separator_is_plain_ascii(self):
         html = STATIC_HTML.read_text(encoding="utf-8")
 

@@ -998,6 +998,255 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(chat.json()["code_snapshot"]["id"], snapshot.json()["code_snapshot"]["id"])
         self.assertEqual(chat.json()["code_snapshot"]["git_remote"], "https://github.com/example/my-repro.git")
 
+    def test_research_dataset_plan_endpoints_crud_and_chat_context(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+
+            created = client.post(
+                "/api/research/projects/current/datasets",
+                json={
+                    "label": "main-data",
+                    "source_type": "project_script",
+                    "target_path": "/data/datasets/main-data",
+                    "command": "bash scripts/download_data.sh /data/datasets/main-data",
+                    "check_command": "test -f /data/datasets/main-data/READY",
+                    "estimated_size_gb": 12.5,
+                    "requires_secret": True,
+                    "notes": "Server-side download.",
+                },
+            )
+            listed = client.get("/api/research/projects/current/datasets")
+            chat = client.post(
+                "/api/research/projects/chat",
+                json={"project_id": "current", "message": "Use the prepared dataset plan in the next smoke experiment."},
+            )
+            plan_id = created.json()["dataset_plan"]["id"]
+            deleted = client.delete(f"/api/research/projects/current/datasets/{plan_id}")
+
+        self.assertEqual(created.status_code, 200)
+        self.assertEqual(created.json()["dataset_plan"]["label"], "main-data")
+        self.assertEqual(created.json()["project"]["dataset_plan_ids"], [plan_id])
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(listed.json()["dataset_plans"][0]["target_path"], "/data/datasets/main-data")
+        self.assertEqual(chat.status_code, 200)
+        self.assertEqual(chat.json()["dataset_plans"][0]["id"], plan_id)
+        self.assertEqual(deleted.status_code, 200)
+        self.assertEqual(deleted.json()["project"]["dataset_plan_ids"], [])
+        self.assertEqual(deleted.json()["dataset_plans"], [])
+
+    def test_research_dataset_plan_endpoint_rejects_windows_path(self):
+        from agent_console import server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            client = TestClient(app)
+
+            response = client.post(
+                "/api/research/projects/current/datasets",
+                json={
+                    "label": "bad",
+                    "source_type": "existing_path",
+                    "target_path": r"C:\Users\bihao\data",
+                    "check_command": "test -d /data",
+                },
+            )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Linux absolute path", response.json()["detail"])
+
+    def test_research_prepare_endpoint_creates_setup_shard_and_readiness_without_dispatch(self):
+        from agent_console import server
+        from agent_console.research import CodeSnapshot, LocalWorkspace, ResearchProject
+        from agent_console.research import save_code_snapshot, save_local_workspace, save_research_project
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            save_research_project(
+                ResearchProject(
+                    id="current",
+                    title="Current",
+                    active_run_id="rt-current",
+                    local_workspace_id="ws-current",
+                    active_code_snapshot_id="snap-current-1",
+                ),
+                state_path,
+            )
+            save_local_workspace(
+                LocalWorkspace(id="ws-current", project_id="current", local_root=r"C:\Users\bihao\Desktop\my-repro"),
+                state_path,
+            )
+            save_code_snapshot(
+                CodeSnapshot(
+                    id="snap-current-1",
+                    project_id="current",
+                    workspace_id="ws-current",
+                    git_remote="https://github.com/example/repro.git",
+                    branch="main",
+                    commit="a" * 40,
+                    sync_policy="git_only",
+                ),
+                state_path,
+            )
+            client = TestClient(app)
+            client.post("/api/research/runs", json={"id": "rt-current", "title": "Current", "objective": "Reproduce"})
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/home/alice/repro"},
+            )
+            dataset = client.post(
+                "/api/research/projects/current/datasets",
+                json={
+                    "label": "main-data",
+                    "source_type": "existing_path",
+                    "target_path": "/data/main",
+                    "check_command": "test -d /data/main",
+                },
+            )
+            with patch.object(server, "start_ssh_screen_session") as start:
+                prepared = client.post("/api/research/projects/current/servers/gpu-a/prepare", json={})
+            readiness = client.get("/api/research/projects/current/readiness")
+
+        self.assertEqual(dataset.status_code, 200)
+        self.assertEqual(prepared.status_code, 200)
+        self.assertEqual(prepared.json()["shard"]["phase"], "setup")
+        self.assertEqual(prepared.json()["shard"]["server_id"], "gpu-a")
+        self.assertIn("setup/status.json", prepared.json()["shard"]["prompt"])
+        self.assertNotIn(r"C:\Users\bihao", prepared.json()["shard"]["prompt"])
+        self.assertEqual(prepared.json()["readiness"]["status"], "preparing")
+        self.assertEqual(readiness.status_code, 200)
+        self.assertEqual(readiness.json()["readiness"][0]["server_id"], "gpu-a")
+        start.assert_not_called()
+
+    def test_research_prepare_all_endpoint_creates_setup_for_enabled_servers(self):
+        from agent_console import server
+        from agent_console.research import CodeSnapshot, ResearchProject
+        from agent_console.research import save_code_snapshot, save_research_project
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            save_research_project(
+                ResearchProject(id="current", title="Current", active_run_id="rt-current", active_code_snapshot_id="snap-current-1"),
+                state_path,
+            )
+            save_code_snapshot(
+                CodeSnapshot(
+                    id="snap-current-1",
+                    project_id="current",
+                    workspace_id="ws-current",
+                    git_remote="https://github.com/example/repro.git",
+                    commit="a" * 40,
+                ),
+                state_path,
+            )
+            client = TestClient(app)
+            client.post("/api/research/runs", json={"id": "rt-current", "title": "Current", "objective": "Reproduce"})
+            client.post("/api/research/servers", json={"id": "gpu-a", "label": "GPU A", "ssh": "a", "remote_cwd": "/srv/a"})
+            client.post("/api/research/servers", json={"id": "gpu-b", "label": "GPU B", "ssh": "b", "remote_cwd": "/srv/b"})
+
+            prepared = client.post("/api/research/projects/current/prepare", json={})
+
+        self.assertEqual(prepared.status_code, 200)
+        self.assertEqual(len(prepared.json()["results"]), 2)
+        self.assertEqual({row["readiness"]["server_id"] for row in prepared.json()["results"]}, {"gpu-a", "gpu-b"})
+
+    def test_research_collect_setup_status_updates_readiness(self):
+        from agent_console import server
+        from agent_console.research import CodeSnapshot, ResearchProject, ResearchShard, ServerReadiness
+        from agent_console.research import save_code_snapshot, save_research_project, save_research_shards, save_server_readiness
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            save_research_project(
+                ResearchProject(id="current", title="Current", active_run_id="rt-current", active_code_snapshot_id="snap-current-1"),
+                state_path,
+            )
+            save_code_snapshot(
+                CodeSnapshot(
+                    id="snap-current-1",
+                    project_id="current",
+                    workspace_id="ws-current",
+                    git_remote="https://github.com/example/repro.git",
+                    commit="a" * 40,
+                ),
+                state_path,
+            )
+            save_research_shards(
+                "rt-current",
+                [
+                    ResearchShard(
+                        id="setup-current-gpu-a",
+                        run_id="rt-current",
+                        title="Prepare",
+                        phase="setup",
+                        server_id="gpu-a",
+                        remote_cwd="/srv/repro",
+                        expected_artifacts=["setup/status.json"],
+                    )
+                ],
+                state_path,
+            )
+            save_server_readiness(
+                ServerReadiness(
+                    project_id="current",
+                    server_id="gpu-a",
+                    remote_workspace="/srv/repro",
+                    code_snapshot_id="snap-current-1",
+                    status="preparing",
+                    last_setup_shard_id="setup-current-gpu-a",
+                ),
+                state_path,
+            )
+            client = TestClient(app)
+            client.post("/api/research/runs", json={"id": "rt-current", "title": "Current", "objective": "Reproduce"})
+            client.post("/api/research/servers", json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/srv/repro"})
+            with patch.object(
+                server,
+                "collect_ssh_artifacts",
+                return_value=(
+                    [
+                        {
+                            "path": "setup/status.json",
+                            "size": 94,
+                            "content": json.dumps(
+                                {
+                                    "status": "ready",
+                                    "code_status": "ready",
+                                    "data_status": "ready",
+                                    "env_status": "ready",
+                                    "smoke_status": "passed",
+                                }
+                            ),
+                        }
+                    ],
+                    [],
+                    None,
+                ),
+            ):
+                collected = client.post("/api/research/runs/rt-current/shards/setup-current-gpu-a/collect")
+            readiness = client.get("/api/research/projects/current/readiness")
+
+        self.assertEqual(collected.status_code, 200)
+        self.assertEqual(readiness.json()["readiness"][0]["status"], "ready")
+        self.assertEqual(readiness.json()["readiness"][0]["smoke_status"], "passed")
+
     def test_research_code_snapshot_endpoint_uses_default_patches_dir_when_runs_dir_unset(self):
         import subprocess
         from agent_console import server

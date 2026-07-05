@@ -1593,6 +1593,36 @@
             </div>
             <div id="research-workspace-summary" class="stack"></div>
           </section>
+          <section class="research-pane" id="research-dataset-panel">
+            <h3>Dataset Plans</h3>
+            <div id="research-dataset-list" class="stack"></div>
+            <div class="form-grid">
+              <input class="field" id="research-dataset-label" placeholder="dataset label">
+              <select class="field" id="research-dataset-source-type">
+                <option value="existing_path" selected>existing_path</option>
+                <option value="project_script">project_script</option>
+                <option value="dvc">dvc</option>
+                <option value="huggingface">huggingface</option>
+                <option value="custom_command">custom_command</option>
+              </select>
+              <input class="field" id="research-dataset-target-path" placeholder="/data/datasets/main">
+              <input class="field" id="research-dataset-command" placeholder="download or materialize command">
+              <input class="field" id="research-dataset-check-command" placeholder="check command">
+              <input class="field" id="research-dataset-size" type="number" min="0" step="0.1" placeholder="GB">
+            </div>
+            <div class="button-row">
+              <label class="notify-toggle"><input id="research-dataset-requires-secret" type="checkbox"> requires secret</label>
+              <button class="button compact" type="button" data-research-save-dataset>Save Dataset</button>
+            </div>
+            <textarea class="field" id="research-dataset-notes" placeholder="dataset notes"></textarea>
+          </section>
+          <section class="research-pane" id="research-readiness-panel">
+            <h3>Server Readiness</h3>
+            <div class="button-row">
+              <button class="button compact" type="button" data-research-prepare-all>Prepare All</button>
+            </div>
+            <div id="research-readiness-list" class="stack"></div>
+          </section>
           <section class="research-pane">
             <h3>Research Servers</h3>
             <div id="research-server-list" class="stack"></div>
@@ -1773,6 +1803,8 @@
       researchWorkspace: null,
       researchCodeSnapshot: null,
       researchCodeSnapshots: [],
+      researchDatasetPlans: [],
+      researchReadiness: [],
       researchServerForm: {
         id: "",
         label: "",
@@ -1847,6 +1879,16 @@
       researchWorkspaceRoot: document.getElementById("research-workspace-root"),
       researchSnapshotPolicy: document.getElementById("research-snapshot-policy"),
       researchWorkspaceSummary: document.getElementById("research-workspace-summary"),
+      researchDatasetList: document.getElementById("research-dataset-list"),
+      researchDatasetLabel: document.getElementById("research-dataset-label"),
+      researchDatasetSourceType: document.getElementById("research-dataset-source-type"),
+      researchDatasetTargetPath: document.getElementById("research-dataset-target-path"),
+      researchDatasetCommand: document.getElementById("research-dataset-command"),
+      researchDatasetCheckCommand: document.getElementById("research-dataset-check-command"),
+      researchDatasetSize: document.getElementById("research-dataset-size"),
+      researchDatasetRequiresSecret: document.getElementById("research-dataset-requires-secret"),
+      researchDatasetNotes: document.getElementById("research-dataset-notes"),
+      researchReadinessList: document.getElementById("research-readiness-list"),
       researchServerList: document.getElementById("research-server-list"),
       researchRunChat: document.getElementById("research-run-chat"),
       researchPlanPreview: document.getElementById("research-plan-preview"),
@@ -3315,6 +3357,8 @@
       renderResearchProjectHeader();
       renderResearchServers();
       renderResearchWorkspace();
+      renderResearchDatasets();
+      renderResearchReadiness();
       renderResearchRunChat();
       renderResearchIntent();
       renderResearchPlanChanges();
@@ -3344,6 +3388,52 @@
           <div class="screen-status">Active snapshot: ${escapeHtml(snapshot.id || "none")} ${snapshot.sync_policy ? `| ${escapeHtml(snapshot.sync_policy)}` : ""}</div>
         </div>
       `;
+    }
+
+    function renderResearchDatasets() {
+      if (!els.researchDatasetList) return;
+      const plans = state.researchDatasetPlans || [];
+      if (!plans.length) {
+        els.researchDatasetList.innerHTML = `<div class="muted">No dataset plans saved.</div>`;
+        return;
+      }
+      els.researchDatasetList.innerHTML = plans.map((plan) => `
+        <div class="research-card">
+          <strong>${escapeHtml(plan.label || plan.id)}</strong>
+          <div class="screen-status">${escapeHtml(plan.source_type || "")} | ${escapeHtml(plan.target_path || "")}</div>
+          <div class="muted">${escapeHtml(plan.check_command || "")}</div>
+          ${plan.requires_secret ? `<div class="screen-status">server-side credentials required</div>` : ""}
+          <button class="button compact" type="button" data-research-delete-dataset="${escapeHtml(plan.id)}">Delete</button>
+        </div>
+      `).join("");
+    }
+
+    function renderResearchReadiness() {
+      if (!els.researchReadinessList) return;
+      const readinessByServer = new Map((state.researchReadiness || []).map((row) => [row.server_id, row]));
+      const servers = state.researchServers || [];
+      if (!servers.length) {
+        els.researchReadinessList.innerHTML = `<div class="muted">Save research servers before preparing them.</div>`;
+        return;
+      }
+      els.researchReadinessList.innerHTML = servers.map((server) => {
+        const row = readinessByServer.get(server.id) || {};
+        const status = row.status || "unknown";
+        const detail = [
+          `code ${row.code_status || "unknown"}`,
+          `data ${row.data_status || "unknown"}`,
+          `env ${row.env_status || "unknown"}`,
+          `smoke ${row.smoke_status || "unknown"}`,
+        ].join(" | ");
+        return `
+          <div class="research-card">
+            <strong>${escapeHtml(server.label || server.id)} - ${escapeHtml(status)}</strong>
+            <div class="screen-status">${escapeHtml(row.remote_workspace || server.remote_cwd || "~")}</div>
+            <div class="muted">${escapeHtml(detail)}${row.last_error ? ` | ${escapeHtml(row.last_error)}` : ""}</div>
+            <button class="button compact" type="button" data-research-prepare-server="${escapeHtml(server.id)}">Prepare</button>
+          </div>
+        `;
+      }).join("");
     }
 
     function renderResearchServers() {
@@ -3595,6 +3685,8 @@
         state.researchWorkspace = data.workspace || state.researchWorkspace || null;
         state.researchCodeSnapshot = data.code_snapshot || state.researchCodeSnapshot || null;
         state.researchCodeSnapshots = data.code_snapshots || state.researchCodeSnapshots || [];
+        state.researchDatasetPlans = data.dataset_plans || state.researchDatasetPlans || [];
+        state.researchReadiness = data.readiness || state.researchReadiness || [];
         state.researchProjectMessage = "";
         state.researchStatus = "Project plan updated.";
       } catch (error) {
@@ -3617,6 +3709,137 @@
         state.researchStatus = error.message;
       }
       renderResearchTerminal();
+    }
+
+    async function loadResearchDatasets() {
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/datasets`), {
+          headers: { "Accept": "application/json" },
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchProject = data.project || state.researchProject;
+        state.researchDatasetPlans = data.dataset_plans || [];
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function saveResearchDatasetPlan() {
+      const payload = {
+        label: els.researchDatasetLabel ? els.researchDatasetLabel.value.trim() : "",
+        source_type: els.researchDatasetSourceType ? els.researchDatasetSourceType.value : "existing_path",
+        target_path: els.researchDatasetTargetPath ? els.researchDatasetTargetPath.value.trim() : "",
+        command: els.researchDatasetCommand ? els.researchDatasetCommand.value.trim() : "",
+        check_command: els.researchDatasetCheckCommand ? els.researchDatasetCheckCommand.value.trim() : "",
+        estimated_size_gb: els.researchDatasetSize && els.researchDatasetSize.value ? Number(els.researchDatasetSize.value) : null,
+        requires_secret: els.researchDatasetRequiresSecret ? els.researchDatasetRequiresSecret.checked : false,
+        notes: els.researchDatasetNotes ? els.researchDatasetNotes.value.trim() : "",
+      };
+      if (!payload.label || !payload.target_path || !payload.check_command) {
+        state.researchStatus = "Dataset label, target path, and check command are required.";
+        renderResearchTerminal();
+        return;
+      }
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/datasets`), {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchProject = data.project || state.researchProject;
+        state.researchDatasetPlans = data.dataset_plans || [];
+        state.researchStatus = "Dataset plan saved.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function deleteResearchDatasetPlan(datasetId) {
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/datasets/${encodeURIComponent(datasetId)}`), {
+          method: "DELETE",
+          headers: { "Accept": "application/json" },
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchProject = data.project || state.researchProject;
+        state.researchDatasetPlans = data.dataset_plans || [];
+        state.researchStatus = "Dataset plan deleted.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function loadResearchReadiness() {
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/readiness`), {
+          headers: { "Accept": "application/json" },
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchProject = data.project || state.researchProject;
+        state.researchReadiness = data.readiness || [];
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function prepareResearchServer(serverId) {
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/servers/${encodeURIComponent(serverId)}/prepare`), {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchActiveRunId = data.run && data.run.id ? data.run.id : state.researchActiveRunId;
+        state.researchActiveRun = data.run || state.researchActiveRun;
+        state.researchShards = mergeResearchShard(state.researchShards || [], data.shard);
+        state.researchReadiness = mergeResearchReadiness(state.researchReadiness || [], data.readiness);
+        state.researchStatus = "Setup shard prepared.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function prepareAllResearchServers() {
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/prepare`), {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        const data = await parseResearchJsonResponse(response);
+        (data.results || []).forEach((result) => {
+          state.researchActiveRunId = result.run && result.run.id ? result.run.id : state.researchActiveRunId;
+          state.researchActiveRun = result.run || state.researchActiveRun;
+          state.researchShards = mergeResearchShard(state.researchShards || [], result.shard);
+          state.researchReadiness = mergeResearchReadiness(state.researchReadiness || [], result.readiness);
+        });
+        state.researchReadiness = data.readiness || state.researchReadiness || [];
+        state.researchStatus = "Setup shards prepared.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    function mergeResearchShard(shards, shard) {
+      if (!shard || !shard.id) return shards;
+      const next = (shards || []).filter((row) => row.id !== shard.id);
+      next.push(shard);
+      return next;
+    }
+
+    function mergeResearchReadiness(rows, readiness) {
+      if (!readiness || !readiness.server_id) return rows;
+      const next = (rows || []).filter((row) => row.server_id !== readiness.server_id);
+      next.push(readiness);
+      return next;
     }
 
     async function saveResearchWorkspace() {
@@ -4384,6 +4607,8 @@
         state.addOpen = false;
         await loadResearchState();
         await loadResearchWorkspace();
+        await loadResearchDatasets();
+        await loadResearchReadiness();
         render();
       });
     }
@@ -4412,6 +4637,24 @@
         }
         if (event.target.closest("[data-research-create-snapshot]")) {
           createResearchCodeSnapshot();
+        }
+        if (event.target.closest("[data-research-save-dataset]")) {
+          saveResearchDatasetPlan();
+          return;
+        }
+        const datasetDelete = event.target.closest("[data-research-delete-dataset]");
+        if (datasetDelete) {
+          deleteResearchDatasetPlan(datasetDelete.getAttribute("data-research-delete-dataset"));
+          return;
+        }
+        const prepareServer = event.target.closest("[data-research-prepare-server]");
+        if (prepareServer) {
+          prepareResearchServer(prepareServer.getAttribute("data-research-prepare-server"));
+          return;
+        }
+        if (event.target.closest("[data-research-prepare-all]")) {
+          prepareAllResearchServers();
+          return;
         }
         if (event.target.closest("[data-research-probe]")) {
           probeResearchResources();

@@ -34,6 +34,12 @@ RESOURCE_GPU_MODES = {"none", "preferred", "required"}
 RESOURCE_PROBE_STATUSES = {"ok", "partial", "failed"}
 SYNC_POLICIES = {"git_only", "git_plus_patch"}
 WORKSPACE_PLATFORMS = {"windows", "posix", "unknown"}
+DATASET_SOURCE_TYPES = {"existing_path", "project_script", "dvc", "huggingface", "custom_command"}
+READINESS_STATUSES = {"unknown", "preparing", "ready", "failed", "stale"}
+READINESS_CODE_STATUSES = {"unknown", "ready", "failed", "stale"}
+READINESS_DATA_STATUSES = {"unknown", "ready", "failed", "partial"}
+READINESS_ENV_STATUSES = {"unknown", "ready", "failed"}
+READINESS_SMOKE_STATUSES = {"unknown", "passed", "failed", "skipped"}
 SCHEDULER_DECISIONS = {"ready", "queue", "hold", "ask", "blocked"}
 EVENT_TYPES = {
     "user_message",
@@ -69,6 +75,11 @@ DEFAULT_ARTIFACT_PATTERNS = [
     "results/**/*.json",
     "results/**/*.csv",
     "figures/**/*.json",
+    "SETUP_REPORT.md",
+    "DATA_REPORT.md",
+    "ENV_REPORT.md",
+    "SMOKE_TEST_REPORT.md",
+    "setup/status.json",
 ]
 DEFAULT_EXCLUDE_PATTERNS = [
     "data/**",
@@ -292,6 +303,84 @@ class CodeSnapshot:
             sync_policy=_choice(_text(row.get("sync_policy"), "git_only"), SYNC_POLICIES, "sync_policy"),
             created_at=_text(row.get("created_at"), now_iso()),
             created_by_event_id=_optional_text(row.get("created_by_event_id")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class DatasetPlan:
+    id: str
+    project_id: str
+    label: str
+    source_type: str
+    target_path: str
+    check_command: str
+    command: str | None = None
+    estimated_size_gb: float | None = None
+    requires_secret: bool = False
+    notes: str = ""
+    created_at: str = field(default_factory=now_iso)
+    updated_at: str = field(default_factory=now_iso)
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any]) -> "DatasetPlan":
+        return cls(
+            id=_required_text(row.get("id"), "id"),
+            project_id=_required_text(row.get("project_id"), "project_id"),
+            label=_required_text(row.get("label"), "label"),
+            source_type=_choice(_text(row.get("source_type"), "existing_path"), DATASET_SOURCE_TYPES, "source_type"),
+            target_path=_linux_absolute_path(row.get("target_path"), "target_path"),
+            check_command=_linux_command(row.get("check_command"), "check_command", required=True) or "",
+            command=_linux_command(row.get("command"), "command", required=False),
+            estimated_size_gb=_optional_positive_float(row.get("estimated_size_gb"), "estimated_size_gb"),
+            requires_secret=_bool(row.get("requires_secret"), False, "requires_secret"),
+            notes=_text(row.get("notes"), ""),
+            created_at=_text(row.get("created_at"), now_iso()),
+            updated_at=_text(row.get("updated_at"), now_iso()),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ServerReadiness:
+    project_id: str
+    server_id: str
+    remote_workspace: str
+    code_snapshot_id: str | None = None
+    dataset_plan_ids: list[str] = field(default_factory=list)
+    status: str = "unknown"
+    code_status: str = "unknown"
+    data_status: str = "unknown"
+    env_status: str = "unknown"
+    smoke_status: str = "unknown"
+    last_setup_shard_id: str | None = None
+    last_probe_at: str | None = None
+    last_ready_at: str | None = None
+    last_error: str | None = None
+    updated_at: str = field(default_factory=now_iso)
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any]) -> "ServerReadiness":
+        return cls(
+            project_id=_required_text(row.get("project_id"), "project_id"),
+            server_id=_required_text(row.get("server_id"), "server_id"),
+            remote_workspace=_linux_absolute_path(row.get("remote_workspace"), "remote_workspace"),
+            code_snapshot_id=_optional_text(row.get("code_snapshot_id")),
+            dataset_plan_ids=_text_list(row.get("dataset_plan_ids")),
+            status=_choice(_text(row.get("status"), "unknown"), READINESS_STATUSES, "status"),
+            code_status=_choice(_text(row.get("code_status"), "unknown"), READINESS_CODE_STATUSES, "code_status"),
+            data_status=_choice(_text(row.get("data_status"), "unknown"), READINESS_DATA_STATUSES, "data_status"),
+            env_status=_choice(_text(row.get("env_status"), "unknown"), READINESS_ENV_STATUSES, "env_status"),
+            smoke_status=_choice(_text(row.get("smoke_status"), "unknown"), READINESS_SMOKE_STATUSES, "smoke_status"),
+            last_setup_shard_id=_optional_text(row.get("last_setup_shard_id")),
+            last_probe_at=_optional_text(row.get("last_probe_at")),
+            last_ready_at=_optional_text(row.get("last_ready_at")),
+            last_error=_optional_text(row.get("last_error")),
+            updated_at=_text(row.get("updated_at"), now_iso()),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -938,6 +1027,133 @@ def render_shard_prompt(run: ResearchRun, shard: ResearchShard, assignment: str 
     )
 
 
+def setup_shard_id(project_id: str, server_id: str) -> str:
+    return f"setup-{slugify(project_id, 'project')}-{slugify(server_id, 'server')}"
+
+
+def create_setup_shard(
+    *,
+    project_id: str,
+    run: ResearchRun,
+    server: ResearchServer,
+    code_snapshot: CodeSnapshot,
+    dataset_plans: list[DatasetPlan],
+    local_workspace_root: str | None = None,
+) -> tuple[ResearchShard, ServerReadiness]:
+    del local_workspace_root
+    if code_snapshot.project_id != project_id:
+        raise ValueError("code snapshot belongs to a different project")
+    for plan in dataset_plans:
+        if plan.project_id != project_id:
+            raise ValueError("dataset plan belongs to a different project")
+    remote_workspace = _linux_absolute_path(server.remote_cwd or "~", "remote_workspace")
+    shard_id = setup_shard_id(project_id, server.id)
+    artifacts = ["SETUP_REPORT.md", "DATA_REPORT.md", "ENV_REPORT.md", "SMOKE_TEST_REPORT.md", "setup/status.json"]
+    prompt = render_setup_shard_prompt(
+        project_id=project_id,
+        run=run,
+        shard_id=shard_id,
+        server=server,
+        remote_workspace=remote_workspace,
+        code_snapshot=code_snapshot,
+        dataset_plans=dataset_plans,
+        expected_artifacts=artifacts,
+    )
+    shard = ResearchShard(
+        id=shard_id,
+        run_id=run.id,
+        title=f"Prepare {server.label or server.id} for project",
+        phase="setup",
+        status="draft",
+        risk="medium",
+        server_id=server.id,
+        remote_cwd=remote_workspace,
+        prompt=prompt,
+        expected_artifacts=artifacts,
+        permission_profile=server.permission_ceiling,
+        hard_confirmations=_setup_hard_confirmations(dataset_plans, code_snapshot),
+        resource_request=ResourceRequest(kind="setup", gpu="none", estimated_hours=0.25, min_disk_free_gb=5),
+    )
+    readiness = ServerReadiness(
+        project_id=project_id,
+        server_id=server.id,
+        remote_workspace=remote_workspace,
+        code_snapshot_id=code_snapshot.id,
+        dataset_plan_ids=[plan.id for plan in dataset_plans],
+        status="preparing",
+        code_status="unknown",
+        data_status="unknown",
+        env_status="unknown",
+        smoke_status="unknown",
+        last_setup_shard_id=shard.id,
+    )
+    return shard, readiness
+
+
+def render_setup_shard_prompt(
+    *,
+    project_id: str,
+    run: ResearchRun,
+    shard_id: str,
+    server: ResearchServer,
+    remote_workspace: str,
+    code_snapshot: CodeSnapshot,
+    dataset_plans: list[DatasetPlan],
+    expected_artifacts: list[str],
+) -> str:
+    dataset_lines = []
+    for plan in dataset_plans:
+        command = plan.command or "no materialization command; validate existing path"
+        secret_note = "requires existing server-side credentials" if plan.requires_secret else "no stored secret required"
+        dataset_lines.extend(
+            [
+                f"- {plan.label} ({plan.source_type})",
+                f"  target: {plan.target_path}",
+                f"  command: {command}",
+                f"  check: {plan.check_command}",
+                f"  credentials: {secret_note}",
+            ]
+        )
+    if not dataset_lines:
+        dataset_lines.append("- No dataset plans declared; record this in DATA_REPORT.md.")
+    artifacts = "\n".join(f"- {path}" for path in expected_artifacts)
+    env_setup = server.env_setup or "No server env_setup command declared; inspect and report the environment."
+    return (
+        f"You are setup shard {shard_id} for research project {project_id}.\n\n"
+        f"Project objective:\n{run.objective}\n\n"
+        f"Remote workspace: {remote_workspace}\n"
+        "Do not use any Windows path. Do not reference the local control machine path. Do not rsync or copy full workspaces.\n"
+        "Create or validate only the declared Linux remote workspace.\n\n"
+        "Code snapshot:\n"
+        f"- remote: {code_snapshot.git_remote}\n"
+        f"- branch: {code_snapshot.branch or '-'}\n"
+        f"- commit: {code_snapshot.commit}\n"
+        f"- sync policy: {code_snapshot.sync_policy}\n"
+        f"- dirty patch: {code_snapshot.dirty_patch_path or 'none'}\n\n"
+        "Dataset plans:\n"
+        + "\n".join(dataset_lines)
+        + "\n\n"
+        f"Environment setup hint:\n{env_setup}\n\n"
+        "Prepare this Linux server for later experiment shards. Clone or fetch the repo, checkout the commit, apply the patch only if the snapshot says so, materialize or validate datasets only inside declared target paths, inspect the Python/CUDA environment, and run a small smoke check if one is obvious and safe.\n\n"
+        "Expected reports:\n"
+        f"{artifacts}\n\n"
+        "Write setup/status.json with keys status, code_status, data_status, env_status, smoke_status, error. Valid status values are ready or failed. Keep reports concise and do not include secrets, dataset contents, checkpoints, model weights, or large logs."
+    )
+
+
+def _setup_hard_confirmations(dataset_plans: list[DatasetPlan], code_snapshot: CodeSnapshot) -> list[str]:
+    confirmations: list[str] = []
+    if code_snapshot.sync_policy == "git_plus_patch":
+        confirmations.append("apply_dirty_patch")
+    if any(plan.source_type == "custom_command" for plan in dataset_plans):
+        confirmations.append("custom_dataset_command")
+    if any((plan.estimated_size_gb or 0) >= 50 for plan in dataset_plans):
+        confirmations.append("large_dataset_download")
+    if any(plan.requires_secret for plan in dataset_plans):
+        confirmations.append("server_side_secret_required")
+    return confirmations
+
+
 def research_screen_name(run_id: str, shard_id: str) -> str:
     return slugify(f"rt-{run_id}-{shard_id}", "rt-screen")
 
@@ -1204,6 +1420,10 @@ def code_snapshot_patch_relative_dir(project_id: str) -> Path:
     return Path("projects") / slugify(_required_text(project_id, "project_id"), "project") / "patches"
 
 
+def dataset_plan_id(project_id: str, label: str) -> str:
+    return f"data-{slugify(project_id, 'project')}-{slugify(label, 'dataset')}-{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 100000:05d}"
+
+
 def _workspace_platform() -> str:
     system = platform.system().lower()
     if system == "windows":
@@ -1352,6 +1572,8 @@ def save_research_project(project: ResearchProject, path: Path | None = None) ->
     state.setdefault("patches", {})
     state.setdefault("workspaces", [workspace.to_dict() for workspace in load_local_workspaces(target)])
     state.setdefault("code_snapshots", [snapshot.to_dict() for snapshot in load_code_snapshots(None, target)])
+    state.setdefault("dataset_plans", [plan.to_dict() for plan in load_dataset_plans(None, target)])
+    state.setdefault("readiness", [row.to_dict() for row in load_server_readiness(None, target)])
     write_research_state(state, target)
     return saved
 
@@ -1379,6 +1601,8 @@ def save_local_workspace(workspace: LocalWorkspace, path: Path | None = None) ->
     state.setdefault("events", {})
     state.setdefault("patches", {})
     state.setdefault("code_snapshots", [])
+    state.setdefault("dataset_plans", [plan.to_dict() for plan in load_dataset_plans(None, target)])
+    state.setdefault("readiness", [row.to_dict() for row in load_server_readiness(None, target)])
     write_research_state(state, target)
     return saved
 
@@ -1405,6 +1629,8 @@ def save_code_snapshot(snapshot: CodeSnapshot, path: Path | None = None) -> Code
     state.setdefault("events", {})
     state.setdefault("patches", {})
     state.setdefault("workspaces", [workspace.to_dict() for workspace in load_local_workspaces(target)])
+    state.setdefault("dataset_plans", [plan.to_dict() for plan in load_dataset_plans(None, target)])
+    state.setdefault("readiness", [row.to_dict() for row in load_server_readiness(None, target)])
     write_research_state(state, target)
     return saved
 
@@ -1416,6 +1642,111 @@ def active_code_snapshot_for_project(project: ResearchProject, path: Path | None
         if snapshot.id == project.active_code_snapshot_id:
             return snapshot
     return None
+
+
+def load_dataset_plans(project_id: str | None = None, path: Path | None = None) -> list[DatasetPlan]:
+    rows = load_research_state(path).get("dataset_plans")
+    plans = [DatasetPlan.from_dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    if project_id is None:
+        return plans
+    return [plan for plan in plans if plan.project_id == project_id]
+
+
+def save_dataset_plan(plan: DatasetPlan, path: Path | None = None) -> DatasetPlan:
+    target = path or STATE_FILE
+    state = load_research_state(target)
+    saved = replace(DatasetPlan.from_dict(plan.to_dict()), updated_at=now_iso())
+    rows = [
+        row
+        for row in load_dataset_plans(None, target)
+        if not (row.id == saved.id and row.project_id == saved.project_id)
+    ]
+    rows.append(saved)
+    rows.sort(key=lambda row: row.created_at)
+    state["dataset_plans"] = [row.to_dict() for row in rows]
+    state.setdefault("projects", [project.to_dict() for project in load_research_projects(target)])
+    state.setdefault("runs", [run.to_dict() for run in load_research_runs(target)])
+    state.setdefault("shards", {})
+    state.setdefault("events", {})
+    state.setdefault("patches", {})
+    state.setdefault("workspaces", [workspace.to_dict() for workspace in load_local_workspaces(target)])
+    state.setdefault("code_snapshots", [snapshot.to_dict() for snapshot in load_code_snapshots(None, target)])
+    state.setdefault("readiness", [row.to_dict() for row in load_server_readiness(None, target)])
+    write_research_state(state, target)
+    return saved
+
+
+def delete_dataset_plan(project_id: str, plan_id: str, path: Path | None = None) -> list[DatasetPlan]:
+    target = path or STATE_FILE
+    state = load_research_state(target)
+    remaining = [
+        plan
+        for plan in load_dataset_plans(None, target)
+        if not (plan.project_id == project_id and plan.id == plan_id)
+    ]
+    state["dataset_plans"] = [plan.to_dict() for plan in remaining]
+    projects: list[dict[str, Any]] = []
+    for project in load_research_projects(target):
+        if project.id == project_id:
+            project = replace(project, dataset_plan_ids=[item for item in project.dataset_plan_ids if item != plan_id])
+        projects.append(project.to_dict())
+    state["projects"] = projects
+    state.setdefault("runs", [run.to_dict() for run in load_research_runs(target)])
+    state.setdefault("shards", {})
+    state.setdefault("events", {})
+    state.setdefault("patches", {})
+    state.setdefault("workspaces", [workspace.to_dict() for workspace in load_local_workspaces(target)])
+    state.setdefault("code_snapshots", [snapshot.to_dict() for snapshot in load_code_snapshots(None, target)])
+    state.setdefault("readiness", [row.to_dict() for row in load_server_readiness(None, target)])
+    write_research_state(state, target)
+    return [plan for plan in remaining if plan.project_id == project_id]
+
+
+def load_server_readiness(project_id: str | None = None, path: Path | None = None) -> list[ServerReadiness]:
+    rows = load_research_state(path).get("readiness")
+    readiness = [ServerReadiness.from_dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    if project_id is None:
+        return readiness
+    return [row for row in readiness if row.project_id == project_id]
+
+
+def save_server_readiness(readiness: ServerReadiness, path: Path | None = None) -> ServerReadiness:
+    target = path or STATE_FILE
+    state = load_research_state(target)
+    saved = replace(ServerReadiness.from_dict(readiness.to_dict()), updated_at=now_iso())
+    rows = [
+        row
+        for row in load_server_readiness(None, target)
+        if not (row.project_id == saved.project_id and row.server_id == saved.server_id)
+    ]
+    rows.append(saved)
+    rows.sort(key=lambda row: (row.project_id, row.server_id))
+    state["readiness"] = [row.to_dict() for row in rows]
+    state.setdefault("projects", [project.to_dict() for project in load_research_projects(target)])
+    state.setdefault("runs", [run.to_dict() for run in load_research_runs(target)])
+    state.setdefault("shards", {})
+    state.setdefault("events", {})
+    state.setdefault("patches", {})
+    state.setdefault("workspaces", [workspace.to_dict() for workspace in load_local_workspaces(target)])
+    state.setdefault("code_snapshots", [snapshot.to_dict() for snapshot in load_code_snapshots(None, target)])
+    state.setdefault("dataset_plans", [plan.to_dict() for plan in load_dataset_plans(None, target)])
+    write_research_state(state, target)
+    return saved
+
+
+def mark_readiness_stale_for_snapshot(project_id: str, code_snapshot_id: str, path: Path | None = None) -> list[ServerReadiness]:
+    target = path or STATE_FILE
+    updated: list[ServerReadiness] = []
+    for row in load_server_readiness(project_id, target):
+        if row.code_snapshot_id and row.code_snapshot_id != code_snapshot_id and row.status != "stale":
+            row = replace(
+                row,
+                status="stale",
+                code_status="stale",
+                last_error="code snapshot changed; prepare this server again",
+            )
+        updated.append(save_server_readiness(row, target))
+    return updated
 
 
 def load_or_create_research_project(
@@ -1663,6 +1994,40 @@ def research_server_from_payload(payload: dict[str, Any], existing: ResearchServ
     return ResearchServer.from_dict(row)
 
 
+def dataset_plan_from_payload(project_id: str, payload: dict[str, Any], existing: DatasetPlan | None = None) -> DatasetPlan:
+    label = _required_text(
+        payload.get("label") if payload.get("label") is not None else (existing.label if existing else None),
+        "label",
+    )
+    return DatasetPlan.from_dict(
+        {
+            "id": payload.get("id") or (existing.id if existing else dataset_plan_id(project_id, label)),
+            "project_id": project_id,
+            "label": label,
+            "source_type": payload.get("source_type")
+            if payload.get("source_type") is not None
+            else (existing.source_type if existing else "existing_path"),
+            "target_path": payload.get("target_path")
+            if payload.get("target_path") is not None
+            else (existing.target_path if existing else None),
+            "command": payload.get("command")
+            if payload.get("command") is not None
+            else (existing.command if existing else None),
+            "check_command": payload.get("check_command")
+            if payload.get("check_command") is not None
+            else (existing.check_command if existing else None),
+            "estimated_size_gb": payload.get("estimated_size_gb")
+            if payload.get("estimated_size_gb") is not None
+            else (existing.estimated_size_gb if existing else None),
+            "requires_secret": payload.get("requires_secret")
+            if payload.get("requires_secret") is not None
+            else (existing.requires_secret if existing else False),
+            "notes": payload.get("notes") if payload.get("notes") is not None else (existing.notes if existing else ""),
+            "created_at": existing.created_at if existing else now_iso(),
+        }
+    )
+
+
 def research_run_from_payload(payload: dict[str, Any]) -> ResearchRun:
     title = _required_text(payload.get("title"), "title")
     objective = _required_text(payload.get("objective"), "objective")
@@ -1744,6 +2109,29 @@ def _safe_relative_artifact_path(value: str) -> Path:
     return path
 
 
+def _looks_like_windows_path(value: str) -> bool:
+    return bool(re.search(r"[A-Za-z]:[\\/]", value) or value.startswith("\\\\"))
+
+
+def _linux_absolute_path(value: Any, field: str) -> str:
+    text = _required_text(value, field)
+    normalized = text.replace("\\", "/")
+    if _looks_like_windows_path(text) or not normalized.startswith("/") or "/../" in f"{normalized}/" or normalized.endswith("/.."):
+        raise ValueError(f"{field} must be a Linux absolute path")
+    return normalized.rstrip("/") or "/"
+
+
+def _linux_command(value: Any, field: str, *, required: bool) -> str | None:
+    if value is None or value == "":
+        if required:
+            raise ValueError(f"{field} is required")
+        return None
+    text = _required_text(value, field)
+    if _looks_like_windows_path(text):
+        raise ValueError(f"{field} must not contain Windows paths")
+    return text
+
+
 def _required_text(value: Any, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field} must be a non-empty string")
@@ -1804,6 +2192,14 @@ def _optional_positive_int(value: Any, field: str) -> int | None:
     if value is None:
         return None
     return _positive_int(value, field)
+
+
+def _optional_positive_float(value: Any, field: str) -> float | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        raise ValueError(f"{field} must be a positive number")
+    return float(value)
 
 
 def _choice(value: str, choices: set[str], field: str) -> str:
