@@ -49,6 +49,7 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn('id="research-event-timeline"', html)
         self.assertIn('id="research-resource-snapshots"', html)
         self.assertIn('id="research-dispatch-decisions"', html)
+        self.assertIn('id="research-next-actions"', html)
         self.assertIn("data-research-probe", html)
         self.assertIn("data-research-schedule", html)
         self.assertIn("function renderResearchIntent", html)
@@ -56,6 +57,8 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("function renderResearchEvents", html)
         self.assertIn("function renderResearchResources", html)
         self.assertIn("function renderResearchDispatchDecisions", html)
+        self.assertIn("function renderResearchNextActions", html)
+        self.assertIn("state.researchNextActions = data.next_actions || [];", html)
         self.assertIn('id="research-memory-panel"', html)
         self.assertIn('id="research-memory-summary"', html)
         self.assertIn("function renderResearchMemory", html)
@@ -63,6 +66,7 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("state.researchMemory = data.memory || state.researchMemory || null;", html)
         self.assertIn(
             "state.researchDispatchDecisions = data.dispatch_decisions || [];\n"
+            "        state.researchNextActions = data.next_actions || [];\n"
             "        state.researchReadiness = data.readiness || state.researchReadiness || [];\n"
             "        state.researchShards = data.shards || state.researchShards;",
             html,

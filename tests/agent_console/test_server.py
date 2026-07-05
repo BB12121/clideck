@@ -900,6 +900,8 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertTrue(
             all("no fresh resource snapshot" in row["blocking_reasons"] for row in data["dispatch_decisions"])
         )
+        self.assertIn("next_actions", data)
+        self.assertEqual(data["next_actions"][0]["action"], "probe_resources")
         start.assert_not_called()
 
     def test_research_project_chat_appends_to_existing_run(self):
@@ -1727,6 +1729,8 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(decisions[0]["server_id"], "gpu-a")
         self.assertIn("server gpu-a readiness is failed: dataset check failed", decisions[0]["blocking_reasons"])
         self.assertEqual(response.json()["readiness"][0]["status"], "failed")
+        self.assertEqual(response.json()["next_actions"][0]["action"], "repair_readiness")
+        self.assertEqual(response.json()["next_actions"][0]["server_id"], "gpu-a")
         start.assert_not_called()
 
     def test_research_project_chat_followup_updates_same_project_without_duplicate_shards(self):

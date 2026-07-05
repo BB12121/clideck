@@ -1499,6 +1499,207 @@ def build_research_project_memory(
     }
 
 
+def build_research_next_actions(
+    *,
+    project: ResearchProject,
+    run: ResearchRun | None,
+    shards: list[ResearchShard],
+    servers: list[ResearchServer],
+    resource_snapshots: list[ResearchResourceSnapshot],
+    readiness: list[ServerReadiness],
+    dispatch_decisions: list[SchedulerDecision],
+) -> list[dict[str, Any]]:
+    enabled_servers = [server for server in servers if server.enabled]
+    server_by_id = {server.id: server for server in enabled_servers}
+    snapshot_by_server = {snapshot.server_id: snapshot for snapshot in resource_snapshots}
+    readiness_by_server = {row.server_id: row for row in readiness}
+    shard_by_id = {shard.id: shard for shard in shards}
+    actions: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def add_action(
+        action: str,
+        *,
+        reason: str,
+        priority: int,
+        server_id: str | None = None,
+        shard_id: str | None = None,
+        title: str | None = None,
+    ) -> None:
+        key = (action, server_id or "", shard_id or "")
+        if key in seen:
+            return
+        seen.add(key)
+        server = server_by_id.get(server_id or "")
+        shard = shard_by_id.get(shard_id or "")
+        actions.append(
+            {
+                "action": action,
+                "title": title or _next_action_title(action),
+                "priority": priority,
+                "server_id": server_id,
+                "server_label": server.label if server else None,
+                "shard_id": shard_id,
+                "shard_title": shard.title if shard else None,
+                "reason": reason,
+                "project_id": project.id,
+                "run_id": run.id if run else project.active_run_id,
+            }
+        )
+
+    if not enabled_servers:
+        add_action(
+            "configure_server",
+            reason="no enabled research servers are available",
+            priority=10,
+            title="Add or enable a research server",
+        )
+    if not shards:
+        add_action(
+            "continue_planning",
+            reason="no research shards have been planned yet",
+            priority=30,
+            title="Continue project planning",
+        )
+
+    for shard in shards:
+        if shard.status in {"running", "dispatching", "waiting", "collecting"}:
+            add_action(
+                "monitor_running",
+                shard_id=shard.id,
+                server_id=shard.server_id,
+                reason=f"{shard.id} is {shard.status}",
+                priority=20,
+                title="Monitor running shard",
+            )
+        if shard.status in {"completed", "failed"} and shard.artifact_status in {"not_collected", "failed", "partial"}:
+            add_action(
+                "collect_artifacts",
+                shard_id=shard.id,
+                server_id=shard.server_id,
+                reason=f"{shard.id} finished with artifact status {shard.artifact_status}",
+                priority=25,
+                title="Collect shard artifacts",
+            )
+
+    for decision in dispatch_decisions:
+        shard = shard_by_id.get(decision.shard_id)
+        reason_text = ", ".join([*decision.reasons, *decision.blocking_reasons]).strip()
+        if decision.decision in {"ready", "ask"}:
+            add_action(
+                "review_dispatch",
+                shard_id=decision.shard_id,
+                server_id=decision.server_id,
+                reason=reason_text or f"{decision.shard_id} is schedulable",
+                priority=40,
+                title="Review dispatch suggestion",
+            )
+            continue
+        if "no fresh resource snapshot" in reason_text:
+            target_server_id = decision.server_id or (shard.server_id if shard else None) or _first_enabled_server_id(enabled_servers)
+            add_action(
+                "probe_resources",
+                shard_id=decision.shard_id,
+                server_id=target_server_id,
+                reason=reason_text,
+                priority=50,
+                title="Probe live server resources",
+            )
+            continue
+        if "readiness is unknown" in reason_text:
+            target_server_id = decision.server_id or (shard.server_id if shard else None)
+            add_action(
+                "prepare_server",
+                shard_id=decision.shard_id,
+                server_id=target_server_id,
+                reason=reason_text,
+                priority=55,
+                title="Prepare server for this project",
+            )
+            continue
+        if "readiness is failed" in reason_text or "readiness is stale" in reason_text:
+            target_server_id = decision.server_id or (shard.server_id if shard else None)
+            add_action(
+                "repair_readiness",
+                shard_id=decision.shard_id,
+                server_id=target_server_id,
+                reason=reason_text,
+                priority=56,
+                title="Repair server readiness",
+            )
+            continue
+        if any(marker in reason_text for marker in ("dependency ", "permission ", "approval", "confirmation")):
+            add_action(
+                "resolve_gate",
+                shard_id=decision.shard_id,
+                server_id=decision.server_id,
+                reason=reason_text or f"{decision.shard_id} is gated",
+                priority=60,
+                title="Resolve dispatch gate",
+            )
+            continue
+        if reason_text:
+            add_action(
+                "check_server_resources",
+                shard_id=decision.shard_id,
+                server_id=decision.server_id or (shard.server_id if shard else None),
+                reason=reason_text,
+                priority=70,
+                title="Check server resources",
+            )
+
+    for server in enabled_servers:
+        if server.id not in snapshot_by_server:
+            continue
+        row = readiness_by_server.get(server.id)
+        if row is None:
+            if any(shard_requires_server_readiness(shard) for shard in shards if shard.server_id in {None, server.id}):
+                add_action(
+                    "prepare_server",
+                    server_id=server.id,
+                    reason=f"server {server.id} has no project readiness record",
+                    priority=80,
+                    title="Prepare server for this project",
+                )
+        elif row.status in {"failed", "stale"}:
+            add_action(
+                "repair_readiness",
+                server_id=server.id,
+                reason=f"server {server.id} readiness is {row.status}" + (f": {row.last_error}" if row.last_error else ""),
+                priority=82,
+                title="Repair server readiness",
+            )
+
+    if not actions:
+        add_action(
+            "continue_chat",
+            reason="no immediate dispatch, setup, collection, or resource action is pending",
+            priority=100,
+            title="Continue the research conversation",
+        )
+    return sorted(actions, key=lambda row: (row["priority"], row.get("action") or ""))
+
+
+def _next_action_title(action: str) -> str:
+    return {
+        "configure_server": "Add or enable a research server",
+        "continue_planning": "Continue project planning",
+        "monitor_running": "Monitor running shard",
+        "collect_artifacts": "Collect shard artifacts",
+        "review_dispatch": "Review dispatch suggestion",
+        "probe_resources": "Probe live server resources",
+        "prepare_server": "Prepare server for this project",
+        "repair_readiness": "Repair server readiness",
+        "resolve_gate": "Resolve dispatch gate",
+        "check_server_resources": "Check server resources",
+        "continue_chat": "Continue the research conversation",
+    }.get(action, action.replace("_", " ").title())
+
+
+def _first_enabled_server_id(servers: list[ResearchServer]) -> str | None:
+    return servers[0].id if servers else None
+
+
 def _dispatch_memory_row(shard: ResearchShard, run: ResearchRun | None) -> dict[str, Any]:
     return {
         "run_id": shard.run_id,

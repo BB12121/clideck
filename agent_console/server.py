@@ -45,6 +45,7 @@ from agent_console.research import (
     DEFAULT_EXCLUDE_PATTERNS,
     LocalWorkspace,
     ProjectEvent,
+    ResearchProject,
     ResearchRun,
     ResearchShard,
     append_research_message,
@@ -55,6 +56,7 @@ from agent_console.research import (
     apply_plan_patch,
     build_research_plan_preview,
     build_research_project_memory,
+    build_research_next_actions,
     create_code_snapshot,
     create_setup_shard,
     dataset_plan_from_payload,
@@ -994,10 +996,11 @@ def create_app() -> FastAPI:
             )
             preview = build_research_plan_preview(saved_run, load_research_servers(_research_servers_path(app)), _aris_inventory())
             snapshots = latest_resource_snapshots(_research_state_path(app), ttl_seconds=120)
+            research_servers = load_research_servers(_research_servers_path(app))
             decisions = schedule_research_shards(
                 saved_run,
                 saved_shards,
-                load_research_servers(_research_servers_path(app)),
+                research_servers,
                 snapshots,
                 load_server_readiness(saved_project.id, _research_state_path(app)),
             )
@@ -1007,6 +1010,15 @@ def create_app() -> FastAPI:
         active_snapshot = active_code_snapshot_for_project(saved_project, _research_state_path(app))
         dataset_plans = load_dataset_plans(saved_project.id, _research_state_path(app))
         readiness = load_server_readiness(saved_project.id, _research_state_path(app))
+        next_actions = build_research_next_actions(
+            project=saved_project,
+            run=saved_run,
+            shards=saved_shards,
+            servers=research_servers,
+            resource_snapshots=snapshots,
+            readiness=readiness,
+            dispatch_decisions=decisions,
+        )
         return {
             "project": saved_project.to_dict(),
             "run": saved_run.to_dict(),
@@ -1026,6 +1038,7 @@ def create_app() -> FastAPI:
             "dataset_plans": [plan.to_dict() for plan in dataset_plans],
             "readiness": [row.to_dict() for row in readiness],
             "memory": _project_memory_payload(app, saved_project)["memory"],
+            "next_actions": next_actions,
         }
 
     @app.post("/api/research/runs/{run_id}/plan")
@@ -1049,19 +1062,34 @@ def create_app() -> FastAPI:
         run = _research_run_or_404(app, run_id)
         shards = load_research_shards(run.id, _research_state_path(app))
         snapshots = latest_resource_snapshots(_research_state_path(app), ttl_seconds=120)
-        readiness = _server_readiness_for_run(app, run.id)
+        readiness = _server_readiness_for_run(app, run.id) or []
+        research_servers = load_research_servers(_research_servers_path(app))
+        project = _primary_research_project_for_run(app, run) or ResearchProject(
+            id=f"run-{slugify(run.id, 'run')}",
+            title=run.title,
+            active_run_id=run.id,
+        )
         decisions = schedule_research_shards(
             run,
             shards,
-            load_research_servers(_research_servers_path(app)),
+            research_servers,
             snapshots,
             readiness,
         )
         return {
             "run": run.to_dict(),
             "resource_snapshots": [snapshot.to_dict() for snapshot in snapshots],
-            "readiness": [row.to_dict() for row in readiness or []],
+            "readiness": [row.to_dict() for row in readiness],
             "dispatch_decisions": [decision.to_dict() for decision in decisions],
+            "next_actions": build_research_next_actions(
+                project=project,
+                run=run,
+                shards=shards,
+                servers=research_servers,
+                resource_snapshots=snapshots,
+                readiness=readiness,
+                dispatch_decisions=decisions,
+            ),
             "shards": [shard.to_dict() for shard in shards],
         }
 
@@ -1899,6 +1927,11 @@ def _research_project_by_id(app: FastAPI, project_id: str) -> ResearchProject | 
         if project.id == project_id:
             return project
     return None
+
+
+def _primary_research_project_for_run(app: FastAPI, run: ResearchRun) -> ResearchProject | None:
+    projects = _research_projects_for_run(app, run.id)
+    return projects[0] if projects else None
 
 
 def _server_readiness_for_run(app: FastAPI, run_id: str):

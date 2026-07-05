@@ -27,6 +27,7 @@ from agent_console.research import (
     apply_plan_patch,
     append_project_event,
     build_research_project_memory,
+    build_research_next_actions,
     code_snapshot_id,
     create_code_snapshot,
     dataset_plan_from_payload,
@@ -1238,6 +1239,71 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(memory["dataset_memory"][0]["target_path"], "/data/main")
         self.assertEqual(memory["artifact_memory"][0]["shard_id"], "setup-current-gpu-a")
         self.assertEqual(memory["recent_messages"][0]["text"], "try a smoke experiment")
+
+    def test_build_research_next_actions_guides_probe_prepare_and_dispatch_review(self):
+        project = ResearchProject(id="current", title="Current", active_run_id="rt-current")
+        run = ResearchRun(id="rt-current", title="Current", objective="Reproduce and explore", permission_profile="ask_before_dispatch")
+        server = ResearchServer(id="gpu-a", label="GPU A", ssh="gpu", remote_cwd="/repo", tags=["4090"])
+        shard = ResearchShard(
+            id="shard-smoke",
+            run_id="rt-current",
+            title="Smoke experiment",
+            phase="smoke_experiment",
+            risk="medium",
+            server_id="gpu-a",
+            resource_request=ResourceRequest(kind="smoke_experiment", gpu="required", min_vram_gb=12),
+        )
+
+        probe_actions = build_research_next_actions(
+            project=project,
+            run=run,
+            shards=[shard],
+            servers=[server],
+            resource_snapshots=[],
+            readiness=[],
+            dispatch_decisions=[SchedulerDecision(shard_id="shard-smoke", decision="hold", blocking_reasons=["no fresh resource snapshot"])],
+        )
+
+        self.assertEqual(probe_actions[0]["action"], "probe_resources")
+        self.assertEqual(probe_actions[0]["server_id"], "gpu-a")
+        self.assertIn("no fresh resource snapshot", probe_actions[0]["reason"])
+
+        snapshot = ResearchResourceSnapshot(
+            server_id="gpu-a",
+            server_label="GPU A",
+            online=True,
+            remote_cwd_ok=True,
+            disk_free_gb=100,
+            gpus=[ResearchGpu(index=0, name="RTX 4090", memory_total_mb=24564, memory_free_mb=22000)],
+            probe_status="ok",
+        )
+        prepare_actions = build_research_next_actions(
+            project=project,
+            run=run,
+            shards=[shard],
+            servers=[server],
+            resource_snapshots=[snapshot],
+            readiness=[],
+            dispatch_decisions=[SchedulerDecision(shard_id="shard-smoke", decision="blocked", server_id="gpu-a", blocking_reasons=["server gpu-a readiness is unknown"])],
+        )
+
+        self.assertEqual(prepare_actions[0]["action"], "prepare_server")
+        self.assertEqual(prepare_actions[0]["server_id"], "gpu-a")
+        self.assertIn("readiness is unknown", prepare_actions[0]["reason"])
+
+        ready_actions = build_research_next_actions(
+            project=project,
+            run=run,
+            shards=[shard],
+            servers=[server],
+            resource_snapshots=[snapshot],
+            readiness=[ServerReadiness(project_id="current", server_id="gpu-a", remote_workspace="/repo", status="ready")],
+            dispatch_decisions=[SchedulerDecision(shard_id="shard-smoke", decision="ask", server_id="gpu-a", reasons=["requires approval before dispatch"])],
+        )
+
+        self.assertEqual(ready_actions[0]["action"], "review_dispatch")
+        self.assertEqual(ready_actions[0]["shard_id"], "shard-smoke")
+        self.assertEqual(ready_actions[0]["server_id"], "gpu-a")
 
     def test_generate_plan_patch_updates_intent_and_creates_idempotent_shards(self):
         project = ResearchProject(

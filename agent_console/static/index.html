@@ -1553,6 +1553,10 @@
         <h3>Project Memory</h3>
         <div id="research-memory-summary"></div>
       </section>
+      <section class="research-pane" id="research-next-actions-panel">
+        <h3>Next Actions</h3>
+        <div id="research-next-actions"></div>
+      </section>
       <div class="research-grid">
         <section class="research-pane">
           <div class="panel-head compact-head">
@@ -1804,6 +1808,7 @@
       researchPatch: null,
       researchResourceSnapshots: [],
       researchDispatchDecisions: [],
+      researchNextActions: [],
       researchWorkspace: null,
       researchCodeSnapshot: null,
       researchCodeSnapshots: [],
@@ -1881,6 +1886,7 @@
       researchEventTimeline: document.getElementById("research-event-timeline"),
       researchResourceSnapshots: document.getElementById("research-resource-snapshots"),
       researchDispatchDecisions: document.getElementById("research-dispatch-decisions"),
+      researchNextActions: document.getElementById("research-next-actions"),
       researchWorkspaceRoot: document.getElementById("research-workspace-root"),
       researchSnapshotPolicy: document.getElementById("research-snapshot-policy"),
       researchWorkspaceSummary: document.getElementById("research-workspace-summary"),
@@ -3368,6 +3374,7 @@
       renderResearchRunChat();
       renderResearchIntent();
       renderResearchMemory();
+      renderResearchNextActions();
       renderResearchPlanChanges();
       renderResearchResources();
       renderResearchDispatchDecisions();
@@ -3514,6 +3521,25 @@
           </div>
         `).join("")}
       `;
+    }
+
+    function renderResearchNextActions() {
+      if (!els.researchNextActions) return;
+      const actions = state.researchNextActions || [];
+      if (!actions.length) {
+        els.researchNextActions.innerHTML = `<div class="muted">Next actions appear after chat, schedule, prepare, or collect updates.</div>`;
+        return;
+      }
+      els.researchNextActions.innerHTML = actions.slice(0, 5).map((action) => {
+        const target = [action.server_label || action.server_id, action.shard_id].filter(Boolean).join(" | ");
+        return `
+          <div class="research-card">
+            <strong>${escapeHtml(action.title || action.action || "next action")}</strong>
+            <div class="screen-status">${escapeHtml(target || action.action || "")}</div>
+            <div class="muted">${escapeHtml(action.reason || "")}</div>
+          </div>
+        `;
+      }).join("");
     }
 
     function renderResearchPlanChanges() {
@@ -3722,6 +3748,7 @@
         state.researchPatch = data.patch || null;
         state.researchResourceSnapshots = data.resource_snapshots || [];
         state.researchDispatchDecisions = data.dispatch_decisions || [];
+        state.researchNextActions = data.next_actions || [];
         state.researchWorkspace = data.workspace || state.researchWorkspace || null;
         state.researchCodeSnapshot = data.code_snapshot || state.researchCodeSnapshot || null;
         state.researchCodeSnapshots = data.code_snapshots || state.researchCodeSnapshots || [];
@@ -3992,6 +4019,7 @@
         const data = await parseResearchJsonResponse(response);
         state.researchResourceSnapshots = data.resource_snapshots || [];
         state.researchDispatchDecisions = data.dispatch_decisions || [];
+        state.researchNextActions = data.next_actions || [];
         state.researchReadiness = data.readiness || state.researchReadiness || [];
         state.researchShards = data.shards || state.researchShards;
         state.researchStatus = "Dispatch suggestions refreshed.";
