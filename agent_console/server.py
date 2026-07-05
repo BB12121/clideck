@@ -45,6 +45,7 @@ from agent_console.research import (
     DEFAULT_EXCLUDE_PATTERNS,
     LocalWorkspace,
     ProjectEvent,
+    ResearchAction,
     ResearchProject,
     ResearchRun,
     ResearchShard,
@@ -72,6 +73,7 @@ from agent_console.research import (
     load_dataset_plans,
     load_local_workspaces,
     load_or_create_research_project,
+    load_project_actions,
     load_project_events,
     load_research_projects,
     load_research_messages,
@@ -96,6 +98,7 @@ from agent_console.research import (
     save_dataset_plan,
     save_local_workspace,
     save_plan_patch,
+    save_project_action,
     save_research_project,
     save_research_run,
     save_research_server,
@@ -105,6 +108,7 @@ from agent_console.research import (
     slugify,
     now_iso,
     orchestration_mode_from_payload,
+    research_action_id,
     workspace_id,
     write_collected_artifacts,
 )
@@ -891,16 +895,30 @@ def create_app() -> FastAPI:
         project = _research_project_by_id(app, project_id)
         if project is None:
             raise HTTPException(status_code=404, detail="research project not found")
-        action = _payload_text(payload, "action")
-        if action != "probe_resources":
+        action_row = _research_action_from_payload(app, project, payload)
+        if action_row.action != "probe_resources":
             raise HTTPException(status_code=400, detail="only safe resource probes can be confirmed from chat actions")
+        if action_row.status != "pending":
+            raise HTTPException(status_code=409, detail="research action is not pending")
         probe_result = _probe_research_servers_payload(app, {"project_id": project.id})
+        completed = save_project_action(
+            replace(
+                action_row,
+                status="completed",
+                result={
+                    "snapshots": probe_result["snapshots"],
+                    "events": probe_result["events"],
+                },
+            ),
+            _research_state_path(app),
+        )
         refreshed_project = _research_project_by_id(app, project.id) or project
         return _research_project_action_payload(
             app,
             refreshed_project,
             action_results=[
                 {
+                    "action_id": completed.id,
                     "action": "probe_resources",
                     "status": "completed",
                     "snapshots": probe_result["snapshots"],
@@ -978,14 +996,26 @@ def create_app() -> FastAPI:
             preview = build_research_plan_preview(saved_run, load_research_servers(_research_servers_path(app)), _aris_inventory())
             research_servers = load_research_servers(_research_servers_path(app))
             action_intents = infer_chat_action_intents(message)
-            pending_actions = _pending_chat_actions(saved_project, action_intents)
+            saved_actions = _record_chat_actions(saved_project, saved_run.id, user_event.id, action_intents, _research_state_path(app))
             action_results = []
             if saved_project.orchestration_mode == "auto_safe":
-                for intent in action_intents:
-                    if intent.get("action") == "probe_resources" and intent.get("safe_auto") is True:
+                for action_row in saved_actions:
+                    if action_row.action == "probe_resources" and action_row.safe_auto is True:
                         probe_result = _probe_research_servers_payload(app, {"project_id": saved_project.id})
+                        completed = save_project_action(
+                            replace(
+                                action_row,
+                                status="completed",
+                                result={
+                                    "snapshots": probe_result["snapshots"],
+                                    "events": probe_result["events"],
+                                },
+                            ),
+                            _research_state_path(app),
+                        )
                         action_results.append(
                             {
+                                "action_id": completed.id,
                                 "action": "probe_resources",
                                 "status": "completed",
                                 "snapshots": probe_result["snapshots"],
@@ -1035,7 +1065,8 @@ def create_app() -> FastAPI:
             "readiness": [row.to_dict() for row in readiness],
             "memory": _project_memory_payload(app, saved_project)["memory"],
             "next_actions": next_actions,
-            "pending_actions": pending_actions,
+            "actions": [action.to_dict() for action in load_project_actions(saved_project.id, _research_state_path(app))],
+            "pending_actions": _pending_chat_actions(saved_project, load_project_actions(saved_project.id, _research_state_path(app), include_terminal=False)),
             "action_results": action_results,
         }
 
@@ -1971,18 +2002,73 @@ def _probe_research_servers_payload(app: FastAPI, payload: dict[str, Any]) -> di
     return {"snapshots": snapshots, "events": events}
 
 
-def _pending_chat_actions(project: ResearchProject, action_intents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _record_chat_actions(
+    project: ResearchProject,
+    run_id: str,
+    source_event_id: str,
+    action_intents: list[dict[str, Any]],
+    path: Path | None,
+) -> list[ResearchAction]:
+    saved = []
+    for intent in action_intents:
+        status = "pending"
+        if project.orchestration_mode == "manual":
+            status = "skipped"
+        action = ResearchAction(
+            id=research_action_id(str(intent.get("action") or "action"), project.id),
+            project_id=project.id,
+            run_id=run_id,
+            action=str(intent.get("action") or ""),
+            title=str(intent.get("title") or intent.get("action") or "Research action"),
+            reason=str(intent.get("reason") or ""),
+            status=status,
+            safe_auto=bool(intent.get("safe_auto") is True),
+            requires_confirmation=bool(intent.get("requires_confirmation", True)),
+            risk=str(intent.get("risk") or "low"),
+            source_event_id=source_event_id,
+            server_id=intent.get("server_id") if isinstance(intent.get("server_id"), str) else None,
+            shard_id=intent.get("shard_id") if isinstance(intent.get("shard_id"), str) else None,
+            payload={key: value for key, value in intent.items() if key not in {"action", "title", "reason", "safe_auto", "requires_confirmation", "risk"}},
+        )
+        saved.append(save_project_action(action, path))
+    return saved
+
+
+def _pending_chat_actions(project: ResearchProject, actions: list[ResearchAction]) -> list[dict[str, Any]]:
     if project.orchestration_mode == "manual":
         return []
     pending = []
-    for intent in action_intents:
-        if project.orchestration_mode == "auto_safe" and intent.get("safe_auto") is True:
+    for action in actions:
+        if action.status != "pending":
             continue
-        row = dict(intent)
-        row["requires_confirmation"] = True
-        row["project_id"] = project.id
-        pending.append(row)
+        if project.orchestration_mode == "auto_safe" and action.safe_auto is True:
+            continue
+        pending.append(action.to_dict())
     return pending
+
+
+def _research_action_from_payload(app: FastAPI, project: ResearchProject, payload: dict[str, Any]) -> ResearchAction:
+    requested_id = _payload_optional_text(payload, "action_id")
+    if requested_id:
+        for action in load_project_actions(project.id, _research_state_path(app)):
+            if action.id == requested_id:
+                return action
+        raise HTTPException(status_code=404, detail="research action not found")
+    requested_action = _payload_text(payload, "action")
+    for action in load_project_actions(project.id, _research_state_path(app), include_terminal=False):
+        if action.action == requested_action:
+            return action
+    return ResearchAction(
+        id=research_action_id(requested_action, project.id),
+        project_id=project.id,
+        run_id=project.active_run_id,
+        action=requested_action,
+        title=requested_action.replace("_", " ").title(),
+        reason="manual confirmation request",
+        status="pending",
+        safe_auto=requested_action == "probe_resources",
+        requires_confirmation=True,
+    )
 
 
 def _primary_research_project_for_run(app: FastAPI, run: ResearchRun) -> ResearchProject | None:
@@ -2057,6 +2143,7 @@ def _project_memory_payload(app: FastAPI, project: ResearchProject) -> dict[str,
         shards=shards,
         messages_by_run=messages_by_run,
         events=load_project_events(project.id, _research_state_path(app)),
+        actions=load_project_actions(project.id, _research_state_path(app)),
         dataset_plans=load_dataset_plans(project.id, _research_state_path(app)),
         readiness=load_server_readiness(project.id, _research_state_path(app)),
         resource_snapshots=load_resource_snapshots(_research_state_path(app)),
@@ -2080,6 +2167,7 @@ def _research_project_action_payload(
     workspace = _local_workspace_for_project(app, project)
     active_snapshot = active_code_snapshot_for_project(project, _research_state_path(app))
     dataset_plans = load_dataset_plans(project.id, _research_state_path(app))
+    actions = load_project_actions(project.id, _research_state_path(app))
     return {
         "project": project.to_dict(),
         "run": run.to_dict(),
@@ -2108,7 +2196,8 @@ def _research_project_action_payload(
             readiness=readiness,
             dispatch_decisions=decisions,
         ),
-        "pending_actions": [],
+        "actions": [action.to_dict() for action in actions],
+        "pending_actions": _pending_chat_actions(project, load_project_actions(project.id, _research_state_path(app), include_terminal=False)),
         "action_results": action_results,
     }
 

@@ -30,6 +30,7 @@ SHARD_STATUSES = {"draft", "ready", "queued", "dispatching", "running", "waiting
 ARTIFACT_STATUSES = {"not_collected", "collected", "partial", "failed"}
 RISK_LEVELS = {"low", "medium", "high"}
 ORCHESTRATION_MODES = {"manual", "suggest_next", "auto_safe", "budgeted_auto"}
+ACTION_STATUSES = {"pending", "completed", "failed", "rejected", "skipped"}
 RESOURCE_GPU_MODES = {"none", "preferred", "required"}
 RESOURCE_PROBE_STATUSES = {"ok", "partial", "failed"}
 SYNC_POLICIES = {"git_only", "git_plus_patch"}
@@ -231,6 +232,58 @@ class PlanPatch:
             status=_choice(_text(row.get("status"), "proposed"), PLAN_PATCH_STATUSES, "status"),
             created_at=_text(row.get("created_at"), now_iso()),
             applied_at=_optional_text(row.get("applied_at")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ResearchAction:
+    id: str
+    project_id: str
+    run_id: str | None
+    action: str
+    title: str
+    reason: str = ""
+    status: str = "pending"
+    safe_auto: bool = False
+    requires_confirmation: bool = True
+    risk: str = "low"
+    source_event_id: str | None = None
+    server_id: str | None = None
+    shard_id: str | None = None
+    payload: dict[str, Any] = field(default_factory=dict)
+    result: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
+    created_at: str = field(default_factory=now_iso)
+    updated_at: str = field(default_factory=now_iso)
+    completed_at: str | None = None
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any]) -> "ResearchAction":
+        payload = row.get("payload")
+        result = row.get("result")
+        return cls(
+            id=_required_text(row.get("id"), "id"),
+            project_id=_required_text(row.get("project_id"), "project_id"),
+            run_id=_optional_text(row.get("run_id")),
+            action=_required_text(row.get("action"), "action"),
+            title=_text(row.get("title"), row.get("action")),
+            reason=_text(row.get("reason"), ""),
+            status=_choice(_text(row.get("status"), "pending"), ACTION_STATUSES, "status"),
+            safe_auto=_bool(row.get("safe_auto"), False, "safe_auto"),
+            requires_confirmation=_bool(row.get("requires_confirmation"), True, "requires_confirmation"),
+            risk=_choice(_text(row.get("risk"), "low"), RISK_LEVELS, "risk"),
+            source_event_id=_optional_text(row.get("source_event_id")),
+            server_id=_optional_text(row.get("server_id")),
+            shard_id=_optional_text(row.get("shard_id")),
+            payload=payload if isinstance(payload, dict) else {},
+            result=result if isinstance(result, dict) else {},
+            error=_optional_text(row.get("error")),
+            created_at=_text(row.get("created_at"), now_iso()),
+            updated_at=_text(row.get("updated_at"), now_iso()),
+            completed_at=_optional_text(row.get("completed_at")),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1410,10 +1463,12 @@ def build_research_project_memory(
     dataset_plans: list[DatasetPlan],
     readiness: list[ServerReadiness],
     resource_snapshots: list[ResearchResourceSnapshot],
+    actions: list[ResearchAction] | None = None,
 ) -> dict[str, Any]:
     run_by_id = {run.id: run for run in runs}
     snapshot_by_server = {snapshot.server_id: snapshot for snapshot in resource_snapshots}
     dispatch_ledger = [_dispatch_memory_row(shard, run_by_id.get(shard.run_id)) for shard in sorted(shards, key=lambda row: row.created_at)]
+    action_rows = sorted(actions or [], key=lambda row: row.created_at)
     artifact_events = [event for event in events if event.type == "artifact_collected"]
     recent_messages = []
     for run_id, rows in messages_by_run.items():
@@ -1475,6 +1530,8 @@ def build_research_project_memory(
             "blocked_shards": sum(1 for shard in shards if shard.status == "blocked"),
             "collected_artifacts": sum(1 for shard in shards if shard.artifact_status == "collected"),
             "dataset_plans": len(dataset_plans),
+            "pending_actions": sum(1 for action in action_rows if action.status == "pending"),
+            "completed_actions": sum(1 for action in action_rows if action.status == "completed"),
             "recent_events": len(events),
         },
         "recent_messages": recent_messages,
@@ -1495,6 +1552,25 @@ def build_research_project_memory(
             for plan in dataset_plans
         ],
         "artifact_memory": artifact_memory,
+        "action_ledger": [
+            {
+                "id": action.id,
+                "run_id": action.run_id,
+                "action": action.action,
+                "title": action.title,
+                "status": action.status,
+                "safe_auto": action.safe_auto,
+                "requires_confirmation": action.requires_confirmation,
+                "server_id": action.server_id,
+                "shard_id": action.shard_id,
+                "reason": action.reason,
+                "error": action.error,
+                "created_at": action.created_at,
+                "updated_at": action.updated_at,
+                "completed_at": action.completed_at,
+            }
+            for action in action_rows[-50:]
+        ],
         "recent_events": [event.to_dict() for event in events[-20:]],
     }
 
@@ -1774,6 +1850,10 @@ def plan_patch_id() -> str:
     return f"patch-{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 100000:05d}"
 
 
+def research_action_id(action: str, project_id: str) -> str:
+    return f"act-{slugify(action, 'action')}-{slugify(project_id, 'project')}-{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 100000:05d}"
+
+
 def workspace_id(project_id: str) -> str:
     normalized_project_id = _required_text(project_id, "project_id")
     slug = slugify(normalized_project_id, "project")
@@ -1945,6 +2025,7 @@ def save_research_project(project: ResearchProject, path: Path | None = None) ->
     state.setdefault("code_snapshots", [snapshot.to_dict() for snapshot in load_code_snapshots(None, target)])
     state.setdefault("dataset_plans", [plan.to_dict() for plan in load_dataset_plans(None, target)])
     state.setdefault("readiness", [row.to_dict() for row in load_server_readiness(None, target)])
+    state.setdefault("actions", {})
     write_research_state(state, target)
     return saved
 
@@ -1974,6 +2055,7 @@ def save_local_workspace(workspace: LocalWorkspace, path: Path | None = None) ->
     state.setdefault("code_snapshots", [])
     state.setdefault("dataset_plans", [plan.to_dict() for plan in load_dataset_plans(None, target)])
     state.setdefault("readiness", [row.to_dict() for row in load_server_readiness(None, target)])
+    state.setdefault("actions", {})
     write_research_state(state, target)
     return saved
 
@@ -2002,6 +2084,7 @@ def save_code_snapshot(snapshot: CodeSnapshot, path: Path | None = None) -> Code
     state.setdefault("workspaces", [workspace.to_dict() for workspace in load_local_workspaces(target)])
     state.setdefault("dataset_plans", [plan.to_dict() for plan in load_dataset_plans(None, target)])
     state.setdefault("readiness", [row.to_dict() for row in load_server_readiness(None, target)])
+    state.setdefault("actions", {})
     write_research_state(state, target)
     return saved
 
@@ -2043,6 +2126,7 @@ def save_dataset_plan(plan: DatasetPlan, path: Path | None = None) -> DatasetPla
     state.setdefault("workspaces", [workspace.to_dict() for workspace in load_local_workspaces(target)])
     state.setdefault("code_snapshots", [snapshot.to_dict() for snapshot in load_code_snapshots(None, target)])
     state.setdefault("readiness", [row.to_dict() for row in load_server_readiness(None, target)])
+    state.setdefault("actions", {})
     write_research_state(state, target)
     return saved
 
@@ -2069,6 +2153,7 @@ def delete_dataset_plan(project_id: str, plan_id: str, path: Path | None = None)
     state.setdefault("workspaces", [workspace.to_dict() for workspace in load_local_workspaces(target)])
     state.setdefault("code_snapshots", [snapshot.to_dict() for snapshot in load_code_snapshots(None, target)])
     state.setdefault("readiness", [row.to_dict() for row in load_server_readiness(None, target)])
+    state.setdefault("actions", {})
     write_research_state(state, target)
     return [plan for plan in remaining if plan.project_id == project_id]
 
@@ -2101,6 +2186,7 @@ def save_server_readiness(readiness: ServerReadiness, path: Path | None = None) 
     state.setdefault("workspaces", [workspace.to_dict() for workspace in load_local_workspaces(target)])
     state.setdefault("code_snapshots", [snapshot.to_dict() for snapshot in load_code_snapshots(None, target)])
     state.setdefault("dataset_plans", [plan.to_dict() for plan in load_dataset_plans(None, target)])
+    state.setdefault("actions", {})
     write_research_state(state, target)
     return saved
 
@@ -2215,6 +2301,39 @@ def save_plan_patch(patch: PlanPatch, path: Path | None = None) -> PlanPatch:
     state.setdefault("runs", [run.to_dict() for run in load_research_runs(target)])
     state.setdefault("shards", {})
     state.setdefault("events", {})
+    state.setdefault("actions", {})
+    write_research_state(state, target)
+    return saved
+
+
+def load_project_actions(project_id: str, path: Path | None = None, include_terminal: bool = True) -> list[ResearchAction]:
+    rows = load_research_state(path).get("actions", {}).get(project_id)
+    actions = [ResearchAction.from_dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    if include_terminal:
+        return actions
+    return [action for action in actions if action.status == "pending"]
+
+
+def save_project_action(action: ResearchAction, path: Path | None = None) -> ResearchAction:
+    target = path or STATE_FILE
+    state = load_research_state(target)
+    actions = state.setdefault("actions", {})
+    rows = [row for row in load_project_actions(action.project_id, target) if row.id != action.id]
+    saved = ResearchAction.from_dict(
+        {
+            **action.to_dict(),
+            "updated_at": now_iso(),
+            "completed_at": action.completed_at or (now_iso() if action.status in {"completed", "failed", "rejected", "skipped"} else None),
+        }
+    )
+    rows.append(saved)
+    rows.sort(key=lambda row: row.created_at)
+    actions[action.project_id] = [row.to_dict() for row in rows[-500:]]
+    state.setdefault("projects", [project.to_dict() for project in load_research_projects(target)])
+    state.setdefault("runs", [run.to_dict() for run in load_research_runs(target)])
+    state.setdefault("shards", {})
+    state.setdefault("events", {})
+    state.setdefault("patches", {})
     write_research_state(state, target)
     return saved
 

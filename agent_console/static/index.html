@@ -1817,6 +1817,7 @@
       researchNextActions: [],
       researchPendingActions: [],
       researchActionResults: [],
+      researchActions: [],
       researchWorkspace: null,
       researchCodeSnapshot: null,
       researchCodeSnapshots: [],
@@ -3553,8 +3554,9 @@
       const pendingHtml = pending.map((action) => `
         <div class="research-card">
           <strong>${escapeHtml(action.title || action.action || "pending action")}</strong>
+          <div class="screen-status">${escapeHtml(action.status || "pending")} | ${escapeHtml(action.action || "")}</div>
           <div class="muted">${escapeHtml(action.reason || "")}</div>
-          <button class="button compact" type="button" data-research-confirm-action="${escapeHtml(action.action || "")}">Confirm</button>
+          <button class="button compact" type="button" data-research-confirm-action="${escapeHtml(action.action || "")}" data-research-confirm-action-id="${escapeHtml(action.id || "")}">Confirm</button>
         </div>
       `).join("");
       const actionHtml = actions.slice(0, 5).map((action) => {
@@ -3779,6 +3781,7 @@
         state.researchResourceSnapshots = data.resource_snapshots || [];
         state.researchDispatchDecisions = data.dispatch_decisions || [];
         state.researchNextActions = data.next_actions || [];
+        state.researchActions = data.actions || [];
         state.researchPendingActions = data.pending_actions || [];
         state.researchActionResults = data.action_results || [];
         state.researchWorkspace = data.workspace || state.researchWorkspace || null;
@@ -4037,13 +4040,13 @@
       renderResearchTerminal();
     }
 
-    async function confirmResearchAction(action) {
-      if (!action) return;
+    async function confirmResearchAction(action, actionId) {
+      if (!action && !actionId) return;
       try {
         const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/actions/confirm`), {
           method: "POST",
           headers: { "Accept": "application/json", "Content-Type": "application/json" },
-          body: JSON.stringify({ action }),
+          body: JSON.stringify(actionId ? { action_id: actionId } : { action }),
         });
         const data = await parseResearchJsonResponse(response);
         state.researchProject = data.project || state.researchProject;
@@ -4060,6 +4063,7 @@
         state.researchNextActions = data.next_actions || [];
         state.researchPendingActions = data.pending_actions || [];
         state.researchActionResults = data.action_results || [];
+        state.researchActions = data.actions || state.researchActions || [];
         state.researchWorkspace = data.workspace || state.researchWorkspace || null;
         state.researchCodeSnapshot = data.code_snapshot || state.researchCodeSnapshot || null;
         state.researchCodeSnapshots = data.code_snapshots || state.researchCodeSnapshots || [];
@@ -4779,7 +4783,10 @@
         }
         const confirmAction = event.target.closest("[data-research-confirm-action]");
         if (confirmAction) {
-          confirmResearchAction(confirmAction.getAttribute("data-research-confirm-action"));
+          confirmResearchAction(
+            confirmAction.getAttribute("data-research-confirm-action"),
+            confirmAction.getAttribute("data-research-confirm-action-id"),
+          );
           return;
         }
         if (event.target.closest("[data-research-operations-toggle]")) {

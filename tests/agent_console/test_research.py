@@ -18,6 +18,7 @@ from agent_console.research import (
     ResearchIntent,
     ResearchProject,
     ResearchBudget,
+    ResearchAction,
     ResearchResourceSnapshot,
     ResearchRun,
     ResearchServer,
@@ -44,6 +45,7 @@ from agent_console.research import (
     load_or_create_research_project,
     load_plan_patches,
     load_project_events,
+    load_project_actions,
     load_research_projects,
     load_resource_snapshots,
     load_research_runs,
@@ -60,6 +62,7 @@ from agent_console.research import (
     save_local_workspace,
     save_plan_patch,
     save_research_project,
+    save_project_action,
     save_resource_snapshot,
     save_server_readiness,
     save_research_run,
@@ -1304,6 +1307,46 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(ready_actions[0]["action"], "review_dispatch")
         self.assertEqual(ready_actions[0]["shard_id"], "shard-smoke")
         self.assertEqual(ready_actions[0]["server_id"], "gpu-a")
+
+    def test_research_action_ledger_round_trip_and_updates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            action = save_project_action(
+                ResearchAction(
+                    id="act-probe",
+                    project_id="current",
+                    run_id="rt-current",
+                    action="probe_resources",
+                    title="Probe live server resources",
+                    reason="user asked to inspect server resources",
+                    status="pending",
+                    safe_auto=True,
+                    requires_confirmation=True,
+                    source_event_id="evt-user",
+                ),
+                path,
+            )
+
+            self.assertEqual(action.status, "pending")
+            self.assertEqual(action.action, "probe_resources")
+            self.assertTrue(action.requires_confirmation)
+
+            updated = save_project_action(
+                ResearchAction.from_dict(
+                    {
+                        **action.to_dict(),
+                        "status": "completed",
+                        "result": {"snapshots": 1},
+                    }
+                ),
+                path,
+            )
+            rows = load_project_actions("current", path)
+
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].id, "act-probe")
+            self.assertEqual(rows[0].status, "completed")
+            self.assertEqual(updated.result["snapshots"], 1)
 
     def test_generate_plan_patch_updates_intent_and_creates_idempotent_shards(self):
         project = ResearchProject(

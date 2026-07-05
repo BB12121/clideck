@@ -953,7 +953,10 @@ class AgentConsoleServerTests(unittest.TestCase):
             self.assertEqual(suggest.status_code, 200)
             self.assertEqual(suggest_data["project"]["orchestration_mode"], "suggest_next")
             self.assertEqual(suggest_data["action_results"], [])
+            self.assertIn("actions", suggest_data)
+            self.assertEqual(suggest_data["actions"][0]["status"], "pending")
             self.assertEqual(suggest_data["pending_actions"][0]["action"], "probe_resources")
+            self.assertEqual(suggest_data["pending_actions"][0]["id"], suggest_data["actions"][0]["id"])
             self.assertTrue(suggest_data["pending_actions"][0]["requires_confirmation"])
             probe.assert_not_called()
 
@@ -989,6 +992,7 @@ class AgentConsoleServerTests(unittest.TestCase):
             self.assertEqual(auto_data["pending_actions"], [])
             self.assertEqual(auto_data["action_results"][0]["action"], "probe_resources")
             self.assertEqual(auto_data["action_results"][0]["status"], "completed")
+            self.assertEqual(auto_data["actions"][0]["status"], "completed")
             self.assertEqual(auto_data["resource_snapshots"][0]["server_id"], "gpu-a")
             probe.assert_called_once_with("alice@gpu-a", "/repo", password=None, timeout_seconds=15)
 
@@ -1014,7 +1018,9 @@ class AgentConsoleServerTests(unittest.TestCase):
                 },
             )
             self.assertEqual(chat.status_code, 200)
-            self.assertEqual(chat.json()["pending_actions"][0]["action"], "probe_resources")
+            pending_action = chat.json()["pending_actions"][0]
+            self.assertEqual(pending_action["action"], "probe_resources")
+            self.assertEqual(chat.json()["actions"][0]["status"], "pending")
 
             with patch.object(
                 server,
@@ -1034,13 +1040,16 @@ class AgentConsoleServerTests(unittest.TestCase):
             ) as probe:
                 confirmed = client.post(
                     "/api/research/projects/confirm-project/actions/confirm",
-                    json={"action": "probe_resources"},
+                    json={"action_id": pending_action["id"]},
                 )
 
             data = confirmed.json()
             self.assertEqual(confirmed.status_code, 200)
             self.assertEqual(data["action_results"][0]["action"], "probe_resources")
             self.assertEqual(data["action_results"][0]["status"], "completed")
+            self.assertEqual(data["action_results"][0]["action_id"], pending_action["id"])
+            self.assertEqual(data["actions"][0]["id"], pending_action["id"])
+            self.assertEqual(data["actions"][0]["status"], "completed")
             self.assertEqual(data["resource_snapshots"][0]["server_id"], "gpu-a")
             self.assertTrue(data["next_actions"])
             self.assertNotEqual(data["next_actions"][0]["action"], "probe_resources")
