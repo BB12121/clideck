@@ -108,6 +108,19 @@ class StaticUiTests(unittest.TestCase):
             html,
         )
 
+    def test_research_followup_resource_preview_ui_markers_exist(self):
+        html = STATIC_HTML.read_text(encoding="utf-8")
+
+        self.assertIn("function renderResearchResourcePreview", html)
+        self.assertIn("resource_preview", html)
+        self.assertIn("Resource fit", html)
+        self.assertIn("research-resource-preview", html)
+        self.assertIn("renderResearchResourcePreview(result.resource_preview)", html)
+        self.assertRegex(
+            html,
+            r"@media \(max-width: 900px\)[\s\S]*?\.research-resource-preview-row \{\s+grid-template-columns: 1fr;",
+        )
+
     def test_research_workspace_ui_markers_exist(self):
         html = STATIC_HTML.read_text(encoding="utf-8")
 

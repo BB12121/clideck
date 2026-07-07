@@ -342,6 +342,23 @@
       overflow-wrap: anywhere;
     }
 
+    .research-resource-preview {
+      display: grid;
+      gap: 6px;
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid var(--line-soft);
+    }
+
+    .research-resource-preview-row {
+      display: grid;
+      grid-template-columns: minmax(120px, 1fr) minmax(64px, auto) minmax(96px, auto) minmax(180px, 1.3fr);
+      gap: 8px;
+      align-items: start;
+      font-size: 12px;
+      line-height: 1.35;
+    }
+
     .research-table {
       width: 100%;
       border-collapse: collapse;
@@ -1306,6 +1323,10 @@
 
     @media (max-width: 900px) {
       .research-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .research-resource-preview-row {
         grid-template-columns: 1fr;
       }
 
@@ -3643,6 +3664,26 @@
       `;
     }
 
+    function renderResearchResourcePreview(preview) {
+      if (!Array.isArray(preview) || !preview.length) return "";
+      return `
+        <div class="research-resource-preview">
+          <div class="screen-status">Resource fit</div>
+          ${preview.map((row) => {
+            const notes = [...(row.reasons || []), ...(row.blocking_reasons || [])].filter(Boolean);
+            return `
+              <div class="research-resource-preview-row">
+                <strong>${escapeHtml(row.shard_id || "shard")}</strong>
+                <span>${escapeHtml(row.decision || "hold")}</span>
+                <span>${escapeHtml(row.server_id || "unassigned")}</span>
+                <span class="muted">${escapeHtml(notes.join("; ") || "no resource notes")}</span>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      `;
+    }
+
     function renderResearchNextActions() {
       if (!els.researchNextActions) return;
       const actions = state.researchNextActions || [];
@@ -3656,6 +3697,7 @@
         <div class="research-card">
           <strong>${escapeHtml(result.action || "action")} - ${escapeHtml(result.status || "completed")}</strong>
           <div class="muted">${escapeHtml(Array.isArray(result.snapshots) ? `${result.snapshots.length} server snapshots updated` : "")}</div>
+          ${renderResearchResourcePreview(result.resource_preview)}
         </div>
       `).join("");
       const pendingHtml = pending.map((action) => `
