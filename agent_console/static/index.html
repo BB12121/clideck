@@ -3632,15 +3632,22 @@
       if (!els.researchLoopStatus) return;
       const memory = state.researchMemory || {};
       const loop = memory.loop_status || {};
+      const workflow = memory.aris_workflow || {};
+      const deliverables = Array.isArray(workflow.expected_deliverables) ? workflow.expected_deliverables.slice(0, 4) : [];
       const blockedBy = Array.isArray(loop.blocked_by) ? loop.blocked_by : [];
       const recommendations = Array.isArray(loop.recommended_actions) ? loop.recommended_actions.slice(0, 3) : [];
-      if (!loop.stage) {
+      if (!loop.stage && !workflow.phase) {
         els.researchLoopStatus.innerHTML = `<div class="muted">Loop status appears after the project context is loaded.</div>`;
         return;
       }
       els.researchLoopStatus.innerHTML = `
         <div class="research-card">
-          <strong>${escapeHtml(loop.stage)}</strong>
+          <strong>ARIS Phase</strong>
+          <div class="screen-status">${escapeHtml([workflow.workflow, workflow.phase, workflow.gate ? `gate ${workflow.gate}` : ""].filter(Boolean).join(" | ") || "aris_workflow pending")}</div>
+          <div class="muted">expected_deliverables: ${escapeHtml(deliverables.length ? deliverables.join(", ") : "waiting for workflow context")}</div>
+        </div>
+        <div class="research-card">
+          <strong>${escapeHtml(loop.stage || workflow.phase || "Loop Status")}</strong>
           <div class="screen-status">${escapeHtml(blockedBy.length ? `blocked_by: ${blockedBy.join(", ")}` : "no blocking gate")}</div>
           <div class="muted">${escapeHtml(loop.stage_reason || "")}</div>
         </div>

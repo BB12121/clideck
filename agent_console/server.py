@@ -59,6 +59,7 @@ from agent_console.research import (
     active_code_snapshot_for_project,
     code_snapshot_patch_relative_dir,
     apply_plan_patch,
+    build_aris_workflow_state,
     build_research_plan_preview,
     build_research_project_memory,
     build_research_loop_status,
@@ -2046,6 +2047,8 @@ def _build_aris_manager_prompt(
     schema = {
         "assistant_summary": "short user-facing response",
         "manager_stage": "project_status | paper_understanding | baseline_reproduction | idea_discovery | experiment_planning | running | analysis",
+        "workflow_phase": "copy or refine controller_context.aris_workflow.phase",
+        "workflow_gate": "copy or refine controller_context.aris_workflow.gate",
         "plan_operations": [
             {"op": "update_intent", "path": "/direction", "value": "research direction"},
             {"op": "update_intent", "path": "/constraints/-", "value": "constraint"},
@@ -2092,6 +2095,7 @@ def _build_aris_manager_prompt(
             "You are the ARIS Manager for a CliDeck Research Terminal project.",
             "Manage the research process as the local controller: understand papers/repos, plan baseline reproduction, discover ideas, refine experiments, monitor workers, collect artifacts, and decide next safe orchestration intents.",
             "Use ARIS workflow names when useful: research-lit, idea-discovery, research-refine, experiment-plan, experiment-bridge, experiment-queue, monitor-experiment, analyze-results, result-to-claim, research-review.",
+            "Keep the project aligned to controller_context.aris_workflow: return workflow_phase and workflow_gate, and make plan/actions advance that ARIS phase instead of skipping gates.",
             "This is a normal multi-turn project conversation. If the user asks for status, explanation, or clarification, answer in assistant_summary and return plan_operations: [] unless a concrete project state change is needed.",
             "Use actions only as orchestration intents for CliDeck to show or confirm. Allowed actions are probe_resources, prepare_server, schedule, monitor, collect_artifacts, analyze_results, and plan_followups.",
             "For plan_followups actions, you may include action.plan_operations with proposed follow-up shards derived from analysis_memory; CliDeck applies them only after the user confirms the action.",
@@ -2135,6 +2139,7 @@ def _aris_manager_controller_context(app: FastAPI, project: ResearchProject, mem
         "analysis_memory": memory.get("analysis_memory") if isinstance(memory.get("analysis_memory"), list) else [],
         "completion_memory": completion_rows[-20:],
         "loop_status": memory.get("loop_status") if isinstance(memory.get("loop_status"), dict) else {},
+        "aris_workflow": memory.get("aris_workflow") if isinstance(memory.get("aris_workflow"), dict) else {},
         "suggested_next_actions": suggested_next_actions[:10],
         "approvals": _research_manager_approvals(app, thread_id),
         "timeline": _research_manager_timeline(app, thread_id, limit=20),
@@ -3737,12 +3742,13 @@ def _project_memory_payload(app: FastAPI, project: ResearchProject) -> dict[str,
     resource_snapshots = load_resource_snapshots(_research_state_path(app))
     actions = load_project_actions(project.id, _research_state_path(app))
     research_servers = load_research_servers(_research_servers_path(app))
+    events = load_project_events(project.id, _research_state_path(app))
     memory = build_research_project_memory(
         project=project,
         runs=runs,
         shards=shards,
         messages_by_run=messages_by_run,
-        events=load_project_events(project.id, _research_state_path(app)),
+        events=events,
         actions=actions,
         dataset_plans=dataset_plans,
         readiness=readiness,
@@ -3782,6 +3788,14 @@ def _project_memory_payload(app: FastAPI, project: ResearchProject) -> dict[str,
         next_actions=next_actions,
         analysis_memory=memory.get("analysis_memory") if isinstance(memory.get("analysis_memory"), list) else [],
         pending_actions=load_project_actions(project.id, _research_state_path(app), include_terminal=False),
+    )
+    memory["aris_workflow"] = build_aris_workflow_state(
+        project=project,
+        run=run,
+        shards=shards,
+        events=events,
+        analysis_memory=memory.get("analysis_memory") if isinstance(memory.get("analysis_memory"), list) else [],
+        loop_status=memory["loop_status"],
     )
     return {"project": project.to_dict(), "memory": memory}
 

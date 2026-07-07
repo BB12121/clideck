@@ -28,6 +28,7 @@ from agent_console.research import (
     active_code_snapshot_for_project,
     apply_plan_patch,
     append_project_event,
+    build_aris_workflow_state,
     build_research_project_memory,
     build_research_loop_status,
     build_research_next_actions,
@@ -1748,6 +1749,83 @@ class ResearchModelPersistenceTests(unittest.TestCase):
 
         ambiguous = build_research_loop_status(shards=[shard, second_shard], **common)
         self.assertNotIn("confirm_action_id", ambiguous["recommended_actions"][0])
+
+    def test_build_aris_workflow_state_tracks_research_phases_and_gates(self):
+        project = ResearchProject(id="current", title="Current", active_run_id="rt-current")
+        run = ResearchRun(id="rt-current", title="Current", objective="Find ideas and run experiments")
+
+        empty = build_aris_workflow_state(
+            project=project,
+            run=run,
+            shards=[],
+            events=[],
+            analysis_memory=[],
+            loop_status={"stage": "experiment_planning"},
+        )
+        self.assertEqual(empty["workflow"], "idea_discovery")
+        self.assertEqual(empty["phase"], "idea_discovery")
+        self.assertEqual(empty["gate"], "generate_research_plan")
+        self.assertIn("idea-stage/IDEA_REPORT.md", empty["expected_deliverables"])
+
+        planned = build_aris_workflow_state(
+            project=project,
+            run=run,
+            shards=[ResearchShard(id="shard-plan", run_id="rt-current", title="Plan", phase="experiment_plan")],
+            events=[],
+            analysis_memory=[],
+            loop_status={"stage": "server_readiness"},
+        )
+        self.assertEqual(planned["workflow"], "experiment_plan")
+        self.assertEqual(planned["phase"], "experiment_plan")
+        self.assertEqual(planned["gate"], "prepare_servers")
+        self.assertIn("refine-logs/EXPERIMENT_PLAN.md", planned["expected_deliverables"])
+
+        running = build_aris_workflow_state(
+            project=project,
+            run=run,
+            shards=[ResearchShard(id="shard-run", run_id="rt-current", title="Run", phase="experiment_bridge", status="running")],
+            events=[],
+            analysis_memory=[],
+            loop_status={"stage": "running_experiments"},
+        )
+        self.assertEqual(running["workflow"], "execution")
+        self.assertEqual(running["phase"], "monitor_experiment")
+        self.assertEqual(running["gate"], "wait_for_completion")
+
+        analysis = build_aris_workflow_state(
+            project=project,
+            run=run,
+            shards=[
+                ResearchShard(
+                    id="shard-collected",
+                    run_id="rt-current",
+                    title="Collected",
+                    phase="experiment_bridge",
+                    status="collected",
+                    artifact_status="collected",
+                )
+            ],
+            events=[],
+            analysis_memory=[],
+            loop_status={"stage": "analyze_results"},
+        )
+        self.assertEqual(analysis["workflow"], "analysis")
+        self.assertEqual(analysis["phase"], "analyze_results")
+        self.assertEqual(analysis["gate"], "create_analysis")
+        self.assertIn("analysis/RESULT_ANALYSIS.md", analysis["expected_deliverables"])
+
+        followup = build_aris_workflow_state(
+            project=project,
+            run=run,
+            shards=[ResearchShard(id="shard-collected", run_id="rt-current", title="Collected", phase="experiment_bridge", status="collected")],
+            events=[],
+            analysis_memory=[{"shard_id": "shard-collected", "summary": "baseline works"}],
+            loop_status={"stage": "plan_followups"},
+        )
+        self.assertEqual(followup["workflow"], "followup")
+        self.assertEqual(followup["phase"], "result_to_claim")
+        self.assertEqual(followup["gate"], "plan_next_round")
+        self.assertIn("analysis/RESULT_TO_CLAIM.md", followup["expected_deliverables"])
 
     def test_research_action_ledger_round_trip_and_updates(self):
         with tempfile.TemporaryDirectory() as tmp:

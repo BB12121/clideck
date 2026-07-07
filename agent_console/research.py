@@ -1698,6 +1698,109 @@ def _best_free_vram_gb(snapshot: ResearchResourceSnapshot | None) -> int | None:
     return max(int((gpu.memory_free_mb or 0) / 1024) for gpu in snapshot.gpus)
 
 
+def build_aris_workflow_state(
+    *,
+    project: ResearchProject,
+    run: ResearchRun | None,
+    shards: list[ResearchShard],
+    events: list[ProjectEvent],
+    analysis_memory: list[dict[str, Any]] | None,
+    loop_status: dict[str, Any] | None,
+) -> dict[str, Any]:
+    loop_stage = _text((loop_status or {}).get("stage"), "")
+    shard_phases = {shard.phase for shard in shards if shard.phase}
+    event_types = {event.type for event in events}
+    analyzed = bool(analysis_memory)
+    active = any(shard.status in ACTIVE_SHARD_STATUSES for shard in shards)
+    collected_unanalyzed = any(
+        shard.artifact_status == "collected"
+        and shard.status in {"completed", "collected"}
+        and not any(isinstance(row, dict) and row.get("shard_id") == shard.id for row in analysis_memory or [])
+        for shard in shards
+    )
+    finished_uncollected = any(
+        shard.status in {"completed", "failed"} and shard.artifact_status in {"not_collected", "failed", "partial"}
+        for shard in shards
+    )
+
+    if "experiment_plan" in shard_phases and loop_stage in {"server_readiness", "resource_probe", "dispatch_review", "experiment_planning"}:
+        workflow = "experiment_plan"
+        phase = "experiment_plan"
+        gate = "prepare_servers" if loop_stage == "server_readiness" else "schedule_or_prepare"
+        deliverables = ["refine-logs/EXPERIMENT_PLAN.md", "refine-logs/EXPERIMENT_TRACKER.md"]
+    elif loop_stage in {"workspace_setup", "code_snapshot", "server_setup", "server_readiness", "resource_probe"}:
+        workflow = "reproduction"
+        phase = {
+            "workspace_setup": "paper_understanding",
+            "code_snapshot": "baseline_reproduction",
+            "server_setup": "server_setup",
+            "server_readiness": "environment_readiness",
+            "resource_probe": "resource_probe",
+        }.get(loop_stage, "baseline_reproduction")
+        gate = {
+            "workspace_setup": "bind_workspace",
+            "code_snapshot": "create_code_snapshot",
+            "server_setup": "configure_servers",
+            "server_readiness": "prepare_servers",
+            "resource_probe": "probe_resources",
+        }.get(loop_stage, "prepare_reproduction")
+        deliverables = ["RESEARCH_BRIEF.md", "reproduction/BASELINE_NOTES.md"]
+    elif loop_stage in {"running_experiments"} or active:
+        workflow = "execution"
+        phase = "monitor_experiment"
+        gate = "wait_for_completion"
+        deliverables = ["runs/EXPERIMENT_TRACKER.md", "results/raw_artifacts/"]
+    elif loop_stage in {"collect_results"} or finished_uncollected:
+        workflow = "execution"
+        phase = "collect_artifacts"
+        gate = "collect_results"
+        deliverables = ["artifact-manifest.json", "results/raw_artifacts/"]
+    elif loop_stage in {"analyze_results"} or collected_unanalyzed:
+        workflow = "analysis"
+        phase = "analyze_results"
+        gate = "create_analysis"
+        deliverables = ["analysis/RESULT_ANALYSIS.md", "analysis/METRICS_TABLE.md"]
+    elif loop_stage in {"plan_followups"} or analyzed or "analysis_created" in event_types:
+        workflow = "followup"
+        phase = "result_to_claim"
+        gate = "plan_next_round"
+        deliverables = ["analysis/RESULT_TO_CLAIM.md", "refine-logs/NEXT_EXPERIMENT_PLAN.md"]
+    elif "experiment_plan" in shard_phases:
+        workflow = "experiment_plan"
+        phase = "experiment_plan"
+        gate = "prepare_servers"
+        deliverables = ["refine-logs/EXPERIMENT_PLAN.md", "refine-logs/EXPERIMENT_TRACKER.md"]
+    elif shards:
+        workflow = "experiment_plan"
+        phase = "experiment_bridge"
+        gate = "schedule_or_prepare"
+        deliverables = ["refine-logs/EXPERIMENT_TRACKER.md"]
+    else:
+        workflow = "idea_discovery"
+        phase = "idea_discovery"
+        gate = "generate_research_plan"
+        deliverables = ["idea-stage/IDEA_REPORT.md", "refine-logs/FINAL_PROPOSAL.md", "refine-logs/EXPERIMENT_PLAN.md"]
+
+    return {
+        "workflow": workflow,
+        "phase": phase,
+        "gate": gate,
+        "stage": loop_stage or phase,
+        "expected_deliverables": deliverables,
+        "evidence": {
+            "project_id": project.id,
+            "run_id": run.id if run else project.active_run_id,
+            "loop_stage": loop_stage,
+            "shards": len(shards),
+            "shard_phases": sorted(shard_phases),
+            "active_shards": sum(1 for shard in shards if shard.status in ACTIVE_SHARD_STATUSES),
+            "finished_uncollected": int(finished_uncollected),
+            "collected_unanalyzed": int(collected_unanalyzed),
+            "analysis_reports": len(analysis_memory or []),
+        },
+    }
+
+
 def build_research_loop_status(
     *,
     project: ResearchProject,
