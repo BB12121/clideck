@@ -4,6 +4,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from agent_console.config import HostConfig
@@ -1644,6 +1645,109 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         )
         self.assertEqual(followup["stage"], "plan_followups")
         self.assertEqual(followup["recommended_actions"][0]["action"], "plan_followups")
+
+    def test_build_research_loop_status_links_pending_actions_for_confirmation(self):
+        project = ResearchProject(id="current", title="Current", active_run_id="rt-current")
+        run = ResearchRun(id="rt-current", title="Current", objective="Reproduce and explore")
+        server = ResearchServer(id="gpu-a", label="GPU A", ssh="gpu", remote_cwd="/repo")
+        workspace = LocalWorkspace(id="ws-current", project_id="current", local_root="D:/repo", git_remote="https://example/repo.git", git_commit="abc123")
+        snapshot = CodeSnapshot(
+            id="snap-current",
+            project_id="current",
+            workspace_id="ws-current",
+            git_remote="https://example/repo.git",
+            branch="main",
+            commit="abc123",
+        )
+        shard = ResearchShard(
+            id="shard-done",
+            run_id="rt-current",
+            title="Done",
+            phase="experiment_bridge",
+            status="completed",
+            server_id="gpu-a",
+        )
+        pending_collect = ResearchAction(
+            id="act-collect",
+            project_id="current",
+            run_id="rt-current",
+            action="collect_artifacts",
+            title="Collect shard artifacts",
+            status="pending",
+            server_id="gpu-a",
+            shard_id="shard-done",
+            requires_confirmation=True,
+        )
+        completed_collect = replace(pending_collect, id="act-old", status="completed")
+
+        status = build_research_loop_status(
+            project=project,
+            run=run,
+            workspace=workspace,
+            code_snapshot=snapshot,
+            dataset_plans=[],
+            readiness=[ServerReadiness(project_id="current", server_id="gpu-a", remote_workspace="/repo", status="ready")],
+            shards=[shard],
+            servers=[server],
+            next_actions=[{"action": "collect_artifacts", "server_id": "gpu-a", "shard_id": "shard-done"}],
+            analysis_memory=[],
+            pending_actions=[completed_collect, pending_collect],
+        )
+
+        self.assertEqual(status["stage"], "collect_results")
+        self.assertEqual(status["recommended_actions"][0]["confirm_action_id"], "act-collect")
+        self.assertTrue(status["recommended_actions"][0]["confirmable"])
+        self.assertTrue(status["recommended_actions"][0]["requires_confirmation"])
+
+    def test_build_research_loop_status_links_global_pending_action_only_when_unambiguous(self):
+        project = ResearchProject(id="current", title="Current", active_run_id="rt-current")
+        run = ResearchRun(id="rt-current", title="Current", objective="Reproduce and explore")
+        server = ResearchServer(id="gpu-a", label="GPU A", ssh="gpu", remote_cwd="/repo")
+        workspace = LocalWorkspace(id="ws-current", project_id="current", local_root="D:/repo", git_remote="https://example/repo.git", git_commit="abc123")
+        snapshot = CodeSnapshot(
+            id="snap-current",
+            project_id="current",
+            workspace_id="ws-current",
+            git_remote="https://example/repo.git",
+            branch="main",
+            commit="abc123",
+        )
+        shard = ResearchShard(
+            id="shard-done",
+            run_id="rt-current",
+            title="Done",
+            phase="experiment_bridge",
+            status="completed",
+            server_id="gpu-a",
+        )
+        second_shard = replace(shard, id="shard-second", title="Second")
+        global_collect = ResearchAction(
+            id="act-collect-all",
+            project_id="current",
+            run_id="rt-current",
+            action="collect_artifacts",
+            title="Collect shard artifacts",
+            status="pending",
+            requires_confirmation=True,
+        )
+        common = {
+            "project": project,
+            "run": run,
+            "workspace": workspace,
+            "code_snapshot": snapshot,
+            "dataset_plans": [],
+            "readiness": [ServerReadiness(project_id="current", server_id="gpu-a", remote_workspace="/repo", status="ready")],
+            "servers": [server],
+            "next_actions": [{"action": "collect_artifacts", "server_id": "gpu-a", "shard_id": "shard-done"}],
+            "analysis_memory": [],
+            "pending_actions": [global_collect],
+        }
+
+        single = build_research_loop_status(shards=[shard], **common)
+        self.assertEqual(single["recommended_actions"][0]["confirm_action_id"], "act-collect-all")
+
+        ambiguous = build_research_loop_status(shards=[shard, second_shard], **common)
+        self.assertNotIn("confirm_action_id", ambiguous["recommended_actions"][0])
 
     def test_research_action_ledger_round_trip_and_updates(self):
         with tempfile.TemporaryDirectory() as tmp:

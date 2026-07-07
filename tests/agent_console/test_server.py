@@ -3057,6 +3057,90 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertTrue(any(event["type"] == "artifact_collected" for event in data["events"]))
         collect.assert_called_once()
 
+    def test_research_loop_status_links_chat_pending_action_confirmation(self):
+        from agent_console import server
+        from agent_console.research import CodeSnapshot, LocalWorkspace, ResearchProject, ResearchShard, ServerReadiness
+        from agent_console.research import save_code_snapshot, save_local_workspace, save_research_project, save_research_shards, save_server_readiness
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/srv/repro"},
+            )
+            client.post("/api/research/runs", json={"id": "rt-loop", "title": "Loop", "objective": "Close the loop"})
+            save_research_project(
+                ResearchProject(
+                    id="loop-project",
+                    title="Loop",
+                    active_run_id="rt-loop",
+                    local_workspace_id="ws-loop",
+                    active_code_snapshot_id="snap-loop",
+                ),
+                state_path,
+            )
+            save_local_workspace(
+                LocalWorkspace(
+                    id="ws-loop",
+                    project_id="loop-project",
+                    local_root="D:/repo",
+                    git_remote="https://example/repo.git",
+                    git_commit="abc123",
+                ),
+                state_path,
+            )
+            save_code_snapshot(
+                CodeSnapshot(
+                    id="snap-loop",
+                    project_id="loop-project",
+                    workspace_id="ws-loop",
+                    git_remote="https://example/repo.git",
+                    branch="main",
+                    commit="abc123",
+                ),
+                state_path,
+            )
+            save_server_readiness(
+                ServerReadiness(project_id="loop-project", server_id="gpu-a", remote_workspace="/srv/repro", status="ready"),
+                state_path,
+            )
+            save_research_shards(
+                "rt-loop",
+                [
+                    ResearchShard(
+                        id="shard-done",
+                        run_id="rt-loop",
+                        title="Done",
+                        phase="experiment_bridge",
+                        status="completed",
+                        server_id="gpu-a",
+                        remote_cwd="/srv/repro",
+                    ),
+                ],
+                state_path,
+            )
+            chat = client.post(
+                "/api/research/projects/chat",
+                json={
+                    "project_id": "loop-project",
+                    "message": "Collect results.",
+                    "orchestration_mode": "suggest_next",
+                },
+            )
+
+        data = chat.json()
+        self.assertEqual(chat.status_code, 200)
+        pending_action = data["pending_actions"][0]
+        loop_action = data["memory"]["loop_status"]["recommended_actions"][0]
+        self.assertEqual(loop_action["action"], "collect_artifacts")
+        self.assertEqual(loop_action["confirm_action_id"], pending_action["id"])
+        self.assertTrue(loop_action["confirmable"])
+
     def test_research_project_confirm_collect_action_suggests_analysis_when_results_are_ready(self):
         from agent_console import server
         from agent_console.research import ResearchProject, ResearchShard

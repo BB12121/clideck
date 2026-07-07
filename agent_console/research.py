@@ -1710,6 +1710,7 @@ def build_research_loop_status(
     servers: list[ResearchServer],
     next_actions: list[dict[str, Any]],
     analysis_memory: list[dict[str, Any]] | None = None,
+    pending_actions: list[ResearchAction] | None = None,
 ) -> dict[str, Any]:
     enabled_servers = [server for server in servers if server.enabled]
     ready_servers = [row for row in readiness if row.status == "ready"]
@@ -1729,6 +1730,15 @@ def build_research_loop_status(
         for shard in shards
         if shard.status in {"completed", "collected"} and shard.artifact_status == "collected" and shard.id not in analyzed_shard_ids
     ]
+    action_target_counts = {
+        "monitor": len(active_shards),
+        "collect_artifacts": len(finished_uncollected),
+        "analyze_results": len(collected_unanalyzed),
+        "plan_followups": len([shard for shard in shards if shard.id in analyzed_shard_ids]),
+        "prepare_server": len([server for server in enabled_servers if all(row.server_id != server.id for row in readiness)]),
+        "probe_resources": len(enabled_servers),
+        "schedule": len([row for row in next_actions if isinstance(row, dict) and row.get("action") in {"review_dispatch", "schedule"}]),
+    }
     next_action_names = [str(row.get("action") or "") for row in next_actions if isinstance(row, dict)]
     evidence = {
         "project_id": project.id,
@@ -1747,6 +1757,40 @@ def build_research_loop_status(
         "next_actions": next_action_names,
     }
 
+    pending_by_key = {
+        (action.action, action.server_id or "", action.shard_id or ""): action
+        for action in pending_actions or []
+        if action.status == "pending"
+    }
+
+    def attach_pending_confirmation(action: dict[str, Any]) -> dict[str, Any]:
+        if action.get("confirm_action_id"):
+            return action
+        action_name = _text(action.get("action"), "")
+        server_id = _optional_text(action.get("server_id")) or ""
+        shard_id = _optional_text(action.get("shard_id")) or ""
+        candidate_keys = [(action_name, server_id, shard_id)]
+        if shard_id:
+            candidate_keys.append((action_name, "", shard_id))
+            if action_target_counts.get(action_name) == 1:
+                candidate_keys.append((action_name, "", ""))
+        elif server_id:
+            candidate_keys.append((action_name, server_id, ""))
+            if action_target_counts.get(action_name) == 1:
+                candidate_keys.append((action_name, "", ""))
+        else:
+            candidate_keys.append((action_name, "", ""))
+        pending = next((pending_by_key.get(key) for key in candidate_keys if pending_by_key.get(key) is not None), None)
+        if pending is None:
+            return action
+        return {
+            **action,
+            "confirm_action_id": pending.id,
+            "confirmable": True,
+            "requires_confirmation": pending.requires_confirmation,
+            "risk": pending.risk,
+        }
+
     def response(
         stage: str,
         stage_reason: str,
@@ -1757,7 +1801,7 @@ def build_research_loop_status(
             "stage": stage,
             "stage_reason": stage_reason,
             "blocked_by": blocked_by,
-            "recommended_actions": recommended_actions,
+            "recommended_actions": [attach_pending_confirmation(action) for action in recommended_actions],
             "evidence": evidence,
         }
 
@@ -1892,13 +1936,19 @@ def _loop_recommendation_from_next_action(action: dict[str, Any]) -> dict[str, A
         "review_dispatch": "schedule",
         "check_server_resources": "probe_resources",
     }.get(raw_action, raw_action)
-    return _loop_recommendation(
+    recommendation = _loop_recommendation(
         normalized,
         _text(action.get("title"), _next_action_title(raw_action)),
         _text(action.get("reason"), ""),
         server_id=_optional_text(action.get("server_id")),
         shard_id=_optional_text(action.get("shard_id")),
     )
+    confirm_action_id = _optional_text(action.get("confirm_action_id"))
+    if confirm_action_id:
+        recommendation["confirm_action_id"] = confirm_action_id
+        recommendation["confirmable"] = True
+        recommendation["requires_confirmation"] = True
+    return recommendation
 
 
 def _loop_recommendation(

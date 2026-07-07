@@ -3649,6 +3649,9 @@
             <strong>${escapeHtml(action.title || action.action || "next loop action")}</strong>
             <div class="screen-status">${escapeHtml([action.action, action.server_id, action.shard_id].filter(Boolean).join(" | "))}</div>
             <div class="muted">${escapeHtml(action.reason || "")}</div>
+            ${action.confirmable && action.confirm_action_id ? `
+              <button class="button compact" type="button" data-research-loop-confirm-action="${escapeHtml(action.action || "")}" data-research-confirm-action-id="${escapeHtml(action.confirm_action_id)}">Confirm</button>
+            ` : ""}
           </div>
         `).join("")}
       `;
@@ -5133,6 +5136,14 @@
           confirmResearchAction(
             confirmAction.getAttribute("data-research-confirm-action"),
             confirmAction.getAttribute("data-research-confirm-action-id"),
+          );
+          return;
+        }
+        const loopConfirmAction = event.target.closest("[data-research-loop-confirm-action]");
+        if (loopConfirmAction) {
+          confirmResearchAction(
+            loopConfirmAction.getAttribute("data-research-loop-confirm-action"),
+            loopConfirmAction.getAttribute("data-research-confirm-action-id"),
           );
           return;
         }

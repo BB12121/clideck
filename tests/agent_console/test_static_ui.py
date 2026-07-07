@@ -106,6 +106,9 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("loop_status", html)
         self.assertIn("Loop Status", html)
         self.assertIn("blocked_by", html)
+        self.assertIn("confirm_action_id", html)
+        self.assertIn("action.confirmable", html)
+        self.assertIn('data-research-loop-confirm-action', html)
         self.assertIn(
             "state.researchDispatchDecisions = data.dispatch_decisions || [];\n"
             "        state.researchNextActions = data.next_actions || [];\n"

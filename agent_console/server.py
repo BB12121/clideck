@@ -3781,6 +3781,7 @@ def _project_memory_payload(app: FastAPI, project: ResearchProject) -> dict[str,
         servers=research_servers,
         next_actions=next_actions,
         analysis_memory=memory.get("analysis_memory") if isinstance(memory.get("analysis_memory"), list) else [],
+        pending_actions=load_project_actions(project.id, _research_state_path(app), include_terminal=False),
     )
     return {"project": project.to_dict(), "memory": memory}
 
