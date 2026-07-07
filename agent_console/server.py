@@ -2012,12 +2012,14 @@ def _build_aris_manager_prompt(
     message: str,
 ) -> str:
     memory = _project_memory_payload(app, project)["memory"]
+    controller_context = _aris_manager_controller_context(app, project, memory)
     context = {
         "project": project.to_dict(),
         "run": run.to_dict(),
         "event": event.to_dict(),
         "message": message,
         "memory": memory,
+        "controller_context": controller_context,
         "enabled_servers": [server.to_dict() for server in load_research_servers(_research_servers_path(app)) if server.enabled],
         "aris_inventory": _aris_inventory(),
     }
@@ -2078,6 +2080,37 @@ def _build_aris_manager_prompt(
             json.dumps(context, ensure_ascii=False, indent=2),
         ]
     )
+
+
+def _aris_manager_controller_context(app: FastAPI, project: ResearchProject, memory: dict[str, Any]) -> dict[str, Any]:
+    thread_id = _research_manager_thread_id(project)
+    action_rows = memory.get("action_ledger") if isinstance(memory.get("action_ledger"), list) else []
+    dispatch_rows = memory.get("dispatch_ledger") if isinstance(memory.get("dispatch_ledger"), list) else []
+    completion_rows = memory.get("completion_memory") if isinstance(memory.get("completion_memory"), list) else []
+    pending_actions = [
+        row for row in action_rows if isinstance(row, dict) and row.get("status") == "pending"
+    ]
+    blocked_or_uncollected = [
+        row
+        for row in dispatch_rows
+        if isinstance(row, dict)
+        and (
+            row.get("status") in {"blocked", "failed", "completed"}
+            or row.get("artifact_status") in {"not_collected", "failed", "partial"}
+        )
+    ]
+    return {
+        "recent_messages": memory.get("recent_messages") if isinstance(memory.get("recent_messages"), list) else [],
+        "recent_events": memory.get("recent_events") if isinstance(memory.get("recent_events"), list) else [],
+        "pending_actions": pending_actions[-20:],
+        "blocked_or_uncollected_shards": blocked_or_uncollected[-20:],
+        "server_memory": memory.get("server_memory") if isinstance(memory.get("server_memory"), list) else [],
+        "dataset_memory": memory.get("dataset_memory") if isinstance(memory.get("dataset_memory"), list) else [],
+        "artifact_memory": memory.get("artifact_memory") if isinstance(memory.get("artifact_memory"), list) else [],
+        "completion_memory": completion_rows[-20:],
+        "approvals": _research_manager_approvals(app, thread_id),
+        "timeline": _research_manager_timeline(app, thread_id, limit=20),
+    }
 
 
 def _aris_manager_thread_id(project: ResearchProject) -> str:

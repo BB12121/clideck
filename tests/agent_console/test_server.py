@@ -1341,6 +1341,124 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertNotIn("other-thread", json.dumps(rows))
         self.assertEqual(profile.json()["manager"]["timeline"][0]["turn_id"], "turn-1")
 
+    def test_aris_manager_prompt_includes_project_memory_context_pack(self):
+        from agent_console import server
+        from agent_console.research import (
+            ProjectEvent,
+            ResearchAction,
+            ResearchProject,
+            ResearchRun,
+            ResearchShard,
+            ServerReadiness,
+            append_project_event,
+            append_research_message,
+            save_project_action,
+            save_research_project,
+            save_research_run,
+            save_research_shards,
+            save_server_readiness,
+        )
+
+        class FakeAppServer:
+            def pending_approvals(self, thread_id):
+                return [{"id": "approval-1", "thread_id": thread_id, "detail": "python train.py"}]
+
+            def notifications(self):
+                return [
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "turn/event",
+                        "params": {
+                            "threadId": "research-manager-current",
+                            "turnId": "turn-1",
+                            "event": {"id": "manager-msg-1", "type": "message", "role": "assistant", "content": "Waiting on dataset readiness."},
+                        },
+                    }
+                ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            runs_dir = Path(tmp) / "runs"
+            app = server.create_app()
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = runs_dir
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.codex_app_server = FakeAppServer()
+            project = save_research_project(
+                ResearchProject(
+                    id="current",
+                    title="Current",
+                    active_run_id="rt-current",
+                    aris_manager_thread_id="research-manager-current",
+                    aris_manager_last_turn_id="turn-1",
+                ),
+                state_path,
+            )
+            run = save_research_run(ResearchRun(id="rt-current", title="Current", objective="Reproduce paper"), state_path)
+            save_research_shards(
+                run.id,
+                [
+                    ResearchShard(
+                        id="shard-smoke",
+                        run_id=run.id,
+                        title="Smoke experiment",
+                        phase="experiment_bridge",
+                        status="blocked",
+                        server_id="gpu-a",
+                        last_error="server gpu-a readiness is failed: dataset check failed",
+                    )
+                ],
+                state_path,
+            )
+            save_server_readiness(
+                ServerReadiness(
+                    project_id=project.id,
+                    server_id="gpu-a",
+                    remote_workspace="/repo",
+                    status="failed",
+                    last_error="dataset check failed",
+                ),
+                state_path,
+            )
+            save_project_action(
+                ResearchAction(
+                    id="act-schedule",
+                    project_id=project.id,
+                    run_id=run.id,
+                    action="schedule",
+                    title="Schedule smoke experiment",
+                    reason="wait for readiness",
+                    shard_id="shard-smoke",
+                ),
+                state_path,
+            )
+            append_research_message(run.id, "user", "What failed on gpu-a?", runs_dir)
+            event = append_project_event(
+                ProjectEvent(
+                    id="evt-user",
+                    project_id=project.id,
+                    run_id=run.id,
+                    type="user_message",
+                    source="chat",
+                    payload={"message": "What failed on gpu-a?"},
+                ),
+                state_path,
+            )
+
+            prompt = server._build_aris_manager_prompt(app, project, run, event, "What failed on gpu-a?")
+
+        context_text = prompt.split("Current project context:", 1)[1].strip()
+        context = json.loads(context_text)
+
+        self.assertIn("controller_context", context)
+        controller_context = context["controller_context"]
+        self.assertEqual(controller_context["recent_messages"][-1]["text"], "What failed on gpu-a?")
+        self.assertEqual(controller_context["pending_actions"][0]["action"], "schedule")
+        self.assertEqual(controller_context["blocked_or_uncollected_shards"][0]["shard_id"], "shard-smoke")
+        self.assertEqual(controller_context["server_memory"][0]["last_error"], "dataset check failed")
+        self.assertEqual(controller_context["approvals"][0]["detail"], "python train.py")
+        self.assertIn("Waiting on dataset readiness", controller_context["timeline"][0]["text"])
+
     def test_research_project_manager_reconcile_applies_structured_controller_plan_once(self):
         from agent_console import server
         from agent_console.research import ResearchProject, load_project_events, save_research_project
