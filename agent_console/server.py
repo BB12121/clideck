@@ -49,6 +49,7 @@ from agent_console.research import (
     ProjectEvent,
     ResearchAction,
     ResearchProject,
+    ResourceRequest,
     ResearchRun,
     ServerReadiness,
     ResearchShard,
@@ -129,7 +130,15 @@ COMPLETED_STATUS = "completed"
 LOCAL_CODEX_EXEC_TIMEOUT_SECONDS = 900
 PAIRING_COOKIE_NAME = "clideck_pairing"
 PAIRING_COOKIE_MAX_AGE_SECONDS = 120
-ARIS_MANAGER_ACTIONS = {"probe_resources", "prepare_server", "schedule", "monitor", "collect_artifacts", "analyze_results"}
+ARIS_MANAGER_ACTIONS = {
+    "probe_resources",
+    "prepare_server",
+    "schedule",
+    "monitor",
+    "collect_artifacts",
+    "analyze_results",
+    "plan_followups",
+}
 ANALYSIS_ARTIFACT_SNIPPET_CHARS = 800
 ANALYSIS_MAX_ARTIFACTS = 8
 
@@ -1277,6 +1286,8 @@ def create_app() -> FastAPI:
         active_snapshot = active_code_snapshot_for_project(saved_project, _research_state_path(app))
         dataset_plans = load_dataset_plans(saved_project.id, _research_state_path(app))
         readiness = load_server_readiness(saved_project.id, _research_state_path(app))
+        memory_payload = _project_memory_payload(app, saved_project)
+        project_memory = memory_payload["memory"]
         next_actions = build_research_next_actions(
             project=saved_project,
             run=saved_run,
@@ -1285,6 +1296,7 @@ def create_app() -> FastAPI:
             resource_snapshots=snapshots,
             readiness=readiness,
             dispatch_decisions=decisions,
+            analysis_memory=project_memory.get("analysis_memory") if isinstance(project_memory.get("analysis_memory"), list) else [],
         )
         return {
             "project": saved_project.to_dict(),
@@ -1304,7 +1316,7 @@ def create_app() -> FastAPI:
             ],
             "dataset_plans": [plan.to_dict() for plan in dataset_plans],
             "readiness": [row.to_dict() for row in readiness],
-            "memory": _project_memory_payload(app, saved_project)["memory"],
+            "memory": project_memory,
             "next_actions": next_actions,
             "actions": [action.to_dict() for action in load_project_actions(saved_project.id, _research_state_path(app))],
             "pending_actions": _pending_chat_actions(saved_project, load_project_actions(saved_project.id, _research_state_path(app), include_terminal=False)),
@@ -1368,6 +1380,11 @@ def create_app() -> FastAPI:
                 resource_snapshots=snapshots,
                 readiness=readiness,
                 dispatch_decisions=decisions,
+                analysis_memory=(
+                    _project_memory_payload(app, project)["memory"].get("analysis_memory")
+                    if project.active_run_id
+                    else []
+                ),
             ),
             "shards": [shard.to_dict() for shard in shards],
         }
@@ -2058,7 +2075,7 @@ def _build_aris_manager_prompt(
         ],
         "actions": [
             {
-                "action": "probe_resources | prepare_server | schedule | monitor | collect_artifacts | analyze_results",
+                "action": "probe_resources | prepare_server | schedule | monitor | collect_artifacts | analyze_results | plan_followups",
                 "title": "action title",
                 "reason": "why this is the next orchestration action",
                 "server_id": "optional server id",
@@ -2074,7 +2091,7 @@ def _build_aris_manager_prompt(
             "Manage the research process as the local controller: understand papers/repos, plan baseline reproduction, discover ideas, refine experiments, monitor workers, collect artifacts, and decide next safe orchestration intents.",
             "Use ARIS workflow names when useful: research-lit, idea-discovery, research-refine, experiment-plan, experiment-bridge, experiment-queue, monitor-experiment, analyze-results, result-to-claim, research-review.",
             "This is a normal multi-turn project conversation. If the user asks for status, explanation, or clarification, answer in assistant_summary and return plan_operations: [] unless a concrete project state change is needed.",
-            "Use actions only as orchestration intents for CliDeck to show or confirm. Allowed actions are probe_resources, prepare_server, schedule, monitor, collect_artifacts, and analyze_results.",
+            "Use actions only as orchestration intents for CliDeck to show or confirm. Allowed actions are probe_resources, prepare_server, schedule, monitor, collect_artifacts, analyze_results, and plan_followups.",
             "Do not dispatch jobs, mutate files, run commands, or claim scientific success. CliDeck will validate your JSON and enforce permissions.",
             "Return only raw JSON, or a single ```json fenced block, matching this schema:",
             json.dumps(schema, ensure_ascii=False, indent=2),
@@ -2129,6 +2146,7 @@ def _aris_manager_suggested_next_actions(app: FastAPI, project: ResearchProject)
     snapshots = latest_resource_snapshots(_research_state_path(app), ttl_seconds=120)
     readiness = load_server_readiness(project.id, _research_state_path(app))
     decisions = schedule_research_shards(run, shards, research_servers, snapshots, readiness)
+    memory = _project_memory_payload(app, project)["memory"]
     return build_research_next_actions(
         project=project,
         run=run,
@@ -2137,6 +2155,7 @@ def _aris_manager_suggested_next_actions(app: FastAPI, project: ResearchProject)
         resource_snapshots=snapshots,
         readiness=readiness,
         dispatch_decisions=decisions,
+        analysis_memory=memory.get("analysis_memory") if isinstance(memory.get("analysis_memory"), list) else [],
     )
 
 
@@ -2864,6 +2883,8 @@ def _execute_research_chat_action(
         return _confirm_collect_artifacts_action(app, project, action_row)
     if action_row.action == "analyze_results":
         return _confirm_analyze_results_action(app, project, action_row)
+    if action_row.action == "plan_followups":
+        return _confirm_plan_followups_action(app, project, action_row)
     raise HTTPException(status_code=400, detail=f"research action {action_row.action} cannot be confirmed yet")
 
 
@@ -3293,6 +3314,148 @@ def _analysis_summary_text(shard: ResearchShard, artifact_paths: list[str], snip
     return text
 
 
+def _confirm_plan_followups_action(
+    app: FastAPI,
+    project: ResearchProject,
+    action_row: ResearchAction,
+) -> tuple[ResearchAction, dict[str, Any]]:
+    if not project.active_run_id:
+        raise HTTPException(status_code=400, detail="research project has no active run")
+    run = _research_run_or_404(app, project.active_run_id)
+    shards = load_research_shards(run.id, _research_state_path(app))
+    analysis_event = _analysis_event_for_followup(app, project, action_row.shard_id)
+    patch = _followup_plan_patch_from_analysis(project, run, analysis_event, shards)
+    updated_project, updated_run, updated_shards, applied_patch = apply_plan_patch(project, run, shards, patch)
+    saved_project = save_research_project(updated_project, _research_state_path(app))
+    saved_run = save_research_run(updated_run, _research_state_path(app))
+    saved_shards = save_research_shards(saved_run.id, updated_shards, _research_state_path(app))
+    saved_patch = save_plan_patch(applied_patch, _research_state_path(app))
+    new_ids = {
+        operation["shard"]["id"]
+        for operation in saved_patch.operations
+        if operation.get("op") == "create_or_update_shard" and isinstance(operation.get("shard"), dict)
+    }
+    result = {
+        "project_id": saved_project.id,
+        "run_id": saved_run.id,
+        "patch_id": saved_patch.id,
+        "analysis_event_id": analysis_event.id,
+        "created_shards": sum(1 for shard in saved_shards if shard.id in new_ids),
+        "shard_ids": sorted(new_ids),
+    }
+    completed = save_project_action(
+        replace(action_row, status="completed", result=result),
+        _research_state_path(app),
+    )
+    return completed, result
+
+
+def _analysis_event_for_followup(app: FastAPI, project: ResearchProject, shard_id: str | None) -> ProjectEvent:
+    events = [
+        event
+        for event in load_project_events(project.id, _research_state_path(app))
+        if event.type == "analysis_created" and (shard_id is None or event.subject_id == shard_id)
+    ]
+    if not events:
+        raise HTTPException(status_code=409, detail="no analysis memory is available for follow-up planning")
+    return events[-1]
+
+
+def _followup_plan_patch_from_analysis(
+    project: ResearchProject,
+    run: ResearchRun,
+    event: ProjectEvent,
+    shards: list[ResearchShard],
+) -> PlanPatch:
+    source_shard_id = event.subject_id or "analysis"
+    summary = str(event.payload.get("summary") or "").strip() if isinstance(event.payload, dict) else ""
+    base_id = slugify(source_shard_id, "analysis")
+    existing_ids = {shard.id for shard in shards}
+    operations: list[dict[str, Any]] = [
+        {
+            "op": "update_intent",
+            "path": "/open_questions/-",
+            "value": f"Plan follow-up experiments from {source_shard_id}: {summary[:180] or 'analysis is ready.'}",
+        }
+    ]
+    for shard in _followup_shard_specs(run, source_shard_id, base_id, summary):
+        if shard["id"] not in existing_ids:
+            operations.append({"op": "create_or_update_shard", "shard": shard})
+    patch = PlanPatch(
+        id=plan_patch_id(),
+        project_id=project.id,
+        run_id=run.id,
+        source_event_id=event.id,
+        operations=operations,
+    )
+    return patch
+
+
+def _followup_shard_specs(run: ResearchRun, source_shard_id: str, base_id: str, summary: str) -> list[dict[str, Any]]:
+    objective = run.objective or "research follow-up"
+    analysis_assignment = (
+        "Use ARIS analyze-results and result-to-claim to turn the collected artifacts into a cautious evidence table. "
+        f"Source shard: {source_shard_id}. Analysis summary: {summary or 'No summary text was recorded.'} "
+        "Do not claim final scientific success; list supported, unsupported, and missing evidence."
+    )
+    ablation_assignment = (
+        "Use ARIS experiment-plan to propose and implement the smallest follow-up ablation or repair experiment implied by the analysis. "
+        f"Source shard: {source_shard_id}. Analysis summary: {summary or 'No summary text was recorded.'} "
+        "Keep the run small, log metrics, and write concise result artifacts."
+    )
+    return [
+        _server_shard_spec(
+            run,
+            f"followup-{base_id}-claim",
+            "Evidence and claim review",
+            "analysis",
+            "low",
+            analysis_assignment,
+            ["refine-logs/EXPERIMENT_RESULTS.md", "review-stage/AUTO_REVIEW.md"],
+            ResourceRequest(kind="analysis", gpu="none", estimated_hours=0.5, min_disk_free_gb=5),
+            depends_on=[source_shard_id],
+        ),
+        _server_shard_spec(
+            run,
+            f"followup-{base_id}-ablation",
+            "Follow-up ablation or repair experiment",
+            "experiment_plan",
+            "medium",
+            ablation_assignment,
+            ["refine-logs/EXPERIMENT_PLAN.md", "refine-logs/EXPERIMENT_TRACKER.md", "refine-logs/EXPERIMENT_RESULTS.md"],
+            ResourceRequest(kind="experiment", gpu="preferred", estimated_hours=2, preferred_tags=["4090", "cheap"], min_disk_free_gb=20),
+            depends_on=[source_shard_id],
+        ),
+    ]
+
+
+def _server_shard_spec(
+    run: ResearchRun,
+    shard_id: str,
+    title: str,
+    phase: str,
+    risk: str,
+    assignment: str,
+    artifacts: list[str],
+    request: ResourceRequest,
+    *,
+    depends_on: list[str] | None = None,
+) -> dict[str, Any]:
+    shard = ResearchShard(
+        id=shard_id,
+        run_id=run.id,
+        title=title,
+        phase=phase,
+        status="draft",
+        risk=risk,
+        expected_artifacts=artifacts,
+        depends_on=depends_on or [],
+        resource_request=request,
+    )
+    shard.prompt = render_shard_prompt(run, shard, assignment=assignment)
+    return shard.to_dict()
+
+
 def _collect_research_shard_artifacts(
     app: FastAPI,
     run: ResearchRun,
@@ -3543,6 +3706,8 @@ def _research_project_action_payload(
     active_snapshot = active_code_snapshot_for_project(project, _research_state_path(app))
     dataset_plans = load_dataset_plans(project.id, _research_state_path(app))
     actions = load_project_actions(project.id, _research_state_path(app))
+    memory_payload = _project_memory_payload(app, project)
+    project_memory = memory_payload["memory"]
     return {
         "project": project.to_dict(),
         "run": run.to_dict(),
@@ -3561,7 +3726,7 @@ def _research_project_action_payload(
         ],
         "dataset_plans": [plan.to_dict() for plan in dataset_plans],
         "readiness": [row.to_dict() for row in readiness],
-        "memory": _project_memory_payload(app, project)["memory"],
+        "memory": project_memory,
         "next_actions": build_research_next_actions(
             project=project,
             run=run,
@@ -3570,6 +3735,7 @@ def _research_project_action_payload(
             resource_snapshots=snapshots,
             readiness=readiness,
             dispatch_decisions=decisions,
+            analysis_memory=project_memory.get("analysis_memory") if isinstance(project_memory.get("analysis_memory"), list) else [],
         ),
         "actions": [action.to_dict() for action in actions],
         "pending_actions": _pending_chat_actions(project, load_project_actions(project.id, _research_state_path(app), include_terminal=False)),

@@ -1650,12 +1650,18 @@ def build_research_next_actions(
     resource_snapshots: list[ResearchResourceSnapshot],
     readiness: list[ServerReadiness],
     dispatch_decisions: list[SchedulerDecision],
+    analysis_memory: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     enabled_servers = [server for server in servers if server.enabled]
     server_by_id = {server.id: server for server in enabled_servers}
     snapshot_by_server = {snapshot.server_id: snapshot for snapshot in resource_snapshots}
     readiness_by_server = {row.server_id: row for row in readiness}
     shard_by_id = {shard.id: shard for shard in shards}
+    analyzed_shard_ids = {
+        str(row.get("shard_id"))
+        for row in analysis_memory or []
+        if isinstance(row, dict) and row.get("shard_id")
+    }
     actions: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
 
@@ -1723,7 +1729,16 @@ def build_research_next_actions(
                 priority=25,
                 title="Collect shard artifacts",
             )
-        if shard.artifact_status == "collected" and shard.status in {"completed", "collected"}:
+        if shard.artifact_status == "collected" and shard.status in {"completed", "collected"} and shard.id in analyzed_shard_ids:
+            add_action(
+                "plan_followups",
+                shard_id=shard.id,
+                server_id=shard.server_id,
+                reason=f"{shard.id} analysis is ready for follow-up planning",
+                priority=34,
+                title="Plan follow-up experiments",
+            )
+        elif shard.artifact_status == "collected" and shard.status in {"completed", "collected"}:
             add_action(
                 "analyze_results",
                 shard_id=shard.id,
@@ -1838,6 +1853,7 @@ def _next_action_title(action: str) -> str:
         "monitor_running": "Monitor running shard",
         "collect_artifacts": "Collect shard artifacts",
         "analyze_results": "Analyze collected results",
+        "plan_followups": "Plan follow-up experiments",
         "review_dispatch": "Review dispatch suggestion",
         "probe_resources": "Probe live server resources",
         "prepare_server": "Prepare server for this project",
@@ -2427,6 +2443,28 @@ def infer_chat_action_intents(message: str) -> list[dict[str, Any]]:
                 "action": "analyze_results",
                 "title": "Analyze collected results",
                 "reason": "user asked to analyze collected research artifacts",
+                "safe_auto": False,
+                "requires_confirmation": True,
+            },
+        },
+        {
+            "markers": (
+                "plan followups",
+                "plan follow-ups",
+                "plan next experiment",
+                "next experiment",
+                "follow-up experiment",
+                "followup experiment",
+                "continue from results",
+                "based on the results",
+                "根据结果继续",
+                "下一轮实验",
+                "后续实验",
+            ),
+            "intent": {
+                "action": "plan_followups",
+                "title": "Plan follow-up experiments",
+                "reason": "user asked to plan the next research step from analyzed results",
                 "safe_auto": False,
                 "requires_confirmation": True,
             },

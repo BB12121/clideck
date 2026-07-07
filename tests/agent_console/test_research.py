@@ -1450,6 +1450,21 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(actions[0]["shard_id"], "shard-results")
         self.assertIn("collected artifacts", actions[0]["reason"])
 
+        followup_actions = build_research_next_actions(
+            project=project,
+            run=run,
+            shards=[shard],
+            servers=[server],
+            resource_snapshots=[],
+            readiness=[],
+            dispatch_decisions=[],
+            analysis_memory=[{"shard_id": "shard-results", "summary": "baseline finished; needs ablation next"}],
+        )
+
+        self.assertEqual(followup_actions[0]["action"], "plan_followups")
+        self.assertEqual(followup_actions[0]["shard_id"], "shard-results")
+        self.assertIn("analysis is ready", followup_actions[0]["reason"])
+
     def test_research_action_ledger_round_trip_and_updates(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "state.json"
@@ -1492,7 +1507,7 @@ class ResearchModelPersistenceTests(unittest.TestCase):
 
     def test_infer_chat_action_intents_recognizes_research_flow_actions(self):
         actions = infer_chat_action_intents(
-            "Probe resources, prepare servers, schedule experiments, monitor running jobs, collect artifacts, and analyze results."
+            "Probe resources, prepare servers, schedule experiments, monitor running jobs, collect artifacts, analyze results, and plan next experiment."
         )
         by_action = {row["action"]: row for row in actions}
 
@@ -1502,11 +1517,13 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertIn("monitor", by_action)
         self.assertIn("collect_artifacts", by_action)
         self.assertIn("analyze_results", by_action)
+        self.assertIn("plan_followups", by_action)
         self.assertTrue(by_action["probe_resources"]["safe_auto"])
         self.assertTrue(by_action["monitor"]["safe_auto"])
         self.assertFalse(by_action["prepare_server"]["safe_auto"])
         self.assertFalse(by_action["collect_artifacts"]["safe_auto"])
         self.assertFalse(by_action["analyze_results"]["safe_auto"])
+        self.assertFalse(by_action["plan_followups"]["safe_auto"])
         self.assertTrue(all(row["requires_confirmation"] for row in actions))
 
     def test_generate_plan_patch_updates_intent_and_creates_idempotent_shards(self):

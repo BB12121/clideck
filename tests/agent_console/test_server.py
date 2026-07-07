@@ -2913,6 +2913,97 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(data["memory"]["analysis_memory"][0]["shard_id"], "shard-done")
         self.assertIn("accuracy", data["memory"]["analysis_memory"][0]["summary"])
 
+    def test_research_project_confirm_plan_followups_creates_next_round_shards(self):
+        from agent_console import server
+        from agent_console.research import (
+            ProjectEvent,
+            ResearchAction,
+            ResearchProject,
+            ResearchShard,
+            append_project_event,
+            load_plan_patches,
+            save_project_action,
+            save_research_project,
+            save_research_shards,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/srv/repro"},
+            )
+            client.post("/api/research/runs", json={"id": "rt-followup", "title": "Followup", "objective": "Improve baseline"})
+            project = save_research_project(ResearchProject(id="followup-project", title="Followup", active_run_id="rt-followup"), state_path)
+            save_research_shards(
+                "rt-followup",
+                [
+                    ResearchShard(
+                        id="shard-done",
+                        run_id="rt-followup",
+                        title="Done baseline",
+                        phase="experiment_bridge",
+                        status="collected",
+                        server_id="gpu-a",
+                        remote_cwd="/srv/repro",
+                        artifact_status="collected",
+                    ),
+                ],
+                state_path,
+            )
+            append_project_event(
+                ProjectEvent(
+                    id="evt-analysis",
+                    project_id=project.id,
+                    run_id="rt-followup",
+                    type="analysis_created",
+                    source="analyzer",
+                    subject_id="shard-done",
+                    payload={
+                        "summary": "Baseline reached 0.91 accuracy; needs ablation next.",
+                        "artifact_paths": ["results/metrics.json", "EXPERIMENT_LOG.md"],
+                    },
+                ),
+                state_path,
+            )
+            action = save_project_action(
+                ResearchAction(
+                    id="plan-followups",
+                    project_id=project.id,
+                    run_id="rt-followup",
+                    action="plan_followups",
+                    title="Plan follow-up experiments",
+                    status="pending",
+                    shard_id="shard-done",
+                    requires_confirmation=True,
+                ),
+                state_path,
+            )
+
+            with patch.object(server, "start_ssh_screen_session") as start:
+                confirmed = client.post(
+                    "/api/research/projects/followup-project/actions/confirm",
+                    json={"action_id": action.id},
+                )
+            patches = load_plan_patches(project.id, state_path)
+
+        data = confirmed.json()
+        self.assertEqual(confirmed.status_code, 200)
+        self.assertEqual(data["action_results"][0]["action"], "plan_followups")
+        self.assertEqual(data["action_results"][0]["status"], "completed")
+        self.assertGreaterEqual(data["action_results"][0]["created_shards"], 1)
+        shard_ids = {row["id"] for row in data["shards"]}
+        self.assertIn("followup-shard-done-ablation", shard_ids)
+        next_action_names = {row["action"] for row in data["next_actions"]}
+        self.assertTrue(next_action_names.intersection({"probe_resources", "prepare_server", "review_dispatch"}))
+        self.assertEqual(patches[-1].source_event_id, "evt-analysis")
+        start.assert_not_called()
+
     def test_research_project_confirm_collect_action_can_target_one_shard(self):
         from agent_console import server
         from agent_console.research import ResearchAction, ResearchProject, ResearchShard
