@@ -1449,6 +1449,18 @@ class AgentConsoleServerTests(unittest.TestCase):
                 ),
                 state_path,
             )
+            append_project_event(
+                ProjectEvent(
+                    id="evt-analysis",
+                    project_id=project.id,
+                    run_id=run.id,
+                    type="analysis_created",
+                    source="analyzer",
+                    subject_id="shard-smoke",
+                    payload={"summary": "Smoke result needs a smaller batch ablation.", "artifact_paths": ["results/metrics.json"]},
+                ),
+                state_path,
+            )
 
             prompt = server._build_aris_manager_prompt(app, project, run, event, "What failed on gpu-a?")
 
@@ -1463,6 +1475,7 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(controller_context["server_memory"][0]["last_error"], "dataset check failed")
         self.assertEqual(controller_context["suggested_next_actions"][0]["action"], "repair_readiness")
         self.assertEqual(controller_context["suggested_next_actions"][0]["server_id"], "gpu-a")
+        self.assertIn("smaller batch ablation", controller_context["analysis_memory"][0]["summary"])
         self.assertEqual(controller_context["approvals"][0]["detail"], "python train.py")
         self.assertIn("Waiting on dataset readiness", controller_context["timeline"][0]["text"])
 
@@ -2824,6 +2837,81 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(data["next_actions"][0]["action"], "analyze_results")
         self.assertEqual(data["next_actions"][0]["shard_id"], "shard-done")
         self.assertIn("collected artifacts", data["next_actions"][0]["reason"])
+
+    def test_research_project_confirm_analyze_results_records_analysis_memory(self):
+        from agent_console import server
+        from agent_console.research import ResearchAction, ResearchProject, ResearchShard
+        from agent_console.research import save_project_action, save_research_project, save_research_shards, write_collected_artifacts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            runs_dir = Path(tmp) / "runs"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = runs_dir
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/srv/repro"},
+            )
+            client.post("/api/research/runs", json={"id": "rt-analysis", "title": "Analysis", "objective": "Analyze collected results"})
+            save_research_project(ResearchProject(id="analysis-project", title="Analysis", active_run_id="rt-analysis"), state_path)
+            save_research_shards(
+                "rt-analysis",
+                [
+                    ResearchShard(
+                        id="shard-done",
+                        run_id="rt-analysis",
+                        title="Done",
+                        phase="experiment_bridge",
+                        status="collected",
+                        server_id="gpu-a",
+                        remote_cwd="/srv/repro",
+                        artifact_status="collected",
+                    ),
+                ],
+                state_path,
+            )
+            write_collected_artifacts(
+                "rt-analysis",
+                "shard-done",
+                [
+                    {"path": "results/metrics.json", "size": 30, "content": '{"accuracy": 0.91, "loss": 0.2}'},
+                    {"path": "EXPERIMENT_LOG.md", "size": 44, "content": "baseline finished; needs ablation next"},
+                ],
+                [],
+                runs_dir,
+            )
+            action = save_project_action(
+                ResearchAction(
+                    id="analyze-shard-done",
+                    project_id="analysis-project",
+                    run_id="rt-analysis",
+                    action="analyze_results",
+                    title="Analyze collected results",
+                    status="pending",
+                    shard_id="shard-done",
+                    server_id="gpu-a",
+                    requires_confirmation=True,
+                ),
+                state_path,
+            )
+
+            confirmed = client.post(
+                "/api/research/projects/analysis-project/actions/confirm",
+                json={"action_id": action.id},
+            )
+
+        data = confirmed.json()
+        self.assertEqual(confirmed.status_code, 200)
+        self.assertEqual(data["action_results"][0]["action"], "analyze_results")
+        self.assertEqual(data["action_results"][0]["status"], "completed")
+        self.assertEqual(data["action_results"][0]["analyzed_shards"], 1)
+        self.assertIn("results/metrics.json", data["action_results"][0]["artifact_paths"])
+        self.assertTrue(any(event["type"] == "analysis_created" for event in data["events"]))
+        self.assertEqual(data["memory"]["analysis_memory"][0]["shard_id"], "shard-done")
+        self.assertIn("accuracy", data["memory"]["analysis_memory"][0]["summary"])
 
     def test_research_project_confirm_collect_action_can_target_one_shard(self):
         from agent_console import server

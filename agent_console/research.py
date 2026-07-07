@@ -52,6 +52,7 @@ EVENT_TYPES = {
     "shard_started",
     "shard_completed",
     "artifact_collected",
+    "analysis_created",
     "shard_failed",
     "approval_granted",
     "approval_denied",
@@ -1476,6 +1477,7 @@ def build_research_project_memory(
     dispatch_ledger = [_dispatch_memory_row(shard, run_by_id.get(shard.run_id)) for shard in sorted(shards, key=lambda row: row.created_at)]
     action_rows = sorted(actions or [], key=lambda row: row.created_at)
     artifact_events = [event for event in events if event.type == "artifact_collected"]
+    analysis_events = [event for event in events if event.type == "analysis_created"]
     completion_events = [event for event in events if event.type in {"shard_completed", "shard_failed"}]
     completion_event_by_shard = {event.subject_id: event for event in completion_events if event.subject_id}
     finished_shards = [
@@ -1532,6 +1534,21 @@ def build_research_project_memory(
                 "created_at": event.created_at,
             }
         )
+    analysis_memory = []
+    for event in analysis_events[-50:]:
+        payload = event.payload if isinstance(event.payload, dict) else {}
+        artifact_paths = payload.get("artifact_paths")
+        analysis_memory.append(
+            {
+                "event_id": event.id,
+                "run_id": event.run_id,
+                "shard_id": event.subject_id,
+                "summary": _text(payload.get("summary"), ""),
+                "artifact_paths": _text_list(artifact_paths),
+                "next_recommendation": _text(payload.get("next_recommendation"), ""),
+                "created_at": event.created_at,
+            }
+        )
     completion_memory = []
 
     def completion_sort_key(shard: ResearchShard) -> tuple[str, str]:
@@ -1578,6 +1595,7 @@ def build_research_project_memory(
             "dataset_plans": len(dataset_plans),
             "pending_actions": sum(1 for action in action_rows if action.status == "pending"),
             "completed_actions": sum(1 for action in action_rows if action.status == "completed"),
+            "analysis_reports": len(analysis_events),
             "recent_events": len(events),
         },
         "recent_messages": recent_messages,
@@ -1598,6 +1616,7 @@ def build_research_project_memory(
             for plan in dataset_plans
         ],
         "artifact_memory": artifact_memory,
+        "analysis_memory": analysis_memory,
         "completion_memory": completion_memory,
         "action_ledger": [
             {
@@ -2388,6 +2407,26 @@ def infer_chat_action_intents(message: str) -> list[dict[str, Any]]:
                 "action": "collect_artifacts",
                 "title": "Collect research artifacts",
                 "reason": "user asked to collect experiment artifacts",
+                "safe_auto": False,
+                "requires_confirmation": True,
+            },
+        },
+        {
+            "markers": (
+                "analyze results",
+                "analyse results",
+                "analyze collected",
+                "analyse collected",
+                "review results",
+                "result analysis",
+                "分析结果",
+                "分析实验",
+                "看结果",
+            ),
+            "intent": {
+                "action": "analyze_results",
+                "title": "Analyze collected results",
+                "reason": "user asked to analyze collected research artifacts",
                 "safe_auto": False,
                 "requires_confirmation": True,
             },

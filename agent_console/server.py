@@ -129,7 +129,9 @@ COMPLETED_STATUS = "completed"
 LOCAL_CODEX_EXEC_TIMEOUT_SECONDS = 900
 PAIRING_COOKIE_NAME = "clideck_pairing"
 PAIRING_COOKIE_MAX_AGE_SECONDS = 120
-ARIS_MANAGER_ACTIONS = {"probe_resources", "prepare_server", "schedule", "monitor", "collect_artifacts"}
+ARIS_MANAGER_ACTIONS = {"probe_resources", "prepare_server", "schedule", "monitor", "collect_artifacts", "analyze_results"}
+ANALYSIS_ARTIFACT_SNIPPET_CHARS = 800
+ANALYSIS_MAX_ARTIFACTS = 8
 
 
 class SnapshotState:
@@ -2056,7 +2058,7 @@ def _build_aris_manager_prompt(
         ],
         "actions": [
             {
-                "action": "probe_resources | prepare_server | schedule | monitor | collect_artifacts",
+                "action": "probe_resources | prepare_server | schedule | monitor | collect_artifacts | analyze_results",
                 "title": "action title",
                 "reason": "why this is the next orchestration action",
                 "server_id": "optional server id",
@@ -2072,7 +2074,7 @@ def _build_aris_manager_prompt(
             "Manage the research process as the local controller: understand papers/repos, plan baseline reproduction, discover ideas, refine experiments, monitor workers, collect artifacts, and decide next safe orchestration intents.",
             "Use ARIS workflow names when useful: research-lit, idea-discovery, research-refine, experiment-plan, experiment-bridge, experiment-queue, monitor-experiment, analyze-results, result-to-claim, research-review.",
             "This is a normal multi-turn project conversation. If the user asks for status, explanation, or clarification, answer in assistant_summary and return plan_operations: [] unless a concrete project state change is needed.",
-            "Use actions only as orchestration intents for CliDeck to show or confirm. Allowed actions are probe_resources, prepare_server, schedule, monitor, and collect_artifacts.",
+            "Use actions only as orchestration intents for CliDeck to show or confirm. Allowed actions are probe_resources, prepare_server, schedule, monitor, collect_artifacts, and analyze_results.",
             "Do not dispatch jobs, mutate files, run commands, or claim scientific success. CliDeck will validate your JSON and enforce permissions.",
             "Return only raw JSON, or a single ```json fenced block, matching this schema:",
             json.dumps(schema, ensure_ascii=False, indent=2),
@@ -2108,6 +2110,7 @@ def _aris_manager_controller_context(app: FastAPI, project: ResearchProject, mem
         "server_memory": memory.get("server_memory") if isinstance(memory.get("server_memory"), list) else [],
         "dataset_memory": memory.get("dataset_memory") if isinstance(memory.get("dataset_memory"), list) else [],
         "artifact_memory": memory.get("artifact_memory") if isinstance(memory.get("artifact_memory"), list) else [],
+        "analysis_memory": memory.get("analysis_memory") if isinstance(memory.get("analysis_memory"), list) else [],
         "completion_memory": completion_rows[-20:],
         "suggested_next_actions": suggested_next_actions[:10],
         "approvals": _research_manager_approvals(app, thread_id),
@@ -2859,6 +2862,8 @@ def _execute_research_chat_action(
         return _confirm_monitor_action(app, project, action_row)
     if action_row.action == "collect_artifacts":
         return _confirm_collect_artifacts_action(app, project, action_row)
+    if action_row.action == "analyze_results":
+        return _confirm_analyze_results_action(app, project, action_row)
     raise HTTPException(status_code=400, detail=f"research action {action_row.action} cannot be confirmed yet")
 
 
@@ -3155,6 +3160,137 @@ def _collect_artifact_targets(shards: list[ResearchShard], shard_id: str | None)
         for shard in shards
         if shard.status in {"completed", "failed"} and shard.artifact_status in {"not_collected", "failed", "partial"}
     ]
+
+
+def _confirm_analyze_results_action(
+    app: FastAPI,
+    project: ResearchProject,
+    action_row: ResearchAction,
+) -> tuple[ResearchAction, dict[str, Any]]:
+    if not project.active_run_id:
+        raise HTTPException(status_code=400, detail="research project has no active run")
+    run = _research_run_or_404(app, project.active_run_id)
+    shards = load_research_shards(run.id, _research_state_path(app))
+    targets = _analysis_targets(shards, action_row.shard_id)
+    reports = [_analyze_collected_shard(app, project, run, shard) for shard in targets]
+    artifact_paths = []
+    for report in reports:
+        artifact_paths.extend(report.get("artifact_paths", []))
+    summary = {
+        "analyzed_shards": len(reports),
+        "artifact_paths": artifact_paths,
+        "reports": reports,
+    }
+    completed = save_project_action(
+        replace(action_row, status="completed", result=summary),
+        _research_state_path(app),
+    )
+    return completed, summary
+
+
+def _analysis_targets(shards: list[ResearchShard], shard_id: str | None) -> list[ResearchShard]:
+    if shard_id:
+        shard = _research_shard_or_404(shards, shard_id)
+        if shard.artifact_status != "collected":
+            raise HTTPException(status_code=409, detail="research shard artifacts are not collected")
+        return [shard]
+    return [shard for shard in shards if shard.artifact_status == "collected"]
+
+
+def _analyze_collected_shard(
+    app: FastAPI,
+    project: ResearchProject,
+    run: ResearchRun,
+    shard: ResearchShard,
+) -> dict[str, Any]:
+    artifacts = _read_collected_artifact_snippets(run.id, shard.id, _research_runs_dir(app))
+    artifact_paths = [artifact["path"] for artifact in artifacts]
+    snippets = [
+        f"{artifact['path']}: {artifact['snippet']}"
+        for artifact in artifacts
+        if artifact.get("snippet")
+    ]
+    summary = _analysis_summary_text(shard, artifact_paths, snippets)
+    next_recommendation = (
+        "Review this operational analysis in the project chat, then decide whether to run ablations, "
+        "repair failures, or invoke ARIS result-to-claim before making scientific claims."
+    )
+    payload = {
+        "summary": summary,
+        "artifact_paths": artifact_paths,
+        "artifacts": artifacts,
+        "next_recommendation": next_recommendation,
+    }
+    event = append_project_event(
+        ProjectEvent(
+            id=project_event_id(),
+            project_id=project.id,
+            run_id=run.id,
+            type="analysis_created",
+            source="analyzer",
+            subject_id=shard.id,
+            payload=payload,
+        ),
+        _research_state_path(app),
+    )
+    return {
+        "event_id": event.id,
+        "shard_id": shard.id,
+        "summary": summary,
+        "artifact_paths": artifact_paths,
+        "next_recommendation": next_recommendation,
+    }
+
+
+def _read_collected_artifact_snippets(run_id: str, shard_id: str, runs_dir: Path | None) -> list[dict[str, Any]]:
+    root = (runs_dir or Path("research-runs")) / slugify(run_id, "run") / "shards" / slugify(shard_id, "shard")
+    manifest_path = root / "artifact-manifest.json"
+    if not manifest_path.is_file():
+        return []
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    files = manifest.get("files")
+    if not isinstance(files, list):
+        return []
+    artifacts = []
+    artifact_root = root / "artifacts"
+    for row in files[:ANALYSIS_MAX_ARTIFACTS]:
+        if not isinstance(row, dict):
+            continue
+        path = row.get("path")
+        if not isinstance(path, str) or not path.strip():
+            continue
+        try:
+            relative = _safe_collected_artifact_path(path)
+        except ValueError:
+            continue
+        target = artifact_root / relative
+        snippet = ""
+        if target.is_file():
+            try:
+                snippet = target.read_text(encoding="utf-8", errors="replace")[:ANALYSIS_ARTIFACT_SNIPPET_CHARS]
+            except OSError:
+                snippet = ""
+        artifacts.append({"path": relative.as_posix(), "size": row.get("size"), "snippet": snippet})
+    return artifacts
+
+
+def _safe_collected_artifact_path(value: str) -> Path:
+    path = Path(value.replace("\\", "/"))
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError("artifact path must stay inside collected artifact root")
+    return path
+
+
+def _analysis_summary_text(shard: ResearchShard, artifact_paths: list[str], snippets: list[str]) -> str:
+    if not artifact_paths:
+        return f"No readable collected artifact manifest was found for {shard.id}."
+    text = f"Collected {len(artifact_paths)} artifact files from {shard.id}: " + ", ".join(artifact_paths) + "."
+    if snippets:
+        text += " Key snippets: " + " | ".join(snippets)[:1200]
+    return text
 
 
 def _collect_research_shard_artifacts(

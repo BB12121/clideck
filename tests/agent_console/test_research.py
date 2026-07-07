@@ -1323,6 +1323,40 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertTrue(memory["completion_memory"][0]["needs_collection"])
         self.assertTrue(memory["completion_memory"][1]["needs_collection"])
 
+    def test_build_research_project_memory_includes_analysis_events(self):
+        project = ResearchProject(id="current", title="Current", active_run_id="rt-test")
+        run = ResearchRun(id="rt-test", title="Test", objective="Reproduce and explore")
+        event = ProjectEvent(
+            id="evt-analysis",
+            project_id="current",
+            run_id="rt-test",
+            type="analysis_created",
+            source="analyzer",
+            subject_id="shard-results",
+            payload={
+                "summary": "Collected 2 artifact files from shard-results.",
+                "artifact_paths": ["results/metrics.json", "EXPERIMENT_LOG.md"],
+                "next_recommendation": "Review metrics and decide whether to run ablations.",
+            },
+            created_at="2026-07-05T00:00:00Z",
+        )
+
+        memory = build_research_project_memory(
+            project=project,
+            runs=[run],
+            shards=[],
+            messages_by_run={},
+            events=[event],
+            dataset_plans=[],
+            readiness=[],
+            resource_snapshots=[],
+        )
+
+        self.assertEqual(memory["summary"]["analysis_reports"], 1)
+        self.assertEqual(memory["analysis_memory"][0]["shard_id"], "shard-results")
+        self.assertIn("Collected 2 artifact files", memory["analysis_memory"][0]["summary"])
+        self.assertEqual(memory["analysis_memory"][0]["artifact_paths"], ["results/metrics.json", "EXPERIMENT_LOG.md"])
+
     def test_build_research_next_actions_guides_probe_prepare_and_dispatch_review(self):
         project = ResearchProject(id="current", title="Current", active_run_id="rt-current")
         run = ResearchRun(id="rt-current", title="Current", objective="Reproduce and explore", permission_profile="ask_before_dispatch")
@@ -1458,7 +1492,7 @@ class ResearchModelPersistenceTests(unittest.TestCase):
 
     def test_infer_chat_action_intents_recognizes_research_flow_actions(self):
         actions = infer_chat_action_intents(
-            "Probe resources, prepare servers, schedule experiments, monitor running jobs, and collect artifacts."
+            "Probe resources, prepare servers, schedule experiments, monitor running jobs, collect artifacts, and analyze results."
         )
         by_action = {row["action"]: row for row in actions}
 
@@ -1467,10 +1501,12 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertIn("schedule", by_action)
         self.assertIn("monitor", by_action)
         self.assertIn("collect_artifacts", by_action)
+        self.assertIn("analyze_results", by_action)
         self.assertTrue(by_action["probe_resources"]["safe_auto"])
         self.assertTrue(by_action["monitor"]["safe_auto"])
         self.assertFalse(by_action["prepare_server"]["safe_auto"])
         self.assertFalse(by_action["collect_artifacts"]["safe_auto"])
+        self.assertFalse(by_action["analyze_results"]["safe_auto"])
         self.assertTrue(all(row["requires_confirmation"] for row in actions))
 
     def test_generate_plan_patch_updates_intent_and_creates_idempotent_shards(self):
