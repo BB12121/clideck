@@ -2082,6 +2082,7 @@ def _build_aris_manager_prompt(
                 "shard_id": "optional shard id",
                 "risk": "low | medium | high",
                 "requires_confirmation": True,
+                "plan_operations": "optional for plan_followups; same objects as top-level plan_operations, applied only after confirmation",
             }
         ],
     }
@@ -2092,6 +2093,7 @@ def _build_aris_manager_prompt(
             "Use ARIS workflow names when useful: research-lit, idea-discovery, research-refine, experiment-plan, experiment-bridge, experiment-queue, monitor-experiment, analyze-results, result-to-claim, research-review.",
             "This is a normal multi-turn project conversation. If the user asks for status, explanation, or clarification, answer in assistant_summary and return plan_operations: [] unless a concrete project state change is needed.",
             "Use actions only as orchestration intents for CliDeck to show or confirm. Allowed actions are probe_resources, prepare_server, schedule, monitor, collect_artifacts, analyze_results, and plan_followups.",
+            "For plan_followups actions, you may include action.plan_operations with proposed follow-up shards derived from analysis_memory; CliDeck applies them only after the user confirms the action.",
             "Do not dispatch jobs, mutate files, run commands, or claim scientific success. CliDeck will validate your JSON and enforce permissions.",
             "Return only raw JSON, or a single ```json fenced block, matching this schema:",
             json.dumps(schema, ensure_ascii=False, indent=2),
@@ -3324,7 +3326,10 @@ def _confirm_plan_followups_action(
     run = _research_run_or_404(app, project.active_run_id)
     shards = load_research_shards(run.id, _research_state_path(app))
     analysis_event = _analysis_event_for_followup(app, project, action_row.shard_id)
-    patch = _followup_plan_patch_from_analysis(project, run, analysis_event, shards)
+    patch = _followup_plan_patch_from_action_payload(project, run, analysis_event, action_row)
+    patch_source = "manager_action" if patch is not None else "fallback_template"
+    if patch is None:
+        patch = _followup_plan_patch_from_analysis(project, run, analysis_event, shards)
     updated_project, updated_run, updated_shards, applied_patch = apply_plan_patch(project, run, shards, patch)
     saved_project = save_research_project(updated_project, _research_state_path(app))
     saved_run = save_research_run(updated_run, _research_state_path(app))
@@ -3340,6 +3345,7 @@ def _confirm_plan_followups_action(
         "run_id": saved_run.id,
         "patch_id": saved_patch.id,
         "analysis_event_id": analysis_event.id,
+        "patch_source": patch_source,
         "created_shards": sum(1 for shard in saved_shards if shard.id in new_ids),
         "shard_ids": sorted(new_ids),
     }
@@ -3359,6 +3365,30 @@ def _analysis_event_for_followup(app: FastAPI, project: ResearchProject, shard_i
     if not events:
         raise HTTPException(status_code=409, detail="no analysis memory is available for follow-up planning")
     return events[-1]
+
+
+def _followup_plan_patch_from_action_payload(
+    project: ResearchProject,
+    run: ResearchRun,
+    analysis_event: ProjectEvent,
+    action_row: ResearchAction,
+) -> PlanPatch | None:
+    operations = action_row.payload.get("plan_operations") if isinstance(action_row.payload, dict) else None
+    if operations is None:
+        return None
+    if not isinstance(operations, list):
+        raise HTTPException(status_code=400, detail="plan_followups action payload plan_operations must be a list")
+    if not operations:
+        return None
+    try:
+        return _plan_patch_from_manager_payload(
+            project,
+            run,
+            analysis_event,
+            {"plan_operations": operations},
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _followup_plan_patch_from_analysis(

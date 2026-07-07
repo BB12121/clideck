@@ -1121,6 +1121,7 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertIn("ARIS Manager", send_prompt.call_args.args[2])
         self.assertIn("plan_operations: []", send_prompt.call_args.args[2])
         self.assertIn("normal multi-turn project conversation", send_prompt.call_args.args[2])
+        self.assertIn("For plan_followups actions, you may include action.plan_operations", send_prompt.call_args.args[2])
 
     def test_app_server_result_text_ignores_turn_metadata_without_content(self):
         from agent_console import server
@@ -1856,6 +1857,216 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(reconciled.json()["skipped"], 1)
         self.assertEqual(sum(1 for event in events if event.type == "manager_reconciled"), 1)
         self.assertEqual(sum(1 for action in actions if action.action == "schedule"), 1)
+
+    def test_research_project_chat_confirm_plan_followups_uses_manager_plan_operations(self):
+        from agent_console import server
+        from agent_console.research import (
+            ProjectEvent,
+            ResearchProject,
+            ResearchShard,
+            append_project_event,
+            load_plan_patches,
+            save_research_project,
+            save_research_shards,
+        )
+
+        manager_payload = {
+            "assistant_summary": "The analyzed baseline suggests a LR sweep before larger ablations.",
+            "manager_stage": "experiment_planning",
+            "plan_operations": [],
+            "actions": [
+                {
+                    "action": "plan_followups",
+                    "title": "Plan LR sweep follow-up",
+                    "reason": "analysis shows instability that should be isolated first",
+                    "risk": "medium",
+                    "shard_id": "shard-done",
+                    "plan_operations": [
+                        {
+                            "op": "update_intent",
+                            "path": "/open_questions/-",
+                            "value": "Does a smaller learning-rate sweep stabilize the reproduced baseline?",
+                        },
+                        {
+                            "op": "create_or_update_shard",
+                            "shard": {
+                                "id": "manager-lr-sweep",
+                                "run_id": "filled-by-server",
+                                "title": "Learning-rate stability sweep",
+                                "phase": "experiment_plan",
+                                "status": "draft",
+                                "risk": "medium",
+                                "prompt": "Use ARIS experiment-plan to run a minimal LR sweep based on the analyzed baseline.",
+                                "expected_artifacts": ["refine-logs/LR_SWEEP_RESULTS.md"],
+                                "depends_on": ["shard-done"],
+                                "resource_request": {
+                                    "kind": "experiment",
+                                    "gpu": "preferred",
+                                    "estimated_hours": 1,
+                                    "min_disk_free_gb": 10,
+                                },
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/srv/repro"},
+            )
+            client.post("/api/research/runs", json={"id": "rt-manager-followup", "title": "Manager Followup", "objective": "Improve baseline"})
+            project = save_research_project(
+                ResearchProject(id="manager-followup", title="Manager Followup", active_run_id="rt-manager-followup"),
+                state_path,
+            )
+            save_research_shards(
+                "rt-manager-followup",
+                [
+                    ResearchShard(
+                        id="shard-done",
+                        run_id="rt-manager-followup",
+                        title="Done baseline",
+                        phase="experiment_bridge",
+                        status="collected",
+                        server_id="gpu-a",
+                        remote_cwd="/srv/repro",
+                        artifact_status="collected",
+                    ),
+                ],
+                state_path,
+            )
+            append_project_event(
+                ProjectEvent(
+                    id="evt-analysis-manager",
+                    project_id=project.id,
+                    run_id="rt-manager-followup",
+                    type="analysis_created",
+                    source="analyzer",
+                    subject_id="shard-done",
+                    payload={"summary": "Baseline is unstable across seeds; try a learning-rate sweep."},
+                ),
+                state_path,
+            )
+
+            with (
+                patch.object(server, "_run_aris_manager_planner", return_value=(manager_payload, None)),
+                patch.object(server, "start_ssh_screen_session") as start,
+            ):
+                chat = client.post(
+                    "/api/research/projects/chat",
+                    json={
+                        "project_id": project.id,
+                        "run_id": "rt-manager-followup",
+                        "message": "根据结果继续规划下一轮实验。",
+                        "use_aris_manager": True,
+                    },
+                )
+                action_id = chat.json()["pending_actions"][0]["id"]
+                confirmed = client.post(
+                    "/api/research/projects/manager-followup/actions/confirm",
+                    json={"action_id": action_id},
+                )
+            patches = load_plan_patches(project.id, state_path)
+
+        self.assertEqual(chat.status_code, 200)
+        self.assertEqual(confirmed.status_code, 200)
+        data = confirmed.json()
+        shard_ids = {row["id"] for row in data["shards"]}
+        self.assertIn("manager-lr-sweep", shard_ids)
+        self.assertNotIn("followup-shard-done-ablation", shard_ids)
+        plan_patch = patches[-1]
+        self.assertEqual(plan_patch.source_event_id, "evt-analysis-manager")
+        self.assertTrue(any(operation.get("shard", {}).get("id") == "manager-lr-sweep" for operation in plan_patch.operations))
+        self.assertEqual(data["action_results"][0]["patch_source"], "manager_action")
+        start.assert_not_called()
+
+    def test_research_project_confirm_plan_followups_rejects_unsafe_manager_operations(self):
+        from agent_console import server
+        from agent_console.research import (
+            ProjectEvent,
+            ResearchAction,
+            ResearchProject,
+            ResearchShard,
+            append_project_event,
+            load_plan_patches,
+            save_project_action,
+            save_research_project,
+            save_research_shards,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post("/api/research/runs", json={"id": "rt-unsafe-followup", "title": "Unsafe Followup", "objective": "Improve baseline"})
+            project = save_research_project(
+                ResearchProject(id="unsafe-followup", title="Unsafe Followup", active_run_id="rt-unsafe-followup"),
+                state_path,
+            )
+            save_research_shards(
+                "rt-unsafe-followup",
+                [
+                    ResearchShard(
+                        id="shard-done",
+                        run_id="rt-unsafe-followup",
+                        title="Done baseline",
+                        phase="experiment_bridge",
+                        status="collected",
+                        artifact_status="collected",
+                    ),
+                ],
+                state_path,
+            )
+            append_project_event(
+                ProjectEvent(
+                    id="evt-analysis-unsafe",
+                    project_id=project.id,
+                    run_id="rt-unsafe-followup",
+                    type="analysis_created",
+                    source="analyzer",
+                    subject_id="shard-done",
+                    payload={"summary": "Try another experiment."},
+                ),
+                state_path,
+            )
+            action = save_project_action(
+                ResearchAction(
+                    id="unsafe-plan-followups",
+                    project_id=project.id,
+                    run_id="rt-unsafe-followup",
+                    action="plan_followups",
+                    title="Plan unsafe follow-up",
+                    status="pending",
+                    shard_id="shard-done",
+                    requires_confirmation=True,
+                    payload={"plan_operations": [{"op": "dispatch_shard", "shard_id": "shard-done"}]},
+                ),
+                state_path,
+            )
+
+            with patch.object(server, "start_ssh_screen_session") as start:
+                confirmed = client.post(
+                    "/api/research/projects/unsafe-followup/actions/confirm",
+                    json={"action_id": action.id},
+                )
+            patches = load_plan_patches(project.id, state_path)
+
+        self.assertEqual(confirmed.status_code, 400)
+        self.assertIn("unsupported plan operation", confirmed.json()["detail"])
+        self.assertEqual(patches, [])
+        start.assert_not_called()
 
     def test_research_project_manager_resume_launches_codex_thread(self):
         from agent_console import server
