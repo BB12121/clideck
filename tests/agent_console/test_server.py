@@ -1122,6 +1122,7 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertIn("plan_operations: []", send_prompt.call_args.args[2])
         self.assertIn("normal multi-turn project conversation", send_prompt.call_args.args[2])
         self.assertIn("For plan_followups actions, you may include action.plan_operations", send_prompt.call_args.args[2])
+        self.assertIn("Resource-aware follow-up planning", send_prompt.call_args.args[2])
 
     def test_app_server_result_text_ignores_turn_metadata_without_content(self):
         from agent_console import server
@@ -1349,11 +1350,14 @@ class AgentConsoleServerTests(unittest.TestCase):
             ResearchAction,
             ResearchProject,
             ResearchRun,
+            ResearchResourceSnapshot,
             ResearchShard,
+            ResearchGpu,
             ServerReadiness,
             append_project_event,
             append_research_message,
             save_project_action,
+            save_resource_snapshot,
             save_research_project,
             save_research_run,
             save_research_shards,
@@ -1426,6 +1430,31 @@ class AgentConsoleServerTests(unittest.TestCase):
                 ),
                 state_path,
             )
+            save_server_readiness(
+                ServerReadiness(
+                    project_id=project.id,
+                    server_id="gpu-b",
+                    remote_workspace="/repo-b",
+                    status="ready",
+                    code_status="ready",
+                    data_status="ready",
+                    env_status="ready",
+                    smoke_status="passed",
+                ),
+                state_path,
+            )
+            save_resource_snapshot(
+                ResearchResourceSnapshot(
+                    server_id="gpu-b",
+                    server_label="GPU B",
+                    online=True,
+                    remote_cwd_ok=True,
+                    disk_free_gb=320,
+                    probe_status="ok",
+                    gpus=[ResearchGpu(index=0, name="RTX 4090", memory_total_mb=24564, memory_free_mb=22000)],
+                ),
+                state_path,
+            )
             save_project_action(
                 ResearchAction(
                     id="act-schedule",
@@ -1477,6 +1506,9 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(controller_context["suggested_next_actions"][0]["action"], "repair_readiness")
         self.assertEqual(controller_context["suggested_next_actions"][0]["server_id"], "gpu-a")
         self.assertIn("smaller batch ablation", controller_context["analysis_memory"][0]["summary"])
+        self.assertEqual(controller_context["resource_planning"]["ready_servers"][0]["server_id"], "gpu-b")
+        self.assertEqual(controller_context["resource_planning"]["blocked_servers"][0]["server_id"], "gpu-a")
+        self.assertIn("Resource-aware follow-up planning", prompt)
         self.assertEqual(controller_context["approvals"][0]["detail"], "python train.py")
         self.assertIn("Waiting on dataset readiness", controller_context["timeline"][0]["text"])
 

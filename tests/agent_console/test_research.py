@@ -1244,6 +1244,67 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(memory["artifact_memory"][0]["shard_id"], "setup-current-gpu-a")
         self.assertEqual(memory["recent_messages"][0]["text"], "try a smoke experiment")
 
+    def test_build_research_project_memory_exposes_resource_planning_context(self):
+        project = ResearchProject(id="current", title="Current", active_run_id="rt-test")
+        run = ResearchRun(id="rt-test", title="Test", objective="Reproduce and explore")
+        ready = ServerReadiness(
+            project_id="current",
+            server_id="gpu-ready",
+            remote_workspace="/repo-ready",
+            status="ready",
+            code_status="ready",
+            data_status="ready",
+            env_status="ready",
+            smoke_status="passed",
+        )
+        blocked = ServerReadiness(
+            project_id="current",
+            server_id="gpu-blocked",
+            remote_workspace="/repo-blocked",
+            status="failed",
+            data_status="failed",
+            last_error="dataset missing",
+        )
+        ready_snapshot = ResearchResourceSnapshot(
+            server_id="gpu-ready",
+            server_label="GPU Ready",
+            online=True,
+            remote_cwd_ok=True,
+            disk_free_gb=240,
+            active_research_shards=0,
+            probe_status="ok",
+            gpus=[ResearchGpu(index=0, name="RTX 4090", memory_total_mb=24564, memory_free_mb=22000)],
+        )
+        blocked_snapshot = ResearchResourceSnapshot(
+            server_id="gpu-blocked",
+            server_label="GPU Blocked",
+            online=True,
+            remote_cwd_ok=True,
+            disk_free_gb=80,
+            active_research_shards=1,
+            probe_status="ok",
+            gpus=[ResearchGpu(index=0, name="RTX 3090", memory_total_mb=24564, memory_free_mb=6000)],
+        )
+
+        memory = build_research_project_memory(
+            project=project,
+            runs=[run],
+            shards=[],
+            messages_by_run={},
+            events=[],
+            dataset_plans=[],
+            readiness=[ready, blocked],
+            resource_snapshots=[ready_snapshot, blocked_snapshot],
+        )
+
+        planning = memory["resource_planning"]
+        self.assertEqual(planning["ready_servers"][0]["server_id"], "gpu-ready")
+        self.assertEqual(planning["ready_servers"][0]["best_free_vram_gb"], 21)
+        self.assertEqual(planning["ready_servers"][0]["active_research_shards"], 0)
+        self.assertEqual(planning["blocked_servers"][0]["server_id"], "gpu-blocked")
+        self.assertEqual(planning["blocked_servers"][0]["blocking_reason"], "dataset missing")
+        self.assertIn("Prefer ready_servers", planning["guidance"])
+
     def test_build_research_project_memory_summarizes_finished_shards_for_collection(self):
         project = ResearchProject(id="current", title="Current", active_run_id="rt-test")
         run = ResearchRun(id="rt-test", title="Test", objective="Reproduce and explore")

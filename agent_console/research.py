@@ -1519,6 +1519,7 @@ def build_research_project_memory(
                 "updated_at": row.updated_at,
             }
         )
+    resource_planning = _resource_planning_context(readiness, resource_snapshots)
     artifact_memory = []
     for event in artifact_events[-50:]:
         payload = event.payload if isinstance(event.payload, dict) else {}
@@ -1601,6 +1602,7 @@ def build_research_project_memory(
         "recent_messages": recent_messages,
         "dispatch_ledger": dispatch_ledger,
         "server_memory": server_memory,
+        "resource_planning": resource_planning,
         "dataset_memory": [
             {
                 "id": plan.id,
@@ -1639,6 +1641,61 @@ def build_research_project_memory(
         ],
         "recent_events": [event.to_dict() for event in events[-20:]],
     }
+
+
+def _resource_planning_context(
+    readiness: list[ServerReadiness],
+    resource_snapshots: list[ResearchResourceSnapshot],
+) -> dict[str, Any]:
+    snapshot_by_server = {snapshot.server_id: snapshot for snapshot in resource_snapshots}
+    ready_servers: list[dict[str, Any]] = []
+    blocked_servers: list[dict[str, Any]] = []
+    unknown_servers: list[dict[str, Any]] = []
+    for row in readiness:
+        snapshot = snapshot_by_server.get(row.server_id)
+        entry = {
+            "server_id": row.server_id,
+            "remote_workspace": row.remote_workspace,
+            "readiness_status": row.status,
+            "code_status": row.code_status,
+            "data_status": row.data_status,
+            "env_status": row.env_status,
+            "smoke_status": row.smoke_status,
+            "online": snapshot.online if snapshot else None,
+            "probe_status": snapshot.probe_status if snapshot else "unknown",
+            "disk_free_gb": snapshot.disk_free_gb if snapshot else None,
+            "gpu_summary": _gpu_summary(snapshot),
+            "best_free_vram_gb": _best_free_vram_gb(snapshot),
+            "active_research_shards": snapshot.active_research_shards if snapshot else None,
+            "blocking_reason": row.last_error,
+            "last_setup_shard_id": row.last_setup_shard_id,
+            "updated_at": row.updated_at,
+        }
+        if row.status == "ready" and snapshot is not None and snapshot.online and snapshot.remote_cwd_ok and snapshot.probe_status == "ok":
+            ready_servers.append(entry)
+        elif row.status not in {"ready", "unknown"}:
+            blocked_servers.append(entry)
+        elif row.status == "unknown" or snapshot is None or snapshot.probe_status == "unknown":
+            unknown_servers.append(entry)
+        else:
+            blocked_servers.append(entry)
+    ready_servers.sort(key=lambda row: ((row.get("best_free_vram_gb") or 0), (row.get("disk_free_gb") or 0)), reverse=True)
+    return {
+        "guidance": (
+            "Prefer ready_servers for concrete follow-up shard server_id assignments. "
+            "Use blocked_servers to plan repair_readiness or prepare_server actions before experiments. "
+            "Leave server_id empty when resource fit is unclear so CliDeck scheduling can decide after probing."
+        ),
+        "ready_servers": ready_servers,
+        "blocked_servers": blocked_servers,
+        "unknown_servers": unknown_servers,
+    }
+
+
+def _best_free_vram_gb(snapshot: ResearchResourceSnapshot | None) -> int | None:
+    if snapshot is None or not snapshot.gpus:
+        return None
+    return max(int((gpu.memory_free_mb or 0) / 1024) for gpu in snapshot.gpus)
 
 
 def build_research_next_actions(
