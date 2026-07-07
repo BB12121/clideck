@@ -1698,6 +1698,226 @@ def _best_free_vram_gb(snapshot: ResearchResourceSnapshot | None) -> int | None:
     return max(int((gpu.memory_free_mb or 0) / 1024) for gpu in snapshot.gpus)
 
 
+def build_research_loop_status(
+    *,
+    project: ResearchProject,
+    run: ResearchRun | None,
+    workspace: LocalWorkspace | None,
+    code_snapshot: CodeSnapshot | None,
+    dataset_plans: list[DatasetPlan],
+    readiness: list[ServerReadiness],
+    shards: list[ResearchShard],
+    servers: list[ResearchServer],
+    next_actions: list[dict[str, Any]],
+    analysis_memory: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    enabled_servers = [server for server in servers if server.enabled]
+    ready_servers = [row for row in readiness if row.status == "ready"]
+    active_shards = [shard for shard in shards if shard.status in ACTIVE_SHARD_STATUSES]
+    finished_uncollected = [
+        shard
+        for shard in shards
+        if shard.status in {"completed", "failed"} and shard.artifact_status in {"not_collected", "failed", "partial"}
+    ]
+    analyzed_shard_ids = {
+        str(row.get("shard_id"))
+        for row in analysis_memory or []
+        if isinstance(row, dict) and row.get("shard_id")
+    }
+    collected_unanalyzed = [
+        shard
+        for shard in shards
+        if shard.status in {"completed", "collected"} and shard.artifact_status == "collected" and shard.id not in analyzed_shard_ids
+    ]
+    next_action_names = [str(row.get("action") or "") for row in next_actions if isinstance(row, dict)]
+    evidence = {
+        "project_id": project.id,
+        "run_id": run.id if run else project.active_run_id,
+        "workspace_bound": workspace is not None,
+        "workspace_error": workspace.inspection_error if workspace else None,
+        "code_snapshot_id": code_snapshot.id if code_snapshot else None,
+        "dataset_plans": len(dataset_plans),
+        "enabled_servers": len(enabled_servers),
+        "ready_servers": len(ready_servers),
+        "shards": len(shards),
+        "active_shards": len(active_shards),
+        "finished_uncollected_shards": len(finished_uncollected),
+        "collected_unanalyzed_shards": len(collected_unanalyzed),
+        "analysis_reports": len(analysis_memory or []),
+        "next_actions": next_action_names,
+    }
+
+    def response(
+        stage: str,
+        stage_reason: str,
+        blocked_by: list[str],
+        recommended_actions: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        return {
+            "stage": stage,
+            "stage_reason": stage_reason,
+            "blocked_by": blocked_by,
+            "recommended_actions": recommended_actions,
+            "evidence": evidence,
+        }
+
+    def first_matching_actions(*action_names: str) -> list[dict[str, Any]]:
+        names = set(action_names)
+        return [
+            _loop_recommendation_from_next_action(row)
+            for row in next_actions
+            if isinstance(row, dict) and row.get("action") in names
+        ]
+
+    if run is None:
+        return response(
+            "project_intake",
+            "Start or resume a research run before orchestration can continue.",
+            ["run"],
+            [_loop_recommendation("continue_chat", "Continue the research conversation", "describe the paper, repo, reproduction target, or idea direction")],
+        )
+    if workspace is None:
+        return response(
+            "workspace_setup",
+            "Bind and inspect the local reproduction workspace before preparing remote workers.",
+            ["workspace"],
+            [_loop_recommendation("inspect_workspace", "Inspect local workspace", "bind or inspect the local project root for this research project")],
+        )
+    if workspace.inspection_error or not workspace.git_remote or not workspace.git_commit:
+        reason = workspace.inspection_error or "workspace is missing git remote or commit information"
+        return response(
+            "workspace_setup",
+            "Resolve the local workspace inspection before creating a reproducible code snapshot.",
+            ["workspace"],
+            [_loop_recommendation("inspect_workspace", "Inspect local workspace", reason)],
+        )
+    if code_snapshot is None:
+        return response(
+            "code_snapshot",
+            "Create a code snapshot so remote workers know the exact reproduction state.",
+            ["code_snapshot"],
+            [_loop_recommendation("create_code_snapshot", "Create code snapshot", "capture the current git commit or patch before server preparation")],
+        )
+    if not enabled_servers:
+        return response(
+            "server_setup",
+            "Add or enable at least one research server before scheduling experiments.",
+            ["research_servers"],
+            [_loop_recommendation("configure_server", "Add or enable a research server", "no enabled research servers are available")],
+        )
+
+    if active_shards or first_matching_actions("monitor_running", "monitor"):
+        recommendations = first_matching_actions("monitor_running", "monitor") or [
+            _loop_recommendation("monitor", "Monitor running research jobs", f"{active_shards[0].id} is {active_shards[0].status}")
+        ]
+        return response(
+            "running_experiments",
+            "Remote research work is active; monitor before collecting or planning follow-ups.",
+            [],
+            recommendations,
+        )
+    if finished_uncollected or first_matching_actions("collect_artifacts"):
+        recommendations = first_matching_actions("collect_artifacts") or [
+            _loop_recommendation("collect_artifacts", "Collect shard artifacts", f"{finished_uncollected[0].id} finished and needs artifact collection")
+        ]
+        return response(
+            "collect_results",
+            "Finished shards have artifacts that should be collected before analysis.",
+            ["artifacts"],
+            recommendations,
+        )
+    if collected_unanalyzed or first_matching_actions("analyze_results"):
+        recommendations = first_matching_actions("analyze_results") or [
+            _loop_recommendation("analyze_results", "Analyze collected results", f"{collected_unanalyzed[0].id} has collected artifacts")
+        ]
+        return response(
+            "analyze_results",
+            "Collected artifacts are ready for ARIS-style result analysis.",
+            [],
+            recommendations,
+        )
+    if (analysis_memory or first_matching_actions("plan_followups")) and shards:
+        recommendations = first_matching_actions("plan_followups") or [
+            _loop_recommendation("plan_followups", "Plan follow-up experiments", "analysis memory is ready for the next research iteration")
+        ]
+        return response(
+            "plan_followups",
+            "Analysis exists; plan the next experiment or ablation round before scheduling more work.",
+            [],
+            recommendations,
+        )
+    readiness_actions = first_matching_actions("prepare_server", "repair_readiness")
+    if readiness_actions or any(shard_requires_server_readiness(shard) for shard in shards) and not ready_servers:
+        return response(
+            "server_readiness",
+            "Remote servers need project readiness checks before experiment dispatch.",
+            ["server_readiness"],
+            readiness_actions or [_loop_recommendation("prepare_server", "Prepare server for this project", "server readiness is unknown")],
+        )
+    probe_actions = first_matching_actions("probe_resources", "check_server_resources")
+    if probe_actions:
+        return response(
+            "resource_probe",
+            "Fresh server resource information is needed before scheduling.",
+            ["resource_snapshot"],
+            probe_actions,
+        )
+    dispatch_actions = first_matching_actions("review_dispatch", "schedule")
+    if dispatch_actions:
+        return response(
+            "dispatch_review",
+            "Schedulable shards are waiting for dispatch review and permission confirmation.",
+            [],
+            dispatch_actions,
+        )
+    if not shards:
+        return response(
+            "experiment_planning",
+            "Plan baseline reproduction or idea-discovery shards before scheduling remote work.",
+            ["research_plan"],
+            first_matching_actions("continue_planning") or [_loop_recommendation("continue_planning", "Continue project planning", "no research shards have been planned yet")],
+        )
+    return response(
+        "continue_research",
+        "No blocking closed-loop action is pending; continue the project conversation or refine the next research question.",
+        [],
+        first_matching_actions("continue_chat") or [_loop_recommendation("continue_chat", "Continue the research conversation", "no immediate orchestration action is pending")],
+    )
+
+
+def _loop_recommendation_from_next_action(action: dict[str, Any]) -> dict[str, Any]:
+    raw_action = _text(action.get("action"), "continue_chat")
+    normalized = {
+        "monitor_running": "monitor",
+        "review_dispatch": "schedule",
+        "check_server_resources": "probe_resources",
+    }.get(raw_action, raw_action)
+    return _loop_recommendation(
+        normalized,
+        _text(action.get("title"), _next_action_title(raw_action)),
+        _text(action.get("reason"), ""),
+        server_id=_optional_text(action.get("server_id")),
+        shard_id=_optional_text(action.get("shard_id")),
+    )
+
+
+def _loop_recommendation(
+    action: str,
+    title: str,
+    reason: str,
+    *,
+    server_id: str | None = None,
+    shard_id: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "action": action,
+        "title": title,
+        "reason": reason,
+        "server_id": server_id,
+        "shard_id": shard_id,
+    }
+
+
 def build_research_next_actions(
     *,
     project: ResearchProject,

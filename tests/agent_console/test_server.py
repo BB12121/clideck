@@ -1508,6 +1508,8 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertIn("smaller batch ablation", controller_context["analysis_memory"][0]["summary"])
         self.assertEqual(controller_context["resource_planning"]["ready_servers"][0]["server_id"], "gpu-b")
         self.assertEqual(controller_context["resource_planning"]["blocked_servers"][0]["server_id"], "gpu-a")
+        self.assertEqual(controller_context["loop_status"]["stage"], "workspace_setup")
+        self.assertEqual(controller_context["loop_status"]["recommended_actions"][0]["action"], "inspect_workspace")
         self.assertIn("Resource-aware follow-up planning", prompt)
         self.assertEqual(controller_context["approvals"][0]["detail"], "python train.py")
         self.assertIn("Waiting on dataset readiness", controller_context["timeline"][0]["text"])
@@ -3966,9 +3968,12 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(memory.json()["memory"]["dispatch_ledger"][0]["shard_id"], "shard-experiment")
         self.assertEqual(memory.json()["memory"]["server_memory"][0]["readiness_status"], "failed")
         self.assertEqual(memory.json()["memory"]["artifact_memory"][0]["collected_count"], 1)
+        self.assertEqual(memory.json()["memory"]["loop_status"]["stage"], "workspace_setup")
+        self.assertEqual(memory.json()["memory"]["loop_status"]["recommended_actions"][0]["action"], "inspect_workspace")
         self.assertEqual(chat.status_code, 200)
         self.assertIn("memory", chat.json())
         self.assertEqual(chat.json()["memory"]["summary"]["blocked_shards"], 1)
+        self.assertEqual(chat.json()["memory"]["loop_status"]["stage"], "workspace_setup")
 
     def test_research_code_snapshot_endpoint_uses_default_patches_dir_when_runs_dir_unset(self):
         import subprocess

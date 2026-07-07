@@ -69,6 +69,8 @@ class StaticUiTests(unittest.TestCase):
         html = STATIC_HTML.read_text(encoding="utf-8")
 
         self.assertIn('id="research-intent-panel"', html)
+        self.assertIn('id="research-loop-panel"', html)
+        self.assertIn('id="research-loop-status"', html)
         self.assertIn('id="research-plan-changes"', html)
         self.assertIn('id="research-event-timeline"', html)
         self.assertIn('id="research-resource-snapshots"', html)
@@ -79,6 +81,7 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("function monitorResearchProject", html)
         self.assertIn("/monitor", html)
         self.assertIn("data-research-schedule", html)
+        self.assertIn("function renderResearchLoopStatus", html)
         self.assertIn("function renderResearchIntent", html)
         self.assertIn("function renderResearchPlanChanges", html)
         self.assertIn("function renderResearchEvents", html)
@@ -100,6 +103,9 @@ class StaticUiTests(unittest.TestCase):
         self.assertIn("pending collections", html)
         self.assertIn("function loadResearchMemory", html)
         self.assertIn("state.researchMemory = data.memory || state.researchMemory || null;", html)
+        self.assertIn("loop_status", html)
+        self.assertIn("Loop Status", html)
+        self.assertIn("blocked_by", html)
         self.assertIn(
             "state.researchDispatchDecisions = data.dispatch_decisions || [];\n"
             "        state.researchNextActions = data.next_actions || [];\n"

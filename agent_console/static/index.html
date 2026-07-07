@@ -1591,6 +1591,10 @@
         <h3>Project Intent</h3>
         <div id="research-intent-summary"></div>
       </section>
+      <section class="research-pane" id="research-loop-panel">
+        <h3>Loop Status</h3>
+        <div id="research-loop-status"></div>
+      </section>
       <section class="research-pane" id="research-memory-panel">
         <h3>Project Memory</h3>
         <div id="research-memory-summary"></div>
@@ -1941,6 +1945,7 @@
       researchManagerSummary: document.getElementById("research-manager-summary"),
       researchManagerTimeline: document.getElementById("research-manager-timeline"),
       researchIntentSummary: document.getElementById("research-intent-summary"),
+      researchLoopStatus: document.getElementById("research-loop-status"),
       researchPlanChanges: document.getElementById("research-plan-changes"),
       researchEventTimeline: document.getElementById("research-event-timeline"),
       researchResourceSnapshots: document.getElementById("research-resource-snapshots"),
@@ -3437,6 +3442,7 @@
       renderResearchReadiness();
       renderResearchRunChat();
       renderResearchIntent();
+      renderResearchLoopStatus();
       renderResearchMemory();
       renderResearchNextActions();
       renderResearchPlanChanges();
@@ -3619,6 +3625,32 @@
           <div class="muted">${constraints.length ? `Constraints: ${escapeHtml(constraints.join(", "))}` : "Constraints will appear as the project conversation evolves."}</div>
           <div class="muted">${workflows.length ? `ARIS workflows: ${escapeHtml(workflows.join(", "))}` : "ARIS workflow hints will appear here."}</div>
         </div>
+      `;
+    }
+
+    function renderResearchLoopStatus() {
+      if (!els.researchLoopStatus) return;
+      const memory = state.researchMemory || {};
+      const loop = memory.loop_status || {};
+      const blockedBy = Array.isArray(loop.blocked_by) ? loop.blocked_by : [];
+      const recommendations = Array.isArray(loop.recommended_actions) ? loop.recommended_actions.slice(0, 3) : [];
+      if (!loop.stage) {
+        els.researchLoopStatus.innerHTML = `<div class="muted">Loop status appears after the project context is loaded.</div>`;
+        return;
+      }
+      els.researchLoopStatus.innerHTML = `
+        <div class="research-card">
+          <strong>${escapeHtml(loop.stage)}</strong>
+          <div class="screen-status">${escapeHtml(blockedBy.length ? `blocked_by: ${blockedBy.join(", ")}` : "no blocking gate")}</div>
+          <div class="muted">${escapeHtml(loop.stage_reason || "")}</div>
+        </div>
+        ${recommendations.map((action) => `
+          <div class="research-card">
+            <strong>${escapeHtml(action.title || action.action || "next loop action")}</strong>
+            <div class="screen-status">${escapeHtml([action.action, action.server_id, action.shard_id].filter(Boolean).join(" | "))}</div>
+            <div class="muted">${escapeHtml(action.reason || "")}</div>
+          </div>
+        `).join("")}
       `;
     }
 

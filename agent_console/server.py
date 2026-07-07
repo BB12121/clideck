@@ -61,6 +61,7 @@ from agent_console.research import (
     apply_plan_patch,
     build_research_plan_preview,
     build_research_project_memory,
+    build_research_loop_status,
     build_research_next_actions,
     create_code_snapshot,
     create_setup_shard,
@@ -2133,6 +2134,7 @@ def _aris_manager_controller_context(app: FastAPI, project: ResearchProject, mem
         "artifact_memory": memory.get("artifact_memory") if isinstance(memory.get("artifact_memory"), list) else [],
         "analysis_memory": memory.get("analysis_memory") if isinstance(memory.get("analysis_memory"), list) else [],
         "completion_memory": completion_rows[-20:],
+        "loop_status": memory.get("loop_status") if isinstance(memory.get("loop_status"), dict) else {},
         "suggested_next_actions": suggested_next_actions[:10],
         "approvals": _research_manager_approvals(app, thread_id),
         "timeline": _research_manager_timeline(app, thread_id, limit=20),
@@ -3730,16 +3732,55 @@ def _project_memory_payload(app: FastAPI, project: ResearchProject) -> dict[str,
     for run in runs:
         shards.extend(load_research_shards(run.id, _research_state_path(app)))
         messages_by_run[run.id] = load_research_messages(run.id, _research_runs_dir(app))
+    dataset_plans = load_dataset_plans(project.id, _research_state_path(app))
+    readiness = load_server_readiness(project.id, _research_state_path(app))
+    resource_snapshots = load_resource_snapshots(_research_state_path(app))
+    actions = load_project_actions(project.id, _research_state_path(app))
+    research_servers = load_research_servers(_research_servers_path(app))
     memory = build_research_project_memory(
         project=project,
         runs=runs,
         shards=shards,
         messages_by_run=messages_by_run,
         events=load_project_events(project.id, _research_state_path(app)),
-        actions=load_project_actions(project.id, _research_state_path(app)),
-        dataset_plans=load_dataset_plans(project.id, _research_state_path(app)),
-        readiness=load_server_readiness(project.id, _research_state_path(app)),
-        resource_snapshots=load_resource_snapshots(_research_state_path(app)),
+        actions=actions,
+        dataset_plans=dataset_plans,
+        readiness=readiness,
+        resource_snapshots=resource_snapshots,
+    )
+    run = runs[0] if runs else None
+    if run is not None:
+        fresh_snapshots = latest_resource_snapshots(_research_state_path(app), ttl_seconds=120)
+        decisions = schedule_research_shards(
+            run,
+            shards,
+            research_servers,
+            fresh_snapshots,
+            readiness,
+        )
+        next_actions = build_research_next_actions(
+            project=project,
+            run=run,
+            shards=shards,
+            servers=research_servers,
+            resource_snapshots=fresh_snapshots,
+            readiness=readiness,
+            dispatch_decisions=decisions,
+            analysis_memory=memory.get("analysis_memory") if isinstance(memory.get("analysis_memory"), list) else [],
+        )
+    else:
+        next_actions = []
+    memory["loop_status"] = build_research_loop_status(
+        project=project,
+        run=run,
+        workspace=_local_workspace_for_project(app, project),
+        code_snapshot=active_code_snapshot_for_project(project, _research_state_path(app)),
+        dataset_plans=dataset_plans,
+        readiness=readiness,
+        shards=shards,
+        servers=research_servers,
+        next_actions=next_actions,
+        analysis_memory=memory.get("analysis_memory") if isinstance(memory.get("analysis_memory"), list) else [],
     )
     return {"project": project.to_dict(), "memory": memory}
 

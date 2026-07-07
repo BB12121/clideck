@@ -28,6 +28,7 @@ from agent_console.research import (
     apply_plan_patch,
     append_project_event,
     build_research_project_memory,
+    build_research_loop_status,
     build_research_next_actions,
     code_snapshot_id,
     create_code_snapshot,
@@ -1525,6 +1526,124 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(followup_actions[0]["action"], "plan_followups")
         self.assertEqual(followup_actions[0]["shard_id"], "shard-results")
         self.assertIn("analysis is ready", followup_actions[0]["reason"])
+
+    def test_build_research_loop_status_tracks_aris_closed_loop_stages(self):
+        project = ResearchProject(id="current", title="Current", active_run_id="rt-current")
+        run = ResearchRun(id="rt-current", title="Current", objective="Reproduce and explore")
+        server = ResearchServer(id="gpu-a", label="GPU A", ssh="gpu", remote_cwd="/repo")
+        workspace = LocalWorkspace(id="ws-current", project_id="current", local_root="D:/repo", git_remote="https://example/repo.git", git_commit="abc123")
+        snapshot = CodeSnapshot(
+            id="snap-current",
+            project_id="current",
+            workspace_id="ws-current",
+            git_remote="https://example/repo.git",
+            branch="main",
+            commit="abc123",
+        )
+        dataset = DatasetPlan(
+            id="data-current-main",
+            project_id="current",
+            label="main",
+            source_type="huggingface",
+            target_path="/data/main",
+            check_command="test -d /data/main",
+        )
+        ready = ServerReadiness(project_id="current", server_id="gpu-a", remote_workspace="/repo", status="ready")
+        draft_shard = ResearchShard(id="shard-draft", run_id="rt-current", title="Baseline", phase="experiment_bridge", server_id="gpu-a")
+        running_shard = ResearchShard(id="shard-run", run_id="rt-current", title="Running", phase="experiment_bridge", status="running", server_id="gpu-a")
+        completed_shard = ResearchShard(id="shard-done", run_id="rt-current", title="Done", phase="experiment_bridge", status="completed", server_id="gpu-a")
+        collected_shard = ResearchShard(id="shard-collected", run_id="rt-current", title="Collected", phase="experiment_bridge", status="collected", server_id="gpu-a", artifact_status="collected")
+
+        no_workspace = build_research_loop_status(
+            project=project,
+            run=run,
+            workspace=None,
+            code_snapshot=None,
+            dataset_plans=[],
+            readiness=[],
+            shards=[],
+            servers=[server],
+            next_actions=[],
+            analysis_memory=[],
+        )
+        self.assertEqual(no_workspace["stage"], "workspace_setup")
+        self.assertIn("workspace", no_workspace["blocked_by"])
+        self.assertEqual(no_workspace["recommended_actions"][0]["action"], "inspect_workspace")
+
+        readiness_unknown = build_research_loop_status(
+            project=project,
+            run=run,
+            workspace=workspace,
+            code_snapshot=snapshot,
+            dataset_plans=[dataset],
+            readiness=[],
+            shards=[draft_shard],
+            servers=[server],
+            next_actions=[{"action": "prepare_server", "server_id": "gpu-a", "reason": "server gpu-a readiness is unknown"}],
+            analysis_memory=[],
+        )
+        self.assertEqual(readiness_unknown["stage"], "server_readiness")
+        self.assertIn("server_readiness", readiness_unknown["blocked_by"])
+
+        running = build_research_loop_status(
+            project=project,
+            run=run,
+            workspace=workspace,
+            code_snapshot=snapshot,
+            dataset_plans=[dataset],
+            readiness=[ready],
+            shards=[running_shard],
+            servers=[server],
+            next_actions=[{"action": "monitor_running", "shard_id": "shard-run"}],
+            analysis_memory=[],
+        )
+        self.assertEqual(running["stage"], "running_experiments")
+        self.assertEqual(running["recommended_actions"][0]["action"], "monitor")
+
+        collect = build_research_loop_status(
+            project=project,
+            run=run,
+            workspace=workspace,
+            code_snapshot=snapshot,
+            dataset_plans=[dataset],
+            readiness=[ready],
+            shards=[completed_shard],
+            servers=[server],
+            next_actions=[{"action": "collect_artifacts", "shard_id": "shard-done"}],
+            analysis_memory=[],
+        )
+        self.assertEqual(collect["stage"], "collect_results")
+        self.assertEqual(collect["recommended_actions"][0]["action"], "collect_artifacts")
+
+        analyze = build_research_loop_status(
+            project=project,
+            run=run,
+            workspace=workspace,
+            code_snapshot=snapshot,
+            dataset_plans=[dataset],
+            readiness=[ready],
+            shards=[collected_shard],
+            servers=[server],
+            next_actions=[{"action": "analyze_results", "shard_id": "shard-collected"}],
+            analysis_memory=[],
+        )
+        self.assertEqual(analyze["stage"], "analyze_results")
+        self.assertEqual(analyze["recommended_actions"][0]["action"], "analyze_results")
+
+        followup = build_research_loop_status(
+            project=project,
+            run=run,
+            workspace=workspace,
+            code_snapshot=snapshot,
+            dataset_plans=[dataset],
+            readiness=[ready],
+            shards=[collected_shard],
+            servers=[server],
+            next_actions=[{"action": "plan_followups", "shard_id": "shard-collected"}],
+            analysis_memory=[{"shard_id": "shard-collected", "summary": "baseline works"}],
+        )
+        self.assertEqual(followup["stage"], "plan_followups")
+        self.assertEqual(followup["recommended_actions"][0]["action"], "plan_followups")
 
     def test_research_action_ledger_round_trip_and_updates(self):
         with tempfile.TemporaryDirectory() as tmp:
