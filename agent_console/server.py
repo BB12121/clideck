@@ -3342,6 +3342,7 @@ def _confirm_plan_followups_action(
         for operation in saved_patch.operations
         if operation.get("op") == "create_or_update_shard" and isinstance(operation.get("shard"), dict)
     }
+    resource_preview = _followup_resource_preview(app, saved_project, saved_run, saved_shards, new_ids)
     result = {
         "project_id": saved_project.id,
         "run_id": saved_run.id,
@@ -3350,12 +3351,34 @@ def _confirm_plan_followups_action(
         "patch_source": patch_source,
         "created_shards": sum(1 for shard in saved_shards if shard.id in new_ids),
         "shard_ids": sorted(new_ids),
+        "resource_preview": resource_preview,
     }
     completed = save_project_action(
         replace(action_row, status="completed", result=result),
         _research_state_path(app),
     )
     return completed, result
+
+
+def _followup_resource_preview(
+    app: FastAPI,
+    project: ResearchProject,
+    run: ResearchRun,
+    shards: list[ResearchShard],
+    shard_ids: set[str],
+) -> list[dict[str, Any]]:
+    if not shard_ids:
+        return []
+    snapshots = latest_resource_snapshots(_research_state_path(app), ttl_seconds=120)
+    readiness = load_server_readiness(project.id, _research_state_path(app))
+    decisions = schedule_research_shards(
+        run,
+        shards,
+        load_research_servers(_research_servers_path(app)),
+        snapshots,
+        readiness,
+    )
+    return [decision.to_dict() for decision in decisions if decision.shard_id in shard_ids]
 
 
 def _analysis_event_for_followup(app: FastAPI, project: ResearchProject, shard_id: str | None) -> ProjectEvent:

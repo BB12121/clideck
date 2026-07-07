@@ -1895,11 +1895,16 @@ class AgentConsoleServerTests(unittest.TestCase):
         from agent_console.research import (
             ProjectEvent,
             ResearchProject,
+            ResearchResourceSnapshot,
+            ResearchGpu,
             ResearchShard,
+            ServerReadiness,
             append_project_event,
             load_plan_patches,
+            save_resource_snapshot,
             save_research_project,
             save_research_shards,
+            save_server_readiness,
         )
 
         manager_payload = {
@@ -1976,6 +1981,31 @@ class AgentConsoleServerTests(unittest.TestCase):
                 ],
                 state_path,
             )
+            save_server_readiness(
+                ServerReadiness(
+                    project_id=project.id,
+                    server_id="gpu-a",
+                    remote_workspace="/srv/repro",
+                    status="ready",
+                    code_status="ready",
+                    data_status="ready",
+                    env_status="ready",
+                    smoke_status="passed",
+                ),
+                state_path,
+            )
+            save_resource_snapshot(
+                ResearchResourceSnapshot(
+                    server_id="gpu-a",
+                    server_label="GPU A",
+                    online=True,
+                    remote_cwd_ok=True,
+                    disk_free_gb=200,
+                    probe_status="ok",
+                    gpus=[ResearchGpu(index=0, name="RTX 4090", memory_total_mb=24564, memory_free_mb=22000)],
+                ),
+                state_path,
+            )
             append_project_event(
                 ProjectEvent(
                     id="evt-analysis-manager",
@@ -2019,6 +2049,10 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(plan_patch.source_event_id, "evt-analysis-manager")
         self.assertTrue(any(operation.get("shard", {}).get("id") == "manager-lr-sweep" for operation in plan_patch.operations))
         self.assertEqual(data["action_results"][0]["patch_source"], "manager_action")
+        preview_by_shard = {row["shard_id"]: row for row in data["action_results"][0]["resource_preview"]}
+        self.assertEqual(preview_by_shard["manager-lr-sweep"]["server_id"], "gpu-a")
+        self.assertIn(preview_by_shard["manager-lr-sweep"]["decision"], {"ask", "ready"})
+        self.assertTrue(preview_by_shard["manager-lr-sweep"]["reasons"] or preview_by_shard["manager-lr-sweep"]["blocking_reasons"])
         start.assert_not_called()
 
     def test_research_project_confirm_plan_followups_rejects_unsafe_manager_operations(self):
@@ -3242,6 +3276,12 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertGreaterEqual(data["action_results"][0]["created_shards"], 1)
         shard_ids = {row["id"] for row in data["shards"]}
         self.assertIn("followup-shard-done-ablation", shard_ids)
+        preview_by_shard = {row["shard_id"]: row for row in data["action_results"][0]["resource_preview"]}
+        self.assertIn("followup-shard-done-ablation", preview_by_shard)
+        self.assertTrue(
+            preview_by_shard["followup-shard-done-ablation"]["blocking_reasons"]
+            or preview_by_shard["followup-shard-done-ablation"]["reasons"]
+        )
         next_action_names = {row["action"] for row in data["next_actions"]}
         self.assertTrue(next_action_names.intersection({"probe_resources", "prepare_server", "review_dispatch"}))
         self.assertEqual(patches[-1].source_event_id, "evt-analysis")
