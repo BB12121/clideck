@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 import tempfile
 import unittest
@@ -903,6 +904,850 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertIn("next_actions", data)
         self.assertEqual(data["next_actions"][0]["action"], "probe_resources")
         start.assert_not_called()
+
+    def test_research_project_chat_uses_aris_manager_plan_without_dispatch(self):
+        from agent_console import server
+
+        manager_payload = {
+            "assistant_summary": "ARIS Manager planned baseline reproduction before novelty exploration.",
+            "manager_stage": "baseline_reproduction",
+            "plan_operations": [
+                {"op": "update_intent", "path": "/preferred_workflows/-", "value": "research-pipeline"},
+                {
+                    "op": "create_or_update_shard",
+                    "shard": {
+                        "id": "shard-baseline-repro",
+                        "run_id": "manager-filled-later",
+                        "title": "Baseline reproduction audit",
+                        "phase": "experiment_bridge",
+                        "status": "draft",
+                        "risk": "medium",
+                        "prompt": "Use ARIS experiment-bridge to reproduce the paper baseline, then report blockers.",
+                        "expected_artifacts": ["repro/BASELINE_REPORT.md"],
+                        "resource_request": {
+                            "kind": "experiment",
+                            "gpu": "single",
+                            "estimated_hours": 2,
+                            "preferred_tags": ["gpu", "experiment"],
+                        },
+                    },
+                },
+            ],
+            "actions": [
+                {
+                    "action": "prepare_server",
+                    "title": "Prepare server for baseline reproduction",
+                    "reason": "baseline reproduction needs code, data, and env readiness",
+                    "requires_confirmation": True,
+                    "safe_auto": False,
+                    "risk": "medium",
+                    "shard_id": "shard-baseline-repro",
+                },
+                {
+                    "action": "schedule",
+                    "title": "Schedule baseline after readiness",
+                    "reason": "resource-aware scheduling should happen after server readiness",
+                    "requires_confirmation": True,
+                    "safe_auto": False,
+                    "risk": "medium",
+                    "shard_id": "shard-baseline-repro",
+                },
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/repo"},
+            )
+            with (
+                patch.object(server, "_run_aris_manager_planner", return_value=(manager_payload, None)) as manager,
+                patch.object(server, "start_ssh_screen_session") as start,
+            ):
+                response = client.post(
+                    "/api/research/projects/chat",
+                    json={
+                        "project_id": "current",
+                        "title": "Paper Reproduction",
+                        "message": "First reproduce this paper, then explore new ideas.",
+                        "orchestration_mode": "suggest_next",
+                    },
+                )
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        shard_by_id = {row["id"]: row for row in data["shards"]}
+        action_by_name = {row["action"]: row for row in data["actions"]}
+
+        self.assertEqual(data["manager"]["status"], "used")
+        self.assertEqual(data["manager"]["stage"], "baseline_reproduction")
+        self.assertIn("ARIS Manager planned baseline reproduction", data["messages"][-1]["text"])
+        self.assertIn("research-pipeline", data["intent"]["preferred_workflows"])
+        self.assertIn("shard-baseline-repro", shard_by_id)
+        self.assertEqual(shard_by_id["shard-baseline-repro"]["run_id"], data["run"]["id"])
+        self.assertEqual(shard_by_id["shard-baseline-repro"]["phase"], "experiment_bridge")
+        self.assertIn("prepare_server", action_by_name)
+        self.assertIn("schedule", action_by_name)
+        self.assertEqual(action_by_name["prepare_server"]["status"], "pending")
+        self.assertTrue(action_by_name["prepare_server"]["requires_confirmation"])
+        self.assertIn("prepare_server", {row["action"] for row in data["pending_actions"]})
+        manager.assert_called_once()
+        start.assert_not_called()
+
+    def test_research_project_chat_falls_back_when_aris_manager_plan_is_unsafe(self):
+        from agent_console import server
+
+        manager_payload = {
+            "assistant_summary": "Dispatch the shard now.",
+            "plan_operations": [{"op": "dispatch_shard", "shard_id": "shard-baseline"}],
+            "actions": [{"action": "dispatch", "title": "Dispatch immediately", "requires_confirmation": False}],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            with (
+                patch.object(server, "_run_aris_manager_planner", return_value=(manager_payload, None)),
+                patch.object(server, "start_ssh_screen_session") as start,
+            ):
+                response = client.post(
+                    "/api/research/projects/chat",
+                    json={
+                        "project_id": "current",
+                        "message": "Explore low-bit KV cache compression with literature first.",
+                    },
+                )
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["manager"]["status"], "fallback")
+        self.assertIn("unsupported plan operation", data["manager"]["error"])
+        self.assertEqual(data["patch"]["status"], "applied")
+        self.assertIn("low-bit KV cache compression", data["intent"]["direction"])
+        self.assertTrue(all(row["action"] != "dispatch" for row in data["actions"]))
+        start.assert_not_called()
+
+    def test_research_project_chat_allows_manager_answer_without_plan_changes(self):
+        from agent_console import server
+
+        manager_payload = {
+            "assistant_summary": "The current project has no dispatched shards yet; the next safe step is to inspect available servers.",
+            "manager_stage": "project_status",
+            "_manager_thread_id": "research-manager-current",
+            "_manager_turn_id": "turn-status-1",
+            "plan_operations": [],
+            "actions": [],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            with (
+                patch.object(server, "_run_aris_manager_planner", return_value=(manager_payload, None)),
+                patch.object(server, "start_ssh_screen_session") as start,
+            ):
+                response = client.post(
+                    "/api/research/projects/chat",
+                    json={
+                        "project_id": "current",
+                        "message": "先解释一下现在项目状态，不要改计划。",
+                        "use_aris_manager": True,
+                    },
+                )
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["manager"]["status"], "used")
+        self.assertEqual(data["manager"]["stage"], "project_status")
+        self.assertIsNone(data["patch"])
+        self.assertEqual(data["shards"], [])
+        self.assertEqual(data["pending_actions"], [])
+        self.assertIn("no dispatched shards", data["messages"][-1]["text"])
+        start.assert_not_called()
+
+    def test_run_aris_manager_planner_extracts_structured_json_from_app_server(self):
+        from agent_console import server
+        from agent_console.app_server import AppServerResult
+        from agent_console.research import ProjectEvent, ResearchProject, ResearchRun
+
+        app = server.create_app()
+        project = ResearchProject(id="current", title="Current", active_run_id="rt-test")
+        run = ResearchRun(id="rt-test", title="Current", objective="Explore")
+        event = ProjectEvent(
+            id="evt-user",
+            project_id="current",
+            run_id="rt-test",
+            type="user_message",
+            source="chat",
+            payload={"message": "reproduce the paper before exploring ideas"},
+        )
+        response_text = """```json
+{
+  "assistant_summary": "Plan baseline reproduction first.",
+  "manager_stage": "baseline_reproduction",
+  "plan_operations": [
+    {"op": "update_intent", "path": "/preferred_workflows/-", "value": "research-pipeline"}
+  ],
+  "actions": [{"action": "probe_resources", "title": "Probe resources"}]
+}
+```"""
+        app_result = AppServerResult(
+            mode="app-server",
+            thread_id="research-manager-current",
+            turn_id="turn-1",
+            response={"text": response_text},
+        )
+
+        with (
+            patch.dict(os.environ, {"CLIDECK_RESEARCH_ARIS_MANAGER": "1"}),
+            patch.object(server, "_send_local_codex_app_server_prompt", return_value=(app_result, None)) as send_prompt,
+        ):
+            payload, error = server._run_aris_manager_planner(app, project, run, event, "reproduce the paper before exploring ideas")
+
+        self.assertIsNone(error)
+        self.assertEqual(payload["manager_stage"], "baseline_reproduction")
+        self.assertEqual(payload["actions"][0]["action"], "probe_resources")
+        self.assertIn("ARIS Manager", send_prompt.call_args.args[2])
+        self.assertIn("plan_operations: []", send_prompt.call_args.args[2])
+        self.assertIn("normal multi-turn project conversation", send_prompt.call_args.args[2])
+
+    def test_app_server_result_text_ignores_turn_metadata_without_content(self):
+        from agent_console import server
+        from agent_console.app_server import AppServerResult
+
+        result = AppServerResult(
+            mode="app-server",
+            thread_id="research-manager-current",
+            turn_id="turn-1",
+            response={"turn": {"id": "turn-1"}},
+        )
+
+        self.assertEqual(server._app_server_result_text(result), "")
+
+    def test_run_aris_manager_planner_can_be_enabled_per_chat_payload(self):
+        from agent_console import server
+        from agent_console.app_server import AppServerResult
+
+        response_text = """{
+  "assistant_summary": "Manager enabled for this chat.",
+  "manager_stage": "idea_discovery",
+  "plan_operations": [
+    {"op": "update_intent", "path": "/preferred_workflows/-", "value": "idea-discovery"}
+  ],
+  "actions": []
+}"""
+        app_result = AppServerResult(
+            mode="app-server",
+            thread_id="research-manager-current",
+            turn_id="turn-1",
+            response={"text": response_text},
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            with patch.object(server, "_send_local_codex_app_server_prompt", return_value=(app_result, None)) as send_prompt:
+                response = client.post(
+                    "/api/research/projects/chat",
+                    json={
+                        "project_id": "current",
+                        "message": "Explore a new idea direction.",
+                        "use_aris_manager": True,
+                    },
+                )
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["manager"]["status"], "used")
+        self.assertEqual(data["manager"]["stage"], "idea_discovery")
+        self.assertEqual(data["manager"]["thread_id"], "research-manager-current")
+        self.assertEqual(data["manager"]["turn_id"], "turn-1")
+        self.assertEqual(data["project"]["aris_manager_thread_id"], "research-manager-current")
+        self.assertEqual(data["project"]["aris_manager_last_turn_id"], "turn-1")
+        self.assertIn("idea-discovery", data["intent"]["preferred_workflows"])
+        assistant_events = [event for event in data["events"] if event["type"] == "assistant_message"]
+        self.assertEqual(assistant_events[-1]["payload"]["manager"]["thread_id"], "research-manager-current")
+        self.assertEqual(assistant_events[-1]["payload"]["manager"]["turn_id"], "turn-1")
+        send_prompt.assert_called_once()
+
+    def test_research_project_manager_profile_lists_codex_thread_and_approvals(self):
+        from agent_console import server
+        from agent_console.research import LocalWorkspace, ResearchProject, save_local_workspace, save_research_project
+
+        class FakeAppServer:
+            def pending_approvals(self, thread_id):
+                return [
+                    {
+                        "id": "approval-1",
+                        "thread_id": thread_id,
+                        "kind": "command",
+                        "title": "Command approval",
+                        "detail": "python train.py",
+                    }
+                ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            app.state.agent_console.codex_app_server = FakeAppServer()
+            workspace = save_local_workspace(
+                LocalWorkspace(id="ws-current", project_id="current", local_root=str(Path(tmp))),
+                app.state.agent_console.research_state_path,
+            )
+            save_research_project(
+                ResearchProject(
+                    id="current",
+                    title="Current",
+                    local_workspace_id=workspace.id,
+                    aris_manager_thread_id="research-manager-current",
+                    aris_manager_last_turn_id="turn-1",
+                ),
+                app.state.agent_console.research_state_path,
+            )
+
+            response = TestClient(app).get("/api/research/projects/current/manager")
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["manager"]["thread_id"], "research-manager-current")
+        self.assertEqual(data["manager"]["last_turn_id"], "turn-1")
+        self.assertIn("codex resume", data["manager"]["resume_command"])
+        self.assertEqual(data["manager"]["approvals"][0]["detail"], "python train.py")
+
+    def test_research_project_manager_approval_route_filters_by_project_thread(self):
+        from agent_console import server
+        from agent_console.research import ResearchProject, save_research_project
+
+        class FakeAppServer:
+            def __init__(self):
+                self.resolved = []
+
+            def pending_approvals(self, thread_id):
+                return [{"id": "approval-1", "thread_id": thread_id, "detail": "run probe"}]
+
+            def resolve_approval(self, approval_id, decision, content=None):
+                self.resolved.append((approval_id, decision, content))
+                return {"resolved": True, "id": approval_id, "decision": decision}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            fake_app_server = FakeAppServer()
+            app.state.agent_console.codex_app_server = fake_app_server
+            save_research_project(
+                ResearchProject(
+                    id="current",
+                    title="Current",
+                    aris_manager_thread_id="research-manager-current",
+                ),
+                app.state.agent_console.research_state_path,
+            )
+            client = TestClient(app)
+            listed = client.get("/api/research/projects/current/manager/approvals")
+            resolved = client.post(
+                "/api/research/projects/current/manager/approvals/approval-1",
+                json={"decision": "acceptForSession"},
+            )
+
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(listed.json()["approvals"][0]["thread_id"], "research-manager-current")
+        self.assertEqual(resolved.status_code, 200)
+        self.assertEqual(fake_app_server.resolved, [("approval-1", "acceptForSession", None)])
+
+    def test_research_project_manager_timeline_filters_codex_controller_thread(self):
+        from agent_console import server
+        from agent_console.research import ResearchProject, save_research_project
+
+        class FakeAppServer:
+            def pending_approvals(self, thread_id):
+                return []
+
+            def notifications(self):
+                return [
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "turn/event",
+                        "params": {
+                            "threadId": "research-manager-current",
+                            "turnId": "turn-1",
+                            "event": {"type": "message", "role": "user", "content": "Plan the reproduction."},
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "turn/event",
+                        "params": {
+                            "threadId": "other-thread",
+                            "turnId": "turn-x",
+                            "event": {"type": "message", "role": "assistant", "content": "Not this project"},
+                        },
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "item/commandExecution/requestApproval",
+                        "id": "approval-1",
+                        "params": {
+                            "threadId": "research-manager-current",
+                            "turnId": "turn-1",
+                            "command": ["python", "train.py"],
+                            "reason": "needs GPU smoke test",
+                        },
+                    },
+                ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            app.state.agent_console.codex_app_server = FakeAppServer()
+            save_research_project(
+                ResearchProject(
+                    id="current",
+                    title="Current",
+                    aris_manager_thread_id="research-manager-current",
+                    aris_manager_last_turn_id="turn-1",
+                ),
+                app.state.agent_console.research_state_path,
+            )
+            client = TestClient(app)
+            timeline = client.get("/api/research/projects/current/manager/timeline")
+            profile = client.get("/api/research/projects/current/manager")
+
+        self.assertEqual(timeline.status_code, 200)
+        rows = timeline.json()["timeline"]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["thread_id"], "research-manager-current")
+        self.assertEqual(rows[0]["turn_id"], "turn-1")
+        self.assertEqual(rows[0]["kind"], "user")
+        self.assertIn("Plan the reproduction", rows[0]["text"])
+        self.assertEqual(rows[1]["kind"], "approval")
+        self.assertIn("python train.py", rows[1]["text"])
+        self.assertNotIn("other-thread", json.dumps(rows))
+        self.assertEqual(profile.json()["manager"]["timeline"][0]["turn_id"], "turn-1")
+
+    def test_research_project_manager_reconcile_applies_structured_controller_plan_once(self):
+        from agent_console import server
+        from agent_console.research import ResearchProject, load_project_events, save_research_project
+
+        controller_json = json.dumps(
+            {
+                "assistant_summary": "Recovered a baseline reproduction plan.",
+                "manager_stage": "baseline_reproduction",
+                "plan_operations": [
+                    {"op": "update_intent", "path": "/preferred_workflows/-", "value": "research-pipeline"},
+                    {
+                        "op": "create_or_update_shard",
+                        "shard": {
+                            "id": "shard-controller-baseline",
+                            "run_id": "filled-by-server",
+                            "title": "Controller baseline reproduction",
+                            "phase": "experiment_bridge",
+                            "status": "draft",
+                            "risk": "medium",
+                            "prompt": "Use ARIS experiment-bridge to reproduce the baseline and report blockers.",
+                            "expected_artifacts": ["repro/BASELINE_REPORT.md"],
+                            "resource_request": {"kind": "experiment", "gpu": "required", "estimated_hours": 2},
+                        },
+                    },
+                ],
+                "actions": [
+                    {
+                        "action": "schedule",
+                        "title": "Schedule controller baseline",
+                        "reason": "controller recovered the next experiment branch",
+                        "risk": "medium",
+                        "shard_id": "shard-controller-baseline",
+                    }
+                ],
+            }
+        )
+
+        class FakeAppServer:
+            def pending_approvals(self, thread_id):
+                return []
+
+            def notifications(self):
+                return [
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "turn/event",
+                        "params": {
+                            "threadId": "research-manager-current",
+                            "turnId": "turn-2",
+                            "event": {"id": "controller-plan-1", "type": "message", "role": "assistant", "content": controller_json},
+                        },
+                    }
+                ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            app.state.agent_console.codex_app_server = FakeAppServer()
+            save_research_project(
+                ResearchProject(
+                    id="current",
+                    title="Current",
+                    active_run_id="rt-current",
+                    aris_manager_thread_id="research-manager-current",
+                ),
+                app.state.agent_console.research_state_path,
+            )
+            client = TestClient(app)
+            first = client.post("/api/research/projects/current/manager/reconcile")
+            second = client.post("/api/research/projects/current/manager/reconcile")
+            events = load_project_events("current", app.state.agent_console.research_state_path)
+
+        self.assertEqual(first.status_code, 200)
+        data = first.json()
+        self.assertEqual(data["reconciled"], 1)
+        self.assertEqual(data["skipped"], 0)
+        self.assertIn("research-pipeline", data["intent"]["preferred_workflows"])
+        self.assertIn("shard-controller-baseline", {row["id"] for row in data["shards"]})
+        self.assertIn("schedule", {row["action"] for row in data["pending_actions"]})
+        self.assertEqual(data["patch"]["status"], "applied")
+        self.assertEqual(second.json()["reconciled"], 0)
+        self.assertEqual(second.json()["skipped"], 1)
+        self.assertTrue(any(event.type == "manager_reconciled" for event in events))
+
+    def test_research_project_manager_reconcile_records_actions_without_plan_patch(self):
+        from agent_console import server
+        from agent_console.research import ResearchProject, load_project_events, save_research_project
+
+        controller_json = json.dumps(
+            {
+                "assistant_summary": "Inspect available server resources before changing the plan.",
+                "manager_stage": "project_status",
+                "plan_operations": [],
+                "actions": [
+                    {
+                        "action": "probe_resources",
+                        "title": "Inspect available servers",
+                        "reason": "server capacity is unknown",
+                        "risk": "low",
+                    }
+                ],
+            }
+        )
+
+        class FakeAppServer:
+            def pending_approvals(self, thread_id):
+                return []
+
+            def notifications(self):
+                return [
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "turn/event",
+                        "params": {
+                            "threadId": "research-manager-current",
+                            "turnId": "turn-probe-1",
+                            "event": {"id": "controller-probe-1", "type": "message", "role": "assistant", "content": controller_json},
+                        },
+                    }
+                ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            app.state.agent_console.codex_app_server = FakeAppServer()
+            save_research_project(
+                ResearchProject(
+                    id="current",
+                    title="Current",
+                    active_run_id="rt-current",
+                    aris_manager_thread_id="research-manager-current",
+                ),
+                app.state.agent_console.research_state_path,
+            )
+            response = TestClient(app).post("/api/research/projects/current/manager/reconcile")
+            events = load_project_events("current", app.state.agent_console.research_state_path)
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["reconciled"], 1)
+        self.assertIsNone(data["patch"])
+        self.assertIn("probe_resources", {row["action"] for row in data["pending_actions"]})
+        reconciled_events = [event for event in events if event.type == "manager_reconciled"]
+        self.assertEqual(len(reconciled_events), 1)
+        self.assertIsNone(reconciled_events[0].payload["patch_id"])
+
+    def test_research_project_chat_auto_reconciles_async_controller_timeline(self):
+        from agent_console import server
+        from agent_console.app_server import AppServerResult
+
+        controller_json = json.dumps(
+            {
+                "assistant_summary": "Controller recovered an async baseline plan.",
+                "manager_stage": "baseline_reproduction",
+                "plan_operations": [
+                    {"op": "update_intent", "path": "/preferred_workflows/-", "value": "research-pipeline"},
+                    {
+                        "op": "create_or_update_shard",
+                        "shard": {
+                            "id": "shard-async-controller-baseline",
+                            "run_id": "filled-by-server",
+                            "title": "Async controller baseline reproduction",
+                            "phase": "experiment_bridge",
+                            "status": "draft",
+                            "risk": "medium",
+                            "prompt": "Use ARIS experiment-bridge to reproduce the baseline and report blockers.",
+                            "expected_artifacts": ["repro/BASELINE_REPORT.md"],
+                            "resource_request": {"kind": "experiment", "gpu": "required", "estimated_hours": 2},
+                        },
+                    },
+                ],
+                "actions": [
+                    {
+                        "action": "schedule",
+                        "title": "Schedule async controller baseline",
+                        "reason": "controller recovered the next experiment branch",
+                        "risk": "medium",
+                        "shard_id": "shard-async-controller-baseline",
+                    }
+                ],
+            }
+        )
+
+        class FakeAppServer:
+            def start_turn(self, thread_id, text, *, cwd=None, path=None):
+                return AppServerResult(
+                    mode="app-server",
+                    thread_id=thread_id,
+                    turn_id="turn-async-1",
+                    response={"turn": {"id": "turn-async-1"}},
+                )
+
+            def pending_approvals(self, thread_id):
+                return []
+
+            def notifications(self):
+                return [
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "turn/event",
+                        "params": {
+                            "threadId": "research-manager-current",
+                            "turnId": "turn-async-1",
+                            "event": {
+                                "id": "controller-async-plan-1",
+                                "type": "message",
+                                "role": "assistant",
+                                "content": controller_json,
+                            },
+                        },
+                    }
+                ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            app.state.agent_console.codex_app_server = FakeAppServer()
+            client = TestClient(app)
+            with patch.object(server, "start_ssh_screen_session") as start:
+                response = client.post(
+                    "/api/research/projects/chat",
+                    json={
+                        "project_id": "current",
+                        "message": "Ask the controller to plan baseline reproduction.",
+                        "use_aris_manager": True,
+                        "auto_reconcile_manager": True,
+                    },
+                )
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["manager"]["status"], "reconciled")
+        self.assertEqual(data["manager"]["auto_reconcile"]["reconciled"], 1)
+        self.assertIn("research-pipeline", data["intent"]["preferred_workflows"])
+        self.assertIn("shard-async-controller-baseline", {row["id"] for row in data["shards"]})
+        self.assertIn("schedule", {row["action"] for row in data["pending_actions"]})
+        self.assertEqual(data["patch"]["status"], "applied")
+        self.assertIn("Controller recovered an async baseline plan.", data["messages"][-1]["text"])
+        self.assertNotIn("No plan changes were recorded", data["messages"][-1]["text"])
+        start.assert_not_called()
+
+    def test_research_project_chat_keeps_pending_controller_turn_visible(self):
+        from agent_console import server
+        from agent_console.app_server import AppServerResult
+
+        class FakeAppServer:
+            def start_turn(self, thread_id, text, *, cwd=None, path=None):
+                return AppServerResult(
+                    mode="app-server",
+                    thread_id=thread_id,
+                    turn_id="turn-pending-1",
+                    response={"turn": {"id": "turn-pending-1"}},
+                )
+
+            def pending_approvals(self, thread_id):
+                return []
+
+            def notifications(self):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            app.state.agent_console.codex_app_server = FakeAppServer()
+            client = TestClient(app)
+            with patch.object(server, "start_ssh_screen_session") as start:
+                response = client.post(
+                    "/api/research/projects/chat",
+                    json={
+                        "project_id": "current",
+                        "message": "Ask the controller to think through the next reproduction step.",
+                        "use_aris_manager": True,
+                        "auto_reconcile_manager": True,
+                    },
+                )
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["manager"]["status"], "pending_reconcile")
+        self.assertEqual(data["manager"]["mode"], "codex_app_server")
+        self.assertEqual(data["manager"]["turn_id"], "turn-pending-1")
+        self.assertEqual(data["project"]["aris_manager_last_turn_id"], "turn-pending-1")
+        self.assertEqual(data["manager"]["auto_reconcile"], {"reconciled": 0, "skipped": 0})
+        self.assertIsNone(data["patch"])
+        self.assertIn("Codex controller turn", data["messages"][-1]["text"])
+        self.assertNotIn("No plan changes were recorded", data["messages"][-1]["text"])
+        start.assert_not_called()
+
+    def test_research_project_chat_marks_manager_turn_reconciled_once(self):
+        from agent_console import server
+        from agent_console.research import load_project_actions, load_project_events
+
+        manager_payload = {
+            "assistant_summary": "Controller planned the baseline.",
+            "manager_stage": "baseline_reproduction",
+            "_manager_thread_id": "research-manager-current",
+            "_manager_turn_id": "turn-controller-1",
+            "plan_operations": [
+                {"op": "update_intent", "path": "/preferred_workflows/-", "value": "research-pipeline"},
+                {
+                    "op": "create_or_update_shard",
+                    "shard": {
+                        "id": "shard-controller-baseline",
+                        "run_id": "filled-by-server",
+                        "title": "Controller baseline reproduction",
+                        "phase": "experiment_bridge",
+                        "status": "draft",
+                        "risk": "medium",
+                        "prompt": "Use ARIS experiment-bridge to reproduce the baseline and report blockers.",
+                        "expected_artifacts": ["repro/BASELINE_REPORT.md"],
+                        "resource_request": {"kind": "experiment", "gpu": "required", "estimated_hours": 2},
+                    },
+                },
+            ],
+            "actions": [
+                {
+                    "action": "schedule",
+                    "title": "Schedule controller baseline",
+                    "reason": "controller recovered the next experiment branch",
+                    "risk": "medium",
+                    "shard_id": "shard-controller-baseline",
+                }
+            ],
+        }
+        controller_json = json.dumps(
+            {key: value for key, value in manager_payload.items() if not key.startswith("_")}
+        )
+
+        class FakeAppServer:
+            def pending_approvals(self, thread_id):
+                return []
+
+            def notifications(self):
+                return [
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "turn/event",
+                        "params": {
+                            "threadId": "research-manager-current",
+                            "turnId": "turn-controller-1",
+                            "event": {"id": "controller-plan-1", "type": "message", "role": "assistant", "content": controller_json},
+                        },
+                    }
+                ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            with patch.object(server, "_run_aris_manager_planner", return_value=(manager_payload, None)):
+                chat = client.post(
+                    "/api/research/projects/chat",
+                    json={
+                        "project_id": "current",
+                        "message": "Use the controller to plan baseline reproduction.",
+                        "use_aris_manager": True,
+                    },
+                )
+            app.state.agent_console.codex_app_server = FakeAppServer()
+            reconciled = client.post("/api/research/projects/current/manager/reconcile")
+            events = load_project_events("current", app.state.agent_console.research_state_path)
+            actions = load_project_actions("current", app.state.agent_console.research_state_path)
+
+        self.assertEqual(chat.status_code, 200)
+        self.assertEqual(reconciled.status_code, 200)
+        self.assertEqual(reconciled.json()["reconciled"], 0)
+        self.assertEqual(reconciled.json()["skipped"], 1)
+        self.assertEqual(sum(1 for event in events if event.type == "manager_reconciled"), 1)
+        self.assertEqual(sum(1 for action in actions if action.action == "schedule"), 1)
+
+    def test_research_project_manager_resume_launches_codex_thread(self):
+        from agent_console import server
+        from agent_console.research import LocalWorkspace, ResearchProject, save_local_workspace, save_research_project
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.create_app()
+            app.state.agent_console.research_state_path = Path(tmp) / "state.json"
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            workspace = save_local_workspace(
+                LocalWorkspace(id="ws-current", project_id="current", local_root=str(Path(tmp))),
+                app.state.agent_console.research_state_path,
+            )
+            save_research_project(
+                ResearchProject(
+                    id="current",
+                    title="Current",
+                    local_workspace_id=workspace.id,
+                    aris_manager_thread_id="research-manager-current",
+                ),
+                app.state.agent_console.research_state_path,
+            )
+            with patch.object(server, "_launch_local_resume", return_value=None) as launch:
+                response = TestClient(app).post("/api/research/projects/current/manager/resume")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["launched"])
+        launch.assert_called_once()
+        self.assertIn("codex resume", launch.call_args.args[0])
+        self.assertIn("research-manager-current", launch.call_args.args[0])
 
     def test_research_project_chat_modes_control_safe_probe_actions(self):
         from agent_console import server

@@ -45,6 +45,7 @@ from agent_console.research import (
     DEFAULT_ARTIFACT_PATTERNS,
     DEFAULT_EXCLUDE_PATTERNS,
     LocalWorkspace,
+    PlanPatch,
     ProjectEvent,
     ResearchAction,
     ResearchProject,
@@ -110,7 +111,9 @@ from agent_console.research import (
     slugify,
     now_iso,
     orchestration_mode_from_payload,
+    plan_patch_id,
     research_action_id,
+    validate_plan_patch,
     workspace_id,
     write_collected_artifacts,
 )
@@ -126,6 +129,7 @@ COMPLETED_STATUS = "completed"
 LOCAL_CODEX_EXEC_TIMEOUT_SECONDS = 900
 PAIRING_COOKIE_NAME = "clideck_pairing"
 PAIRING_COOKIE_MAX_AGE_SECONDS = 120
+ARIS_MANAGER_ACTIONS = {"probe_resources", "prepare_server", "schedule", "monitor", "collect_artifacts"}
 
 
 class SnapshotState:
@@ -855,6 +859,123 @@ def create_app() -> FastAPI:
             )
         return _project_memory_payload(app, project)
 
+    @app.get("/api/research/projects/{project_id}/manager")
+    def api_research_project_manager(project_id: str) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            project = load_or_create_research_project(
+                project_id,
+                "Current workspace research",
+                None,
+                _research_state_path(app),
+            )
+        project = _ensure_research_manager_thread(app, project)
+        return {
+            "project": project.to_dict(),
+            "manager": _research_manager_payload(app, project),
+        }
+
+    @app.get("/api/research/projects/{project_id}/manager/approvals")
+    def api_research_project_manager_approvals(project_id: str) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="research project not found")
+        project = _ensure_research_manager_thread(app, project)
+        approvals = _research_manager_approvals(app, _research_manager_thread_id(project))
+        return {
+            "project": project.to_dict(),
+            "approvals": approvals,
+            "manager": _research_manager_payload(app, project, approvals=approvals),
+        }
+
+    @app.get("/api/research/projects/{project_id}/manager/timeline")
+    def api_research_project_manager_timeline(project_id: str, limit: int = 50) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="research project not found")
+        project = _ensure_research_manager_thread(app, project)
+        timeline = _research_manager_timeline(app, _research_manager_thread_id(project), limit=limit)
+        return {
+            "project": project.to_dict(),
+            "timeline": timeline,
+            "manager": _research_manager_payload(app, project, timeline=timeline),
+        }
+
+    @app.post("/api/research/projects/{project_id}/manager/reconcile")
+    def api_reconcile_research_project_manager(project_id: str) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="research project not found")
+        project = _ensure_research_manager_thread(app, project)
+        run = _project_active_run_or_create_for_reconcile(app, project)
+        project = _research_project_by_id(app, project.id) or replace(project, active_run_id=run.id)
+        try:
+            result = _reconcile_research_manager(app, project, run)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        refreshed_project = _research_project_by_id(app, project.id) or project
+        payload = _research_project_action_payload(app, refreshed_project, [])
+        patch = result.get("patch")
+        payload.update(
+            {
+                "patch": patch.to_dict() if isinstance(patch, PlanPatch) else None,
+                "manager": _research_manager_payload(app, refreshed_project),
+                "reconciled": result["reconciled"],
+                "skipped": result["skipped"],
+            }
+        )
+        return payload
+
+    @app.post("/api/research/projects/{project_id}/manager/approvals/{approval_id}")
+    def api_resolve_research_project_manager_approval(
+        project_id: str,
+        approval_id: str,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="research project not found")
+        project = _ensure_research_manager_thread(app, project)
+        client = _state(app).codex_app_server
+        if client is None:
+            raise HTTPException(status_code=404, detail="no app-server approval requests are pending")
+        decision = _approval_decision(payload)
+        content = payload.get("content") if isinstance(payload.get("content"), dict) else None
+        thread_id = _research_manager_thread_id(project)
+        if not any(row.get("id") == approval_id for row in client.pending_approvals(thread_id)):
+            raise HTTPException(status_code=404, detail="approval request is not pending for this project manager")
+        try:
+            result = client.resolve_approval(approval_id, decision, content=content)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        approvals = _research_manager_approvals(app, thread_id)
+        return {
+            **result,
+            "project": project.to_dict(),
+            "approvals": approvals,
+            "manager": _research_manager_payload(app, project, approvals=approvals),
+        }
+
+    @app.post("/api/research/projects/{project_id}/manager/resume")
+    def api_resume_research_project_manager(project_id: str) -> dict:
+        project = _research_project_by_id(app, project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="research project not found")
+        project = _ensure_research_manager_thread(app, project)
+        manager = _research_manager_payload(app, project)
+        command = _payload_optional_text(manager, "resume_command")
+        if not command:
+            raise HTTPException(status_code=409, detail="research project manager has no resume command")
+        error = _launch_local_resume(command)
+        if error:
+            raise HTTPException(status_code=502, detail=error)
+        return {
+            "launched": True,
+            "project": project.to_dict(),
+            "manager": manager,
+            "command": command,
+        }
+
     @app.post("/api/research/projects/{project_id}/monitor")
     def api_monitor_research_project(project_id: str, payload: dict[str, Any] = Body(default={})) -> dict:
         project = _research_project_by_id(app, project_id)
@@ -972,16 +1093,138 @@ def create_app() -> FastAPI:
                 _research_state_path(app),
             )
             existing_shards = load_research_shards(run.id, _research_state_path(app))
-            patch = generate_plan_patch_from_event(project, run, user_event, existing_shards)
-            updated_project, updated_run, updated_shards, applied_patch = apply_plan_patch(project, run, existing_shards, patch)
-            saved_project = save_research_project(updated_project, _research_state_path(app))
-            saved_run = save_research_run(updated_run, _research_state_path(app))
-            saved_shards = save_research_shards(saved_run.id, updated_shards, _research_state_path(app))
-            saved_patch = save_plan_patch(applied_patch, _research_state_path(app))
-            assistant_text = (
-                f"Updated the project intent and applied {len(saved_patch.operations)} plan changes. "
-                "I will suggest next dispatches after resource probes; nothing was dispatched automatically."
+            auto_reconcile_manager = _payload_bool(payload, "auto_reconcile_manager", False)
+            manager_payload, manager_error = _run_aris_manager_planner(
+                app,
+                project,
+                run,
+                user_event,
+                message,
+                enabled=_payload_bool(payload, "use_aris_manager", False),
             )
+            manager_status = "fallback"
+            manager_stage = None
+            manager_thread_id = _aris_manager_thread_id(project)
+            manager_turn_id = project.aris_manager_last_turn_id
+            manager_actions: list[dict[str, Any]] = []
+            manager_summary = None
+            patch: PlanPatch | None = None
+            manager_auto_reconcile: dict[str, Any] | None = None
+            if manager_payload is not None:
+                try:
+                    manager_summary = _manager_summary_from_payload(manager_payload)
+                    manager_stage = _payload_optional_text(manager_payload, "manager_stage")
+                    manager_thread_id = _payload_optional_text(manager_payload, "_manager_thread_id") or manager_thread_id
+                    manager_turn_id = _payload_optional_text(manager_payload, "_manager_turn_id") or manager_turn_id
+                    if manager_payload.get("_pending_reconcile") is True:
+                        manager_status = "pending_reconcile"
+                        manager_error = None
+                        operations = []
+                    else:
+                        operations = manager_payload.get("plan_operations")
+                        if not isinstance(operations, list):
+                            raise ValueError("ARIS manager plan_operations must be a list")
+                        manager_status = "used"
+                    if operations:
+                        patch = _plan_patch_from_manager_payload(project, run, user_event, manager_payload)
+                    manager_actions = _chat_action_intents_from_manager_payload(manager_payload)
+                    manager_error = None
+                except ValueError as exc:
+                    manager_error = str(exc)
+                    manager_status = "fallback"
+                    patch = generate_plan_patch_from_event(project, run, user_event, existing_shards)
+            elif auto_reconcile_manager:
+                manager_status = "pending_reconcile"
+            else:
+                patch = generate_plan_patch_from_event(project, run, user_event, existing_shards)
+            if patch is None:
+                updated_project = replace(
+                    project,
+                    aris_manager_thread_id=manager_thread_id,
+                    aris_manager_last_turn_id=manager_turn_id,
+                )
+                saved_project = save_research_project(updated_project, _research_state_path(app))
+                project = saved_project
+                saved_run = save_research_run(run, _research_state_path(app))
+                saved_shards = existing_shards
+                saved_patch: PlanPatch | None = None
+            else:
+                updated_project, updated_run, updated_shards, applied_patch = apply_plan_patch(project, run, existing_shards, patch)
+                updated_project = replace(
+                    updated_project,
+                    aris_manager_thread_id=manager_thread_id,
+                    aris_manager_last_turn_id=manager_turn_id,
+                )
+                saved_project = save_research_project(updated_project, _research_state_path(app))
+                project = saved_project
+                saved_run = save_research_run(updated_run, _research_state_path(app))
+                saved_shards = save_research_shards(saved_run.id, updated_shards, _research_state_path(app))
+                saved_patch = save_plan_patch(applied_patch, _research_state_path(app))
+            research_servers = load_research_servers(_research_servers_path(app))
+            action_intents = _merge_chat_action_intents(manager_actions, infer_chat_action_intents(message))
+            saved_actions = _record_chat_actions(saved_project, saved_run.id, user_event.id, action_intents, _research_state_path(app))
+            if manager_status == "used" and manager_turn_id:
+                append_project_event(
+                    ProjectEvent(
+                        id=project_event_id(),
+                        project_id=saved_project.id,
+                        run_id=saved_run.id,
+                        type="manager_reconciled",
+                        source="codex_controller",
+                        subject_id=manager_turn_id,
+                        payload={
+                            "controller_event_id": manager_turn_id,
+                            "thread_id": manager_thread_id,
+                            "turn_id": manager_turn_id,
+                            "manager_stage": manager_stage,
+                            "assistant_summary": manager_summary,
+                            "patch_id": saved_patch.id if saved_patch is not None else None,
+                            "action_ids": [action.id for action in saved_actions],
+                            "action_count": len(saved_actions),
+                        },
+                    ),
+                    _research_state_path(app),
+                )
+            if auto_reconcile_manager and manager_status == "pending_reconcile":
+                reconcile_result = _reconcile_research_manager(app, saved_project, saved_run)
+                manager_auto_reconcile = {
+                    "reconciled": reconcile_result["reconciled"],
+                    "skipped": reconcile_result["skipped"],
+                }
+                if reconcile_result["reconciled"]:
+                    saved_project = _research_project_by_id(app, saved_project.id) or saved_project
+                    saved_run = _research_run_or_404(app, saved_run.id)
+                    saved_shards = load_research_shards(saved_run.id, _research_state_path(app))
+                    saved_patch = reconcile_result["patch"] if isinstance(reconcile_result.get("patch"), PlanPatch) else saved_patch
+                    manager_status = "reconciled"
+                    manager_summary = _payload_optional_text(reconcile_result, "assistant_summary") or manager_summary
+                    manager_stage = _payload_optional_text(reconcile_result, "manager_stage") or manager_stage
+                    manager_error = None
+                    manager_thread_id = _research_manager_thread_id(saved_project)
+                    manager_turn_id = saved_project.aris_manager_last_turn_id
+                else:
+                    manager_status = "pending_reconcile" if manager_turn_id else "fallback"
+            if manager_summary and saved_patch is not None:
+                assistant_text = (
+                    f"{manager_summary} "
+                    "I recorded these as plan/action suggestions; nothing was dispatched automatically."
+                )
+            elif manager_summary:
+                assistant_text = f"{manager_summary} Nothing was dispatched automatically."
+            elif manager_status == "pending_reconcile":
+                assistant_text = (
+                    f"Codex controller turn {manager_turn_id or 'pending'} is running or waiting for approval. "
+                    "I will reconcile its structured plan when it appears; nothing was dispatched automatically."
+                )
+            elif saved_patch is not None:
+                assistant_text = (
+                    f"Updated the project intent and applied {len(saved_patch.operations)} plan changes. "
+                    "I will suggest next dispatches after resource probes; nothing was dispatched automatically."
+                )
+            else:
+                assistant_text = (
+                    "No plan changes were recorded from this turn. Nothing was dispatched automatically."
+                )
             assistant_message = append_research_message(saved_run.id, "assistant", assistant_text, _research_runs_dir(app))
             append_project_event(
                 ProjectEvent(
@@ -993,15 +1236,23 @@ def create_app() -> FastAPI:
                     payload={
                         "message": assistant_text,
                         "message_created_at": assistant_message["created_at"],
-                        "patch_id": saved_patch.id,
+                        "patch_id": saved_patch.id if saved_patch is not None else None,
+                        "manager": {
+                            "mode": "codex_app_server"
+                            if manager_status in {"used", "reconciled", "pending_reconcile"}
+                            else "fallback_rules",
+                            "status": manager_status,
+                            "stage": manager_stage,
+                            "error": manager_error,
+                            "thread_id": manager_thread_id,
+                            "turn_id": manager_turn_id,
+                            "auto_reconcile": manager_auto_reconcile,
+                        },
                     },
                 ),
                 _research_state_path(app),
             )
-            preview = build_research_plan_preview(saved_run, load_research_servers(_research_servers_path(app)), _aris_inventory())
-            research_servers = load_research_servers(_research_servers_path(app))
-            action_intents = infer_chat_action_intents(message)
-            saved_actions = _record_chat_actions(saved_project, saved_run.id, user_event.id, action_intents, _research_state_path(app))
+            preview = build_research_plan_preview(saved_run, research_servers, _aris_inventory())
             action_results = []
             if saved_project.orchestration_mode == "auto_safe":
                 for action_row in saved_actions:
@@ -1040,7 +1291,7 @@ def create_app() -> FastAPI:
             "preview": preview,
             "intent": saved_project.intent.to_dict(),
             "events": [event.to_dict() for event in load_project_events(saved_project.id, _research_state_path(app))],
-            "patch": saved_patch.to_dict(),
+            "patch": saved_patch.to_dict() if saved_patch is not None else None,
             "shards": [shard.to_dict() for shard in saved_shards],
             "resource_snapshots": [snapshot.to_dict() for snapshot in snapshots],
             "dispatch_decisions": [decision.to_dict() for decision in decisions],
@@ -1056,6 +1307,15 @@ def create_app() -> FastAPI:
             "actions": [action.to_dict() for action in load_project_actions(saved_project.id, _research_state_path(app))],
             "pending_actions": _pending_chat_actions(saved_project, load_project_actions(saved_project.id, _research_state_path(app), include_terminal=False)),
             "action_results": action_results,
+            "manager": {
+                "mode": "codex_app_server" if manager_status in {"used", "reconciled", "pending_reconcile"} else "fallback_rules",
+                "status": manager_status,
+                "stage": manager_stage,
+                "error": manager_error,
+                "thread_id": manager_thread_id,
+                "turn_id": manager_turn_id,
+                "auto_reconcile": manager_auto_reconcile,
+            },
         }
 
     @app.post("/api/research/runs/{run_id}/plan")
@@ -1698,6 +1958,567 @@ def _codex_app_server(app: FastAPI) -> CodexAppServerClient:
     if state.codex_app_server is None:
         state.codex_app_server = CodexAppServerClient()
     return state.codex_app_server
+
+
+def _run_aris_manager_planner(
+    app: FastAPI,
+    project: ResearchProject,
+    run: ResearchRun,
+    event: ProjectEvent,
+    message: str,
+    *,
+    enabled: bool = False,
+) -> tuple[dict[str, Any] | None, str | None]:
+    env_enabled = (os.environ.get("CLIDECK_RESEARCH_ARIS_MANAGER") or "").strip().casefold() in {"1", "true", "yes", "on"}
+    if not enabled and not env_enabled:
+        return None, None
+    prompt = _build_aris_manager_prompt(app, project, run, event, message)
+    workspace = _local_workspace_for_project(app, project)
+    cwd = workspace.local_root if workspace else None
+    result, error = _send_local_codex_app_server_prompt(
+        app,
+        _aris_manager_thread_id(project),
+        prompt,
+        cwd=cwd,
+    )
+    if error:
+        return None, error
+    text = _app_server_result_text(result)
+    if not text:
+        if result is not None and (result.thread_id or result.turn_id):
+            return {
+                "_pending_reconcile": True,
+                "_manager_thread_id": result.thread_id,
+                "_manager_turn_id": result.turn_id,
+                "plan_operations": [],
+                "actions": [],
+            }, None
+        return None, "ARIS manager returned no readable response"
+    try:
+        payload = _extract_manager_json_payload(text)
+        if result is not None:
+            payload["_manager_thread_id"] = result.thread_id
+            payload["_manager_turn_id"] = result.turn_id
+        return payload, None
+    except ValueError as exc:
+        return None, str(exc)
+
+
+def _build_aris_manager_prompt(
+    app: FastAPI,
+    project: ResearchProject,
+    run: ResearchRun,
+    event: ProjectEvent,
+    message: str,
+) -> str:
+    memory = _project_memory_payload(app, project)["memory"]
+    context = {
+        "project": project.to_dict(),
+        "run": run.to_dict(),
+        "event": event.to_dict(),
+        "message": message,
+        "memory": memory,
+        "enabled_servers": [server.to_dict() for server in load_research_servers(_research_servers_path(app)) if server.enabled],
+        "aris_inventory": _aris_inventory(),
+    }
+    schema = {
+        "assistant_summary": "short user-facing response",
+        "manager_stage": "project_status | paper_understanding | baseline_reproduction | idea_discovery | experiment_planning | running | analysis",
+        "plan_operations": [
+            {"op": "update_intent", "path": "/direction", "value": "research direction"},
+            {"op": "update_intent", "path": "/constraints/-", "value": "constraint"},
+            {"op": "update_intent", "path": "/preferred_workflows/-", "value": "research-pipeline"},
+            {"op": "update_intent", "path": "/open_questions/-", "value": "open question"},
+            {
+                "op": "create_or_update_shard",
+                "shard": {
+                    "id": "stable-shard-id",
+                    "run_id": run.id,
+                    "title": "worker task title",
+                    "phase": "research_lit | idea_discovery | experiment_plan | experiment_bridge | analysis",
+                    "status": "draft",
+                    "risk": "low | medium | high",
+                    "prompt": "concrete ARIS/Codex worker instructions",
+                    "expected_artifacts": ["path/to/report.md"],
+                    "depends_on": [],
+                    "resource_request": {
+                        "kind": "literature | idea | experiment | analysis",
+                        "gpu": "none | preferred | required",
+                        "estimated_hours": 1,
+                        "preferred_tags": [],
+                        "avoid_tags": [],
+                        "min_disk_free_gb": 5,
+                    },
+                },
+            },
+        ],
+        "actions": [
+            {
+                "action": "probe_resources | prepare_server | schedule | monitor | collect_artifacts",
+                "title": "action title",
+                "reason": "why this is the next orchestration action",
+                "server_id": "optional server id",
+                "shard_id": "optional shard id",
+                "risk": "low | medium | high",
+                "requires_confirmation": True,
+            }
+        ],
+    }
+    return "\n".join(
+        [
+            "You are the ARIS Manager for a CliDeck Research Terminal project.",
+            "Manage the research process as the local controller: understand papers/repos, plan baseline reproduction, discover ideas, refine experiments, monitor workers, collect artifacts, and decide next safe orchestration intents.",
+            "Use ARIS workflow names when useful: research-lit, idea-discovery, research-refine, experiment-plan, experiment-bridge, experiment-queue, monitor-experiment, analyze-results, result-to-claim, research-review.",
+            "This is a normal multi-turn project conversation. If the user asks for status, explanation, or clarification, answer in assistant_summary and return plan_operations: [] unless a concrete project state change is needed.",
+            "Use actions only as orchestration intents for CliDeck to show or confirm. Allowed actions are probe_resources, prepare_server, schedule, monitor, and collect_artifacts.",
+            "Do not dispatch jobs, mutate files, run commands, or claim scientific success. CliDeck will validate your JSON and enforce permissions.",
+            "Return only raw JSON, or a single ```json fenced block, matching this schema:",
+            json.dumps(schema, ensure_ascii=False, indent=2),
+            "Current project context:",
+            json.dumps(context, ensure_ascii=False, indent=2),
+        ]
+    )
+
+
+def _aris_manager_thread_id(project: ResearchProject) -> str:
+    return f"research-manager-{slugify(project.id, 'project')}"
+
+
+def _ensure_research_manager_thread(app: FastAPI, project: ResearchProject) -> ResearchProject:
+    thread_id = project.aris_manager_thread_id or _aris_manager_thread_id(project)
+    if project.aris_manager_thread_id == thread_id:
+        return project
+    return save_research_project(
+        replace(project, aris_manager_thread_id=thread_id),
+        _research_state_path(app),
+    )
+
+
+def _research_manager_thread_id(project: ResearchProject) -> str:
+    return project.aris_manager_thread_id or _aris_manager_thread_id(project)
+
+
+def _research_manager_payload(
+    app: FastAPI,
+    project: ResearchProject,
+    *,
+    approvals: list[dict[str, Any]] | None = None,
+    timeline: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    thread_id = _research_manager_thread_id(project)
+    workspace = _local_workspace_for_project(app, project)
+    cwd = workspace.local_root if workspace else None
+    return {
+        "mode": "codex_app_server",
+        "thread_id": thread_id,
+        "last_turn_id": project.aris_manager_last_turn_id,
+        "cwd": cwd,
+        "resume_command": _render_local_codex_resume_command(cwd, thread_id),
+        "approvals": _research_manager_approvals(app, thread_id) if approvals is None else approvals,
+        "timeline": _research_manager_timeline(app, thread_id, limit=20) if timeline is None else timeline,
+    }
+
+
+def _research_manager_approvals(app: FastAPI, thread_id: str) -> list[dict[str, Any]]:
+    client = _state(app).codex_app_server
+    if client is None:
+        return []
+    return client.pending_approvals(thread_id)
+
+
+def _research_manager_timeline(app: FastAPI, thread_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+    client = _state(app).codex_app_server
+    if client is None or not hasattr(client, "notifications"):
+        return []
+    try:
+        notifications = client.notifications()
+    except Exception:
+        return []
+    rows = [
+        row
+        for row in (_research_manager_timeline_row(item) for item in notifications)
+        if row is not None and row.get("thread_id") == thread_id
+    ]
+    safe_limit = max(1, min(int(limit or 50), 200))
+    return rows[-safe_limit:]
+
+
+def _reconcile_research_manager(app: FastAPI, project: ResearchProject, run: ResearchRun) -> dict[str, Any]:
+    state_path = _research_state_path(app)
+    thread_id = _research_manager_thread_id(project)
+    timeline = _research_manager_timeline(app, thread_id, limit=100)
+    reconciled_ids = _reconciled_manager_item_ids(app, project)
+    skipped = 0
+    reconciled = 0
+    latest_patch: PlanPatch | None = None
+    latest_summary: str | None = None
+    latest_stage: str | None = None
+    saved_project = project
+    saved_run = run
+    for row in timeline:
+        row_kind = str(row.get("kind") or "")
+        if row_kind not in {"assistant", "system"}:
+            continue
+        row_id = str(row.get("id") or "")
+        text = row.get("text")
+        if not row_id or not isinstance(text, str) or not text.strip():
+            continue
+        try:
+            manager_payload = _extract_manager_json_payload(text)
+        except ValueError:
+            continue
+        if "plan_operations" not in manager_payload:
+            continue
+        row_turn_id = row.get("turn_id") if isinstance(row.get("turn_id"), str) else None
+        if row_id in reconciled_ids or (row_turn_id is not None and row_turn_id in reconciled_ids):
+            skipped += 1
+            continue
+        latest_summary = _manager_summary_from_payload(manager_payload)
+        latest_stage = _payload_optional_text(manager_payload, "manager_stage")
+        event = ProjectEvent(
+            id=project_event_id(),
+            project_id=saved_project.id,
+            run_id=saved_run.id,
+            type="manager_reconciled",
+            source="codex_controller",
+            subject_id=row_id,
+            payload={
+                "controller_event_id": row_id,
+                "timeline_id": row_id,
+                "turn_id": row_turn_id,
+                "manager_stage": latest_stage,
+                "assistant_summary": latest_summary,
+            },
+        )
+        action_intents = _chat_action_intents_from_manager_payload(manager_payload)
+        operations = manager_payload.get("plan_operations")
+        if not isinstance(operations, list):
+            raise ValueError("ARIS manager plan_operations must be a list")
+        if operations:
+            patch = _plan_patch_from_manager_payload(saved_project, saved_run, event, manager_payload)
+            existing_shards = load_research_shards(saved_run.id, state_path)
+            updated_project, updated_run, updated_shards, applied_patch = apply_plan_patch(
+                saved_project,
+                saved_run,
+                existing_shards,
+                patch,
+            )
+            updated_project = replace(
+                updated_project,
+                aris_manager_thread_id=thread_id,
+                aris_manager_last_turn_id=row_turn_id or saved_project.aris_manager_last_turn_id,
+            )
+            saved_project = save_research_project(updated_project, state_path)
+            saved_run = save_research_run(updated_run, state_path)
+            save_research_shards(saved_run.id, updated_shards, state_path)
+            latest_patch = save_plan_patch(applied_patch, state_path)
+        else:
+            saved_project = save_research_project(
+                replace(
+                    saved_project,
+                    aris_manager_thread_id=thread_id,
+                    aris_manager_last_turn_id=row_turn_id or saved_project.aris_manager_last_turn_id,
+                ),
+                state_path,
+            )
+        saved_actions = _record_chat_actions(saved_project, saved_run.id, event.id, action_intents, state_path)
+        append_project_event(
+            replace(
+                event,
+                payload={
+                    **event.payload,
+                    "patch_id": latest_patch.id if latest_patch is not None else None,
+                    "action_ids": [action.id for action in saved_actions],
+                    "action_count": len(saved_actions),
+                },
+            ),
+            state_path,
+        )
+        reconciled_ids.add(row_id)
+        reconciled += 1
+    return {
+        "reconciled": reconciled,
+        "skipped": skipped,
+        "patch": latest_patch,
+        "assistant_summary": latest_summary,
+        "manager_stage": latest_stage,
+    }
+
+
+def _reconciled_manager_item_ids(app: FastAPI, project: ResearchProject) -> set[str]:
+    ids: set[str] = set()
+    for event in load_project_events(project.id, _research_state_path(app)):
+        if event.type != "manager_reconciled":
+            continue
+        if event.subject_id:
+            ids.add(event.subject_id)
+        for key in ("controller_event_id", "timeline_id"):
+            value = event.payload.get(key) if isinstance(event.payload, dict) else None
+            if isinstance(value, str) and value:
+                ids.add(value)
+    return ids
+
+
+def _research_manager_timeline_row(message: Any) -> dict[str, Any] | None:
+    if not isinstance(message, dict):
+        return None
+    params = message.get("params") if isinstance(message.get("params"), dict) else {}
+    event = params.get("event") if isinstance(params.get("event"), dict) else {}
+    payload = event or params
+    thread_id = _first_text_from_dicts("threadId", "conversationId", "thread_id", "conversation_id", payload, params)
+    if not thread_id:
+        return None
+    method = str(message.get("method") or payload.get("type") or "notification")
+    kind = _research_manager_timeline_kind(method, payload)
+    text = _research_manager_timeline_text(method, payload)
+    return {
+        "id": str(message.get("id") or payload.get("id") or f"{method}:{len(json.dumps(message, sort_keys=True, default=str))}"),
+        "method": method,
+        "kind": kind,
+        "thread_id": thread_id,
+        "turn_id": _first_text_from_dicts("turnId", "turn_id", payload, params),
+        "item_id": _first_text_from_dicts("itemId", "callId", "item_id", "call_id", payload, params),
+        "title": _research_manager_timeline_title(method, payload, kind),
+        "text": text,
+        "payload": payload,
+    }
+
+
+def _research_manager_timeline_kind(method: str, payload: dict[str, Any]) -> str:
+    role = str(payload.get("role") or "").strip().casefold()
+    event_type = str(payload.get("type") or "").strip().casefold()
+    if "requestapproval" in method.casefold() or "approval" in method.casefold():
+        return "approval"
+    if role == "user":
+        return "user"
+    if role == "assistant" or event_type in {"agent_message", "assistant_message", "message"}:
+        return "assistant" if role != "user" else "user"
+    if "command" in method.casefold() or "tool" in event_type:
+        return "tool"
+    return "system"
+
+
+def _research_manager_timeline_title(method: str, payload: dict[str, Any], kind: str) -> str:
+    if kind == "user":
+        return "You"
+    if kind == "assistant":
+        return "Codex Controller"
+    if kind == "approval":
+        return "Approval requested"
+    return str(payload.get("type") or method or "Event")
+
+
+def _research_manager_timeline_text(method: str, payload: dict[str, Any]) -> str:
+    if "requestApproval" in method or "Approval" in method or "approval" in method:
+        command = payload.get("command")
+        if isinstance(command, list):
+            base = " ".join(str(part) for part in command)
+        elif isinstance(command, str):
+            base = command
+        else:
+            base = _first_text_from_dicts("reason", "message", "detail", payload) or "Approval requested"
+        reason = _first_text_from_dicts("reason", payload)
+        return f"{base} | {reason}" if reason and reason not in base else base
+    text = _first_text_from_dicts("text", "content", "message", "summary", "output", "last_agent_message", payload)
+    if text:
+        return text
+    value = payload.get("message")
+    if isinstance(value, dict):
+        nested = _first_text_from_dicts("text", "content", "summary", value)
+        if nested:
+            return nested
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True)[:4000]
+
+
+def _first_text_from_dicts(*items: Any) -> str | None:
+    keys: list[str] = []
+    dicts: list[dict[str, Any]] = []
+    for item in items:
+        if isinstance(item, str):
+            keys.append(item)
+        elif isinstance(item, dict):
+            dicts.append(item)
+    for data in dicts:
+        for key in keys:
+            value = data.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+
+
+def _render_local_codex_resume_command(cwd: str | None, thread_id: str | None) -> str | None:
+    if not cwd or not thread_id:
+        return None
+    if os.name == "nt":
+        return (
+            f"Set-Location -LiteralPath {_powershell_single_quote(cwd)}; "
+            f"codex resume {_powershell_single_quote(thread_id)}"
+        )
+    return f"cd {shlex.quote(cwd)} && codex resume {shlex.quote(thread_id)}"
+
+
+def _app_server_result_text(result: AppServerResult | None) -> str:
+    if result is None:
+        return ""
+    return _first_response_text(result.response)
+
+
+def _first_response_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = [_first_response_text(item) for item in value]
+        return "\n".join(part for part in parts if part)
+    if isinstance(value, dict):
+        for key in ("text", "output_text", "content", "message", "assistant_response", "response"):
+            text = _first_response_text(value.get(key))
+            if text:
+                return text
+    return ""
+
+
+def _extract_manager_json_payload(text: str) -> dict[str, Any]:
+    for candidate in _manager_json_candidates(text):
+        try:
+            payload = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            return payload
+    raise ValueError("ARIS manager did not return a JSON object")
+
+
+def _manager_json_candidates(text: str) -> list[str]:
+    stripped = text.strip()
+    candidates = [stripped]
+    search_from = 0
+    while True:
+        fence_start = stripped.find("```", search_from)
+        if fence_start < 0:
+            break
+        content_start = stripped.find("\n", fence_start + 3)
+        if content_start < 0:
+            break
+        fence_end = stripped.find("```", content_start + 1)
+        if fence_end < 0:
+            break
+        candidates.append(stripped[content_start + 1 : fence_end].strip())
+        search_from = fence_end + 3
+    object_start = stripped.find("{")
+    object_end = stripped.rfind("}")
+    if object_start >= 0 and object_end > object_start:
+        candidates.append(stripped[object_start : object_end + 1])
+    return candidates
+
+
+def _plan_patch_from_manager_payload(
+    project: ResearchProject,
+    run: ResearchRun,
+    event: ProjectEvent,
+    payload: dict[str, Any],
+) -> PlanPatch:
+    operations = payload.get("plan_operations")
+    if not isinstance(operations, list):
+        raise ValueError("ARIS manager plan_operations must be a list")
+    normalized: list[dict[str, Any]] = []
+    for operation in operations:
+        if not isinstance(operation, dict):
+            raise ValueError("ARIS manager plan operation must be an object")
+        row = dict(operation)
+        if row.get("op") == "create_or_update_shard":
+            shard = row.get("shard")
+            if not isinstance(shard, dict):
+                raise ValueError("ARIS manager create_or_update_shard requires shard object")
+            row["shard"] = _normalize_manager_shard_payload(shard, run.id)
+        normalized.append(row)
+    patch = PlanPatch(
+        id=plan_patch_id(),
+        project_id=project.id,
+        run_id=run.id,
+        source_event_id=event.id,
+        operations=normalized,
+    )
+    validate_plan_patch(patch)
+    return patch
+
+
+def _normalize_manager_shard_payload(shard: dict[str, Any], run_id: str) -> dict[str, Any]:
+    normalized = {**shard, "run_id": run_id}
+    resource_request = normalized.get("resource_request")
+    if isinstance(resource_request, dict):
+        request = dict(resource_request)
+        gpu = request.get("gpu")
+        if isinstance(gpu, str):
+            request["gpu"] = {
+                "optional": "preferred",
+                "single": "required",
+                "multi": "required",
+                "gpu": "required",
+            }.get(gpu.strip().casefold(), gpu)
+        normalized["resource_request"] = request
+    return normalized
+
+
+def _chat_action_intents_from_manager_payload(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = payload.get("actions")
+    if rows is None:
+        return []
+    if not isinstance(rows, list):
+        raise ValueError("ARIS manager actions must be a list")
+    intents: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("ARIS manager action must be an object")
+        action = str(row.get("action") or "").strip()
+        if action not in ARIS_MANAGER_ACTIONS:
+            raise ValueError(f"unsupported ARIS manager action: {action}")
+        risk = str(row.get("risk") or "low").strip()
+        if risk not in {"low", "medium", "high"}:
+            raise ValueError(f"unsupported ARIS manager action risk: {risk}")
+        safe_auto = action in {"probe_resources", "monitor"} and bool(row.get("safe_auto", True))
+        intent: dict[str, Any] = {
+            "action": action,
+            "title": str(row.get("title") or action.replace("_", " ").title()),
+            "reason": str(row.get("reason") or "ARIS Manager suggested this orchestration action"),
+            "safe_auto": safe_auto,
+            "requires_confirmation": True,
+            "risk": risk,
+        }
+        if isinstance(row.get("server_id"), str):
+            intent["server_id"] = row["server_id"]
+        if isinstance(row.get("shard_id"), str):
+            intent["shard_id"] = row["shard_id"]
+        for key, value in row.items():
+            if key not in intent and key not in {"requires_confirmation", "safe_auto"}:
+                intent[key] = value
+        intents.append(intent)
+    return intents
+
+
+def _manager_summary_from_payload(payload: dict[str, Any]) -> str | None:
+    value = payload.get("assistant_summary")
+    if not isinstance(value, str):
+        return None
+    summary = value.strip()
+    return summary[:4000] if summary else None
+
+
+def _merge_chat_action_intents(*groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[str, str | None, str | None]] = set()
+    for group in groups:
+        for intent in group:
+            if not isinstance(intent, dict):
+                continue
+            key = (
+                str(intent.get("action") or ""),
+                intent.get("server_id") if isinstance(intent.get("server_id"), str) else None,
+                intent.get("shard_id") if isinstance(intent.get("shard_id"), str) else None,
+            )
+            if key[0] and key not in seen:
+                seen.add(key)
+                merged.append(intent)
+    return merged
 
 
 def _send_local_codex_prompt(
@@ -2754,6 +3575,24 @@ def _project_active_run_or_create(app: FastAPI, project: ResearchProject, payloa
             title=title,
             objective=objective,
             permission_profile=_payload_optional_text(payload, "permission_profile") or "ask_before_dispatch",
+        ),
+        _research_state_path(app),
+    )
+    save_research_project(replace(project, active_run_id=run.id), _research_state_path(app))
+    return run
+
+
+def _project_active_run_or_create_for_reconcile(app: FastAPI, project: ResearchProject) -> ResearchRun:
+    if project.active_run_id:
+        existing = next((run for run in load_research_runs(_research_state_path(app)) if run.id == project.active_run_id), None)
+        if existing is not None:
+            return existing
+    run = save_research_run(
+        ResearchRun(
+            id=project.active_run_id or f"rt-{slugify(project.id, 'project')}",
+            title=project.title or "Current workspace research",
+            objective=project.intent.direction or project.title or "Current workspace research",
+            permission_profile="ask_before_dispatch",
         ),
         _research_state_path(app),
     )

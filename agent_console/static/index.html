@@ -1544,11 +1544,27 @@
           <option value="suggest_next" selected>ask_before_action</option>
           <option value="auto_safe">auto_safe</option>
         </select>
+        <div class="button-row">
+          <label class="notify-toggle"><input id="research-aris-manager-enabled" type="checkbox" checked> Use ARIS Manager</label>
+          <div id="research-aris-manager-status" class="muted"></div>
+        </div>
         <textarea class="field" id="research-project-message" placeholder="Describe where to push this research project next"></textarea>
         <div class="button-row">
           <button class="button" type="button" data-research-project-send>Send</button>
           <button class="button compact" type="button" data-research-operations-toggle>Operations</button>
         </div>
+      </section>
+      <section class="research-pane" id="research-manager-panel">
+        <div class="panel-head compact-head">
+          <h3>Codex Controller</h3>
+          <div class="button-row">
+            <button class="button compact" type="button" data-research-manager-refresh>Refresh</button>
+            <button class="button compact" type="button" data-research-manager-reconcile>Reconcile</button>
+            <button class="button compact" type="button" data-research-manager-open>Open Codex</button>
+          </div>
+        </div>
+        <div id="research-manager-summary"></div>
+        <div id="research-manager-timeline" class="chat-transcript"></div>
       </section>
       <section class="research-pane" id="research-intent-panel">
         <h3>Project Intent</h3>
@@ -1812,6 +1828,11 @@
       researchOperationsOpen: false,
       researchProject: null,
       researchOrchestrationMode: "suggest_next",
+      researchArisManagerEnabled: true,
+      researchArisManager: null,
+      researchManagerApprovals: [],
+      researchManagerTimeline: [],
+      researchManagerResolving: "",
       researchIntent: null,
       researchEvents: [],
       researchPatch: null,
@@ -1894,6 +1915,10 @@
       researchProjectMessage: document.getElementById("research-project-message"),
       researchProjectHeader: document.getElementById("research-project-header"),
       researchOrchestrationMode: document.getElementById("research-orchestration-mode"),
+      researchArisManagerEnabled: document.getElementById("research-aris-manager-enabled"),
+      researchArisManagerStatus: document.getElementById("research-aris-manager-status"),
+      researchManagerSummary: document.getElementById("research-manager-summary"),
+      researchManagerTimeline: document.getElementById("research-manager-timeline"),
       researchIntentSummary: document.getElementById("research-intent-summary"),
       researchPlanChanges: document.getElementById("research-plan-changes"),
       researchEventTimeline: document.getElementById("research-event-timeline"),
@@ -3383,6 +3408,8 @@
       if (!els.researchTerminal) return;
       els.researchTerminal.hidden = !state.researchMode || Boolean(state.routeSessionKey);
       renderResearchProjectHeader();
+      renderResearchArisManagerStatus();
+      renderResearchManager();
       renderResearchServers();
       renderResearchWorkspace();
       renderResearchDatasets();
@@ -3400,6 +3427,73 @@
       const operations = document.getElementById("research-operations");
       if (operations) operations.hidden = !state.researchOperationsOpen;
       if (els.researchStatus) els.researchStatus.textContent = state.researchStatus || "";
+    }
+
+    function renderResearchArisManagerStatus() {
+      if (els.researchArisManagerEnabled && document.activeElement !== els.researchArisManagerEnabled) {
+        els.researchArisManagerEnabled.checked = Boolean(state.researchArisManagerEnabled);
+      }
+      if (!els.researchArisManagerStatus) return;
+      const manager = state.researchArisManager || {};
+      const status = manager.status || (state.researchArisManagerEnabled ? "ready" : "off");
+      const stage = manager.stage ? ` | ${manager.stage}` : "";
+      const thread = manager.thread_id ? ` | ${manager.thread_id}` : "";
+      const error = manager.error ? ` | ${manager.error}` : "";
+      els.researchArisManagerStatus.textContent = `ARIS Manager: ${status}${stage}${thread}${error}`;
+    }
+
+    function renderResearchManager() {
+      if (!els.researchManagerSummary) return;
+      const manager = state.researchArisManager || {};
+      const approvals = Array.isArray(manager.approvals) ? manager.approvals : state.researchManagerApprovals || [];
+      const approvalRows = approvals.length
+        ? approvals.map((approval) => {
+            const resolving = state.researchManagerResolving === approval.id;
+            return `
+              <div class="approval-panel">
+                <div class="approval-title">${escapeHtml(approval.title || "Approval requested")}</div>
+                <div class="approval-detail">${escapeHtml(approval.detail || approval.kind || approval.id)}</div>
+                ${approval.reason ? `<div class="approval-reason">${escapeHtml(approval.reason)}</div>` : ""}
+                ${approval.cwd ? `<div class="approval-reason">${escapeHtml(approval.cwd)}</div>` : ""}
+                <div class="approval-actions">
+                  <button class="button compact" type="button" data-research-manager-approval="${escapeHtml(approval.id)}" data-decision="accept" ${resolving ? "disabled" : ""}>Allow</button>
+                  <button class="button compact" type="button" data-research-manager-approval="${escapeHtml(approval.id)}" data-decision="acceptForSession" ${resolving ? "disabled" : ""}>Allow Session</button>
+                  <button class="button compact" type="button" data-research-manager-approval="${escapeHtml(approval.id)}" data-decision="decline" ${resolving ? "disabled" : ""}>Deny</button>
+                  <button class="button compact" type="button" data-research-manager-approval="${escapeHtml(approval.id)}" data-decision="cancel" ${resolving ? "disabled" : ""}>Abort</button>
+                </div>
+              </div>
+            `;
+          }).join("")
+        : `<div class="muted">No pending Codex approvals.</div>`;
+      els.researchManagerSummary.innerHTML = `
+        <div class="research-card">
+          <strong>${escapeHtml(manager.thread_id || "research-manager-current")}</strong>
+          <div class="muted">last turn: ${escapeHtml(manager.last_turn_id || manager.turn_id || "none")}</div>
+          <div class="muted">cwd: ${escapeHtml(manager.cwd || "No local workspace bound")}</div>
+        </div>
+        ${approvalRows}
+      `;
+      renderResearchManagerTimeline();
+    }
+
+    function renderResearchManagerTimeline() {
+      if (!els.researchManagerTimeline) return;
+      const manager = state.researchArisManager || {};
+      const rows = Array.isArray(manager.timeline) ? manager.timeline : state.researchManagerTimeline || [];
+      if (!rows.length) {
+        els.researchManagerTimeline.innerHTML = `<div class="muted">No Codex controller events yet.</div>`;
+        return;
+      }
+      els.researchManagerTimeline.innerHTML = rows.map((row) => {
+        const kind = row.kind === "user" || row.kind === "assistant" || row.kind === "tool" ? row.kind : "system";
+        const title = row.title || (kind === "assistant" ? "Codex Controller" : kind === "user" ? "You" : "Controller Event");
+        const turn = row.turn_id ? `turn ${row.turn_id}` : row.method || "";
+        const text = row.text || JSON.stringify(row.payload || row);
+        return `
+          ${renderChatMessage(kind, title, text, { expanded: kind !== "user" && kind !== "assistant" })}
+          ${turn ? `<div class="muted">${escapeHtml(turn)}</div>` : ""}
+        `;
+      }).join("");
     }
 
     function renderResearchWorkspace() {
@@ -3775,6 +3869,8 @@
             message,
             permission_profile: document.getElementById("research-run-permission").value,
             orchestration_mode: els.researchOrchestrationMode.value,
+            use_aris_manager: Boolean(els.researchArisManagerEnabled && els.researchArisManagerEnabled.checked),
+            auto_reconcile_manager: Boolean(els.researchArisManagerEnabled && els.researchArisManagerEnabled.checked),
           }),
         });
         const data = await parseResearchJsonResponse(response);
@@ -3803,6 +3899,9 @@
         state.researchDatasetPlans = data.dataset_plans || state.researchDatasetPlans || [];
         state.researchReadiness = data.readiness || state.researchReadiness || [];
         state.researchMemory = data.memory || state.researchMemory || null;
+        state.researchArisManager = data.manager || null;
+        state.researchManagerApprovals = data.manager && Array.isArray(data.manager.approvals) ? data.manager.approvals : state.researchManagerApprovals;
+        state.researchManagerTimeline = data.manager && Array.isArray(data.manager.timeline) ? data.manager.timeline : state.researchManagerTimeline;
         state.researchProjectMessage = "";
         state.researchStatus = "Project plan updated.";
       } catch (error) {
@@ -3823,6 +3922,104 @@
         state.researchStatus = error.message;
       }
       renderResearchTerminal();
+    }
+
+    async function loadResearchManager() {
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/manager`), {
+          headers: { "Accept": "application/json" },
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchProject = data.project || state.researchProject;
+        state.researchArisManager = data.manager || state.researchArisManager || null;
+        state.researchManagerApprovals = data.manager && Array.isArray(data.manager.approvals) ? data.manager.approvals : [];
+        state.researchManagerTimeline = data.manager && Array.isArray(data.manager.timeline) ? data.manager.timeline : [];
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function loadResearchManagerTimeline() {
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/manager/timeline`), {
+          headers: { "Accept": "application/json" },
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchProject = data.project || state.researchProject;
+        state.researchArisManager = data.manager || state.researchArisManager || null;
+        state.researchManagerTimeline = data.timeline || (data.manager && data.manager.timeline) || [];
+        state.researchManagerApprovals = data.manager && Array.isArray(data.manager.approvals) ? data.manager.approvals : state.researchManagerApprovals;
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function openResearchManager() {
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/manager/resume`), {
+          method: "POST",
+          headers: { "Accept": "application/json" },
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchProject = data.project || state.researchProject;
+        state.researchArisManager = data.manager || state.researchArisManager || null;
+        state.researchManagerApprovals = data.manager && Array.isArray(data.manager.approvals) ? data.manager.approvals : state.researchManagerApprovals;
+        state.researchManagerTimeline = data.manager && Array.isArray(data.manager.timeline) ? data.manager.timeline : state.researchManagerTimeline;
+        state.researchStatus = "Opened Codex controller.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function reconcileResearchManager() {
+      state.researchStatus = "Reconciling Codex controller output.";
+      renderResearchTerminal();
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/manager/reconcile`), {
+          method: "POST",
+          headers: { "Accept": "application/json" },
+        });
+        const data = await parseResearchJsonResponse(response);
+        applyResearchProjectPayload(data);
+        const reconciled = Number(data.reconciled || 0);
+        const skipped = Number(data.skipped || 0);
+        state.researchStatus = reconciled
+          ? `Reconciled ${reconciled} controller update${reconciled === 1 ? "" : "s"}.`
+          : skipped
+            ? "No new controller updates to reconcile."
+            : "No structured controller plan found yet.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      }
+      renderResearchTerminal();
+    }
+
+    async function resolveResearchManagerApproval(approvalId, decision) {
+      if (!approvalId || !decision) return;
+      state.researchManagerResolving = approvalId;
+      state.researchStatus = "Sending Codex controller approval decision.";
+      renderResearchTerminal();
+      try {
+        const response = await fetch(apiUrl(false, `/api/research/projects/${encodeURIComponent(state.researchProjectId || "current")}/manager/approvals/${encodeURIComponent(approvalId)}`), {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify({ decision }),
+        });
+        const data = await parseResearchJsonResponse(response);
+        state.researchProject = data.project || state.researchProject;
+        state.researchArisManager = data.manager || state.researchArisManager || null;
+        state.researchManagerApprovals = data.approvals || (data.manager && data.manager.approvals) || [];
+        state.researchManagerTimeline = data.manager && Array.isArray(data.manager.timeline) ? data.manager.timeline : state.researchManagerTimeline;
+        state.researchStatus = "Codex controller approval decision sent.";
+      } catch (error) {
+        state.researchStatus = error.message;
+      } finally {
+        state.researchManagerResolving = "";
+        renderResearchTerminal();
+      }
     }
 
     async function loadResearchWorkspace() {
@@ -4093,6 +4290,9 @@
         state.researchDatasetPlans = data.dataset_plans || state.researchDatasetPlans || [];
         state.researchReadiness = data.readiness || state.researchReadiness || [];
         state.researchMemory = data.memory || state.researchMemory || null;
+        state.researchArisManager = data.manager || state.researchArisManager || null;
+        state.researchManagerApprovals = data.manager && Array.isArray(data.manager.approvals) ? data.manager.approvals : state.researchManagerApprovals;
+        state.researchManagerTimeline = data.manager && Array.isArray(data.manager.timeline) ? data.manager.timeline : state.researchManagerTimeline;
     }
 
     async function confirmResearchAction(action, actionId) {
@@ -4817,6 +5017,7 @@
         await loadResearchDatasets();
         await loadResearchReadiness();
         await loadResearchMemory();
+        await loadResearchManager();
         render();
       });
     }
@@ -4830,6 +5031,27 @@
         }
         if (event.target.closest("[data-research-project-send]")) {
           sendResearchProjectMessage();
+          return;
+        }
+        if (event.target.closest("[data-research-manager-refresh]")) {
+          loadResearchManager();
+          loadResearchManagerTimeline();
+          return;
+        }
+        if (event.target.closest("[data-research-manager-reconcile]")) {
+          reconcileResearchManager();
+          return;
+        }
+        if (event.target.closest("[data-research-manager-open]")) {
+          openResearchManager();
+          return;
+        }
+        const managerApproval = event.target.closest("[data-research-manager-approval]");
+        if (managerApproval) {
+          resolveResearchManagerApproval(
+            managerApproval.getAttribute("data-research-manager-approval"),
+            managerApproval.getAttribute("data-decision"),
+          );
           return;
         }
         const confirmAction = event.target.closest("[data-research-confirm-action]");
@@ -4927,6 +5149,11 @@
         const orchestrationMode = event.target.closest("#research-orchestration-mode");
         if (orchestrationMode) {
           state.researchOrchestrationMode = orchestrationMode.value;
+        }
+        const arisManager = event.target.closest("#research-aris-manager-enabled");
+        if (arisManager) {
+          state.researchArisManagerEnabled = arisManager.checked;
+          state.researchArisManager = null;
         }
       });
     }

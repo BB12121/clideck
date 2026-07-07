@@ -58,6 +58,7 @@ EVENT_TYPES = {
     "review_verdict",
     "summary_created",
     "monitor_snapshot",
+    "manager_reconciled",
 }
 PLAN_PATCH_STATUSES = {"proposed", "applied", "rejected"}
 ACTIVE_SHARD_STATUSES = {"dispatching", "running", "waiting", "collecting"}
@@ -152,6 +153,8 @@ class ResearchProject:
     active_run_id: str | None = None
     intent: ResearchIntent = field(default_factory=ResearchIntent)
     orchestration_mode: str = "suggest_next"
+    aris_manager_thread_id: str | None = None
+    aris_manager_last_turn_id: str | None = None
     local_workspace_id: str | None = None
     active_code_snapshot_id: str | None = None
     dataset_plan_ids: list[str] = field(default_factory=list)
@@ -167,6 +170,8 @@ class ResearchProject:
             active_run_id=_optional_text(row.get("active_run_id")),
             intent=ResearchIntent.from_dict(row.get("intent") if isinstance(row.get("intent"), dict) else None),
             orchestration_mode=_choice(_text(row.get("orchestration_mode"), "suggest_next"), ORCHESTRATION_MODES, "orchestration_mode"),
+            aris_manager_thread_id=_optional_text(row.get("aris_manager_thread_id")),
+            aris_manager_last_turn_id=_optional_text(row.get("aris_manager_last_turn_id")),
             local_workspace_id=_optional_text(row.get("local_workspace_id")),
             active_code_snapshot_id=_optional_text(row.get("active_code_snapshot_id")),
             dataset_plan_ids=_text_list(row.get("dataset_plan_ids")),
