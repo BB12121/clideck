@@ -60,6 +60,7 @@ from agent_console.research import (
     code_snapshot_patch_relative_dir,
     apply_plan_patch,
     build_aris_workflow_state,
+    build_research_loop_engine,
     build_research_plan_preview,
     build_research_project_memory,
     build_research_loop_status,
@@ -1174,7 +1175,10 @@ def create_app() -> FastAPI:
                 saved_shards = save_research_shards(saved_run.id, updated_shards, _research_state_path(app))
                 saved_patch = save_plan_patch(applied_patch, _research_state_path(app))
             research_servers = load_research_servers(_research_servers_path(app))
-            action_intents = _merge_chat_action_intents(manager_actions, infer_chat_action_intents(message))
+            pre_action_memory = _project_memory_payload(app, saved_project)["memory"]
+            loop_engine = pre_action_memory.get("loop_engine") if isinstance(pre_action_memory.get("loop_engine"), dict) else {}
+            loop_engine_actions = loop_engine.get("standard_actions") if isinstance(loop_engine.get("standard_actions"), list) else []
+            action_intents = _merge_chat_action_intents(manager_actions, infer_chat_action_intents(message), loop_engine_actions)
             saved_actions = _record_chat_actions(saved_project, saved_run.id, user_event.id, action_intents, _research_state_path(app))
             if manager_status == "used" and manager_turn_id:
                 append_project_event(
@@ -1290,6 +1294,9 @@ def create_app() -> FastAPI:
         readiness = load_server_readiness(saved_project.id, _research_state_path(app))
         memory_payload = _project_memory_payload(app, saved_project)
         project_memory = memory_payload["memory"]
+        if loop_engine_actions:
+            current_loop_engine = project_memory.get("loop_engine") if isinstance(project_memory.get("loop_engine"), dict) else {}
+            project_memory["loop_engine"] = {**current_loop_engine, "standard_actions": loop_engine_actions}
         next_actions = build_research_next_actions(
             project=saved_project,
             run=saved_run,
@@ -2608,7 +2615,34 @@ def _merge_chat_action_intents(*groups: list[dict[str, Any]]) -> list[dict[str, 
             if key[0] and key not in seen:
                 seen.add(key)
                 merged.append(intent)
-    return merged
+    generic_by_action = {
+        str(intent.get("action") or ""): intent
+        for intent in merged
+        if isinstance(intent, dict)
+        and str(intent.get("action") or "")
+        and not isinstance(intent.get("server_id"), str)
+        and not isinstance(intent.get("shard_id"), str)
+    }
+    specific_actions = {
+        str(intent.get("action") or "")
+        for intent in merged
+        if isinstance(intent, dict)
+        and str(intent.get("action") or "")
+        and (isinstance(intent.get("server_id"), str) or isinstance(intent.get("shard_id"), str))
+    }
+    result: list[dict[str, Any]] = []
+    for intent in merged:
+        action = str(intent.get("action") or "")
+        is_specific = isinstance(intent.get("server_id"), str) or isinstance(intent.get("shard_id"), str)
+        if action in specific_actions and not is_specific:
+            continue
+        if action in generic_by_action and is_specific:
+            merged_intent = dict(generic_by_action[action])
+            merged_intent.update(intent)
+            result.append(merged_intent)
+            continue
+        result.append(intent)
+    return result
 
 
 def _send_local_codex_prompt(
@@ -3243,6 +3277,8 @@ def _analyze_collected_shard(
         if artifact.get("snippet")
     ]
     summary = _analysis_summary_text(shard, artifact_paths, snippets)
+    result_to_claim = _result_to_claim_from_analysis(shard, artifact_paths, snippets)
+    iteration_policy = _iteration_policy_from_result_to_claim(result_to_claim)
     next_recommendation = (
         "Review this operational analysis in the project chat, then decide whether to run ablations, "
         "repair failures, or invoke ARIS result-to-claim before making scientific claims."
@@ -3251,6 +3287,8 @@ def _analyze_collected_shard(
         "summary": summary,
         "artifact_paths": artifact_paths,
         "artifacts": artifacts,
+        "result_to_claim": result_to_claim,
+        "iteration_policy": iteration_policy,
         "next_recommendation": next_recommendation,
     }
     event = append_project_event(
@@ -3270,6 +3308,8 @@ def _analyze_collected_shard(
         "shard_id": shard.id,
         "summary": summary,
         "artifact_paths": artifact_paths,
+        "result_to_claim": result_to_claim,
+        "iteration_policy": iteration_policy,
         "next_recommendation": next_recommendation,
     }
 
@@ -3323,6 +3363,90 @@ def _analysis_summary_text(shard: ResearchShard, artifact_paths: list[str], snip
     if snippets:
         text += " Key snippets: " + " | ".join(snippets)[:1200]
     return text
+
+
+def _result_to_claim_from_analysis(shard: ResearchShard, artifact_paths: list[str], snippets: list[str]) -> dict[str, Any]:
+    combined = "\n".join(snippets).lower()
+    if not artifact_paths:
+        return {
+            "verdict": "failed_setup",
+            "claim_supported": "no",
+            "failure_mode": "artifact_missing",
+            "confidence": "medium",
+            "supported_claims": [],
+            "missing_evidence": ["readable artifact manifest", "experiment metrics", "execution log"],
+            "source": "heuristic_analyzer",
+        }
+    failure_markers = ["oom", "out of memory", "traceback", "runtimeerror", "nan", "crash", "exception", "failed"]
+    negative_markers = ["no improvement", "worse", "regression", "below baseline", "not improve", "negative"]
+    positive_markers = ["improvement", "better", "beats baseline", "outperform", "higher accuracy", "lower loss", "passed"]
+    if any(marker in combined for marker in failure_markers):
+        return {
+            "verdict": "failed_setup",
+            "claim_supported": "no",
+            "failure_mode": "runtime_or_metric_failure",
+            "confidence": "medium",
+            "supported_claims": [],
+            "missing_evidence": ["clean rerun", "failure diagnosis", "sanity check"],
+            "source": "heuristic_analyzer",
+        }
+    if any(marker in combined for marker in negative_markers):
+        return {
+            "verdict": "negative",
+            "claim_supported": "no",
+            "failure_mode": "method_signal",
+            "confidence": "medium",
+            "supported_claims": [],
+            "missing_evidence": ["sanity check", "bounded repair sweep", "baseline comparison table"],
+            "source": "heuristic_analyzer",
+        }
+    if any(marker in combined for marker in positive_markers):
+        return {
+            "verdict": "weak_positive",
+            "claim_supported": "partial",
+            "failure_mode": "",
+            "confidence": "low",
+            "supported_claims": [f"{shard.id} may contain a promising signal"],
+            "missing_evidence": ["replication", "ablation", "result-to-claim review"],
+            "source": "heuristic_analyzer",
+        }
+    return {
+        "verdict": "inconclusive",
+        "claim_supported": "partial",
+        "failure_mode": "insufficient_signal",
+        "confidence": "low",
+        "supported_claims": [],
+        "missing_evidence": ["structured metrics", "baseline comparison", "result-to-claim review"],
+        "source": "heuristic_analyzer",
+    }
+
+
+def _iteration_policy_from_result_to_claim(result_to_claim: dict[str, Any]) -> dict[str, Any]:
+    verdict = str(result_to_claim.get("verdict") or "").strip()
+    claim_supported = str(result_to_claim.get("claim_supported") or "").strip()
+    if verdict == "failed_setup":
+        return {
+            "next_step": "repair_or_collect",
+            "rationale": "the current evidence is blocked by missing or failed execution artifacts",
+            "recommended_shards": ["sanity_check", "repair_setup"],
+        }
+    if verdict == "negative" or claim_supported == "no":
+        return {
+            "next_step": "repair_or_sweep",
+            "rationale": "negative evidence should trigger a bounded sanity check and repair sweep before pivoting",
+            "recommended_shards": ["sanity_check", "repair_sweep"],
+        }
+    if verdict == "weak_positive":
+        return {
+            "next_step": "ablate_or_replicate",
+            "rationale": "a weak positive signal needs replication and ablation before any stronger claim",
+            "recommended_shards": ["claim_review", "ablation"],
+        }
+    return {
+        "next_step": "clarify_evidence",
+        "rationale": "the evidence is not structured enough to decide a scientific claim",
+        "recommended_shards": ["claim_review", "small_probe"],
+    }
 
 
 def _confirm_plan_followups_action(
@@ -3430,7 +3554,10 @@ def _followup_plan_patch_from_analysis(
     shards: list[ResearchShard],
 ) -> PlanPatch:
     source_shard_id = event.subject_id or "analysis"
-    summary = str(event.payload.get("summary") or "").strip() if isinstance(event.payload, dict) else ""
+    payload = event.payload if isinstance(event.payload, dict) else {}
+    summary = str(payload.get("summary") or "").strip()
+    result_to_claim = payload.get("result_to_claim") if isinstance(payload.get("result_to_claim"), dict) else {}
+    iteration_policy = payload.get("iteration_policy") if isinstance(payload.get("iteration_policy"), dict) else {}
     base_id = slugify(source_shard_id, "analysis")
     existing_ids = {shard.id for shard in shards}
     operations: list[dict[str, Any]] = [
@@ -3440,7 +3567,7 @@ def _followup_plan_patch_from_analysis(
             "value": f"Plan follow-up experiments from {source_shard_id}: {summary[:180] or 'analysis is ready.'}",
         }
     ]
-    for shard in _followup_shard_specs(run, source_shard_id, base_id, summary):
+    for shard in _followup_shard_specs(run, source_shard_id, base_id, summary, result_to_claim, iteration_policy):
         if shard["id"] not in existing_ids:
             operations.append({"op": "create_or_update_shard", "shard": shard})
     patch = PlanPatch(
@@ -3453,8 +3580,58 @@ def _followup_plan_patch_from_analysis(
     return patch
 
 
-def _followup_shard_specs(run: ResearchRun, source_shard_id: str, base_id: str, summary: str) -> list[dict[str, Any]]:
+def _followup_shard_specs(
+    run: ResearchRun,
+    source_shard_id: str,
+    base_id: str,
+    summary: str,
+    result_to_claim: dict[str, Any] | None = None,
+    iteration_policy: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     objective = run.objective or "research follow-up"
+    result_to_claim = result_to_claim if isinstance(result_to_claim, dict) else {}
+    iteration_policy = iteration_policy if isinstance(iteration_policy, dict) else {}
+    verdict = str(result_to_claim.get("verdict") or "").strip()
+    next_step = str(iteration_policy.get("next_step") or "").strip()
+    if next_step in {"repair_or_sweep", "repair_or_collect"} or verdict in {"negative", "failed_setup"}:
+        sanity_assignment = (
+            "Use ARIS analyze-results and result-to-claim to perform a focused sanity and failure-mode check before any new claim. "
+            f"Source shard: {source_shard_id}. Objective: {objective}. Analysis summary: {summary or 'No summary text was recorded.'} "
+            f"Current result-to-claim verdict: {verdict or 'unknown'}; policy: {next_step or 'repair_or_sweep'}. "
+            "Check whether the baseline, data path, metric direction, seed, and environment are valid. "
+            "Write a concise diagnosis and list exactly what must be repaired or swept next."
+        )
+        repair_assignment = (
+            "Use ARIS experiment-plan to run a bounded repair sweep driven by the latest result-to-claim decision. "
+            f"Source shard: {source_shard_id}. Objective: {objective}. Analysis summary: {summary or 'No summary text was recorded.'} "
+            f"Current result-to-claim verdict: {verdict or 'unknown'}; policy: {next_step or 'repair_or_sweep'}. "
+            "Try the smallest set of fixes or parameter sweeps that could distinguish implementation failure from a real negative signal. "
+            "Keep compute bounded, log metrics against the baseline, and stop with a clear pivot/continue recommendation."
+        )
+        return [
+            _server_shard_spec(
+                run,
+                f"followup-{base_id}-sanity",
+                "Sanity and failure-mode check",
+                "analysis",
+                "low",
+                sanity_assignment,
+                ["analysis/SANITY_CHECK.md", "analysis/RESULT_TO_CLAIM.md", "refine-logs/EXPERIMENT_RESULTS.md"],
+                ResourceRequest(kind="analysis", gpu="none", estimated_hours=0.5, min_disk_free_gb=5),
+                depends_on=[source_shard_id],
+            ),
+            _server_shard_spec(
+                run,
+                f"followup-{base_id}-repair-sweep",
+                "Repair sweep for negative result",
+                "experiment_plan",
+                "medium",
+                repair_assignment,
+                ["refine-logs/EXPERIMENT_PLAN.md", "refine-logs/EXPERIMENT_TRACKER.md", "refine-logs/EXPERIMENT_RESULTS.md"],
+                ResourceRequest(kind="experiment", gpu="preferred", estimated_hours=2, preferred_tags=["4090", "cheap"], min_disk_free_gb=20),
+                depends_on=[source_shard_id],
+            ),
+        ]
     analysis_assignment = (
         "Use ARIS analyze-results and result-to-claim to turn the collected artifacts into a cautious evidence table. "
         f"Source shard: {source_shard_id}. Analysis summary: {summary or 'No summary text was recorded.'} "
@@ -3796,6 +3973,15 @@ def _project_memory_payload(app: FastAPI, project: ResearchProject) -> dict[str,
         events=events,
         analysis_memory=memory.get("analysis_memory") if isinstance(memory.get("analysis_memory"), list) else [],
         loop_status=memory["loop_status"],
+    )
+    memory["loop_engine"] = build_research_loop_engine(
+        project=project,
+        run=run,
+        shards=shards,
+        aris_workflow=memory["aris_workflow"],
+        loop_status=memory["loop_status"],
+        analysis_memory=memory.get("analysis_memory") if isinstance(memory.get("analysis_memory"), list) else [],
+        pending_actions=load_project_actions(project.id, _research_state_path(app), include_terminal=False),
     )
     return {"project": project.to_dict(), "memory": memory}
 

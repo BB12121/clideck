@@ -1546,6 +1546,8 @@ def build_research_project_memory(
                 "shard_id": event.subject_id,
                 "summary": _text(payload.get("summary"), ""),
                 "artifact_paths": _text_list(artifact_paths),
+                "result_to_claim": payload.get("result_to_claim") if isinstance(payload.get("result_to_claim"), dict) else {},
+                "iteration_policy": payload.get("iteration_policy") if isinstance(payload.get("iteration_policy"), dict) else {},
                 "next_recommendation": _text(payload.get("next_recommendation"), ""),
                 "created_at": event.created_at,
             }
@@ -1799,6 +1801,204 @@ def build_aris_workflow_state(
             "analysis_reports": len(analysis_memory or []),
         },
     }
+
+
+def build_research_loop_engine(
+    *,
+    project: ResearchProject,
+    run: ResearchRun | None,
+    shards: list[ResearchShard],
+    aris_workflow: dict[str, Any] | None,
+    loop_status: dict[str, Any] | None,
+    analysis_memory: list[dict[str, Any]] | None,
+    pending_actions: list[ResearchAction] | None,
+) -> dict[str, Any]:
+    workflow = aris_workflow if isinstance(aris_workflow, dict) else {}
+    gate = _text(workflow.get("gate"), "")
+    phase = _text(workflow.get("phase"), "")
+    workflow_name = _text(workflow.get("workflow"), "")
+    latest_analysis = _latest_analysis_memory_row(analysis_memory or [])
+    result_to_claim = latest_analysis.get("result_to_claim") if isinstance(latest_analysis.get("result_to_claim"), dict) else {}
+    iteration_policy = latest_analysis.get("iteration_policy") if isinstance(latest_analysis.get("iteration_policy"), dict) else {}
+    pending_by_key = {
+        _action_dedupe_key(action.action, action.server_id, action.shard_id): action
+        for action in pending_actions or []
+        if action.status == "pending"
+    }
+    blocked_by_pending: list[dict[str, Any]] = []
+    standard_actions: list[dict[str, Any]] = []
+
+    def add_intent(
+        action: str,
+        title: str,
+        reason: str,
+        *,
+        server_id: str | None = None,
+        shard_id: str | None = None,
+        risk: str = "low",
+        safe_auto: bool = False,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        key = _action_dedupe_key(action, server_id, shard_id)
+        pending = pending_by_key.get(key)
+        if pending is not None:
+            blocked_by_pending.append(
+                {
+                    "action": pending.action,
+                    "action_id": pending.id,
+                    "title": pending.title,
+                    "server_id": pending.server_id,
+                    "shard_id": pending.shard_id,
+                    "status": pending.status,
+                }
+            )
+            return
+        payload = {
+            "action": action,
+            "title": title,
+            "reason": reason,
+            "safe_auto": safe_auto,
+            "requires_confirmation": True,
+            "risk": risk,
+            "server_id": server_id,
+            "shard_id": shard_id,
+            "source": "gate_router",
+            "workflow_gate": gate,
+            "workflow_phase": phase,
+            "workflow": workflow_name,
+        }
+        if extra:
+            payload.update(extra)
+            payload["payload"] = extra
+        standard_actions.append(payload)
+
+    for recommendation in _loop_engine_recommendations(gate, loop_status, latest_analysis, result_to_claim, iteration_policy):
+        add_intent(
+            recommendation["action"],
+            recommendation["title"],
+            recommendation["reason"],
+            server_id=recommendation.get("server_id"),
+            shard_id=recommendation.get("shard_id"),
+            risk=recommendation.get("risk", "low"),
+            safe_auto=bool(recommendation.get("safe_auto") is True),
+            extra=recommendation.get("extra") if isinstance(recommendation.get("extra"), dict) else None,
+        )
+
+    return {
+        "gate": gate,
+        "phase": phase,
+        "workflow": workflow_name,
+        "standard_actions": standard_actions,
+        "blocked_by_pending": blocked_by_pending,
+        "result_to_claim": result_to_claim,
+        "iteration_policy": iteration_policy,
+        "evidence": {
+            "project_id": project.id,
+            "run_id": run.id if run else project.active_run_id,
+            "shards": len(shards),
+            "analysis_event_id": latest_analysis.get("event_id"),
+            "analysis_shard_id": latest_analysis.get("shard_id"),
+            "loop_stage": _text((loop_status or {}).get("stage"), ""),
+        },
+    }
+
+
+def _loop_engine_recommendations(
+    gate: str,
+    loop_status: dict[str, Any] | None,
+    latest_analysis: dict[str, Any],
+    result_to_claim: dict[str, Any],
+    iteration_policy: dict[str, Any],
+) -> list[dict[str, Any]]:
+    supported_gates = {
+        "prepare_servers",
+        "probe_resources",
+        "schedule_or_prepare",
+        "wait_for_completion",
+        "collect_results",
+        "create_analysis",
+        "plan_next_round",
+    }
+    if gate not in supported_gates:
+        return []
+    allowed_by_gate = {
+        "prepare_servers": {"prepare_server", "repair_readiness"},
+        "probe_resources": {"probe_resources"},
+        "schedule_or_prepare": {"schedule", "prepare_server", "repair_readiness", "probe_resources"},
+        "wait_for_completion": {"monitor"},
+        "collect_results": {"collect_artifacts"},
+        "create_analysis": {"analyze_results"},
+        "plan_next_round": {"plan_followups"},
+    }
+    allowed_actions = allowed_by_gate.get(gate, set())
+    rows = []
+    recommended = (loop_status or {}).get("recommended_actions")
+    saw_recommendations = False
+    if isinstance(recommended, list):
+        for row in recommended:
+            if isinstance(row, dict):
+                saw_recommendations = True
+                normalized = _normalize_loop_action(_text(row.get("action"), ""))
+                if normalized in allowed_actions:
+                    rows.append(
+                        {
+                            "action": normalized,
+                            "title": _text(row.get("title"), _next_action_title(normalized)),
+                            "reason": _text(row.get("reason"), f"{gate} is ready for {normalized}"),
+                            "server_id": _optional_text(row.get("server_id")),
+                            "shard_id": _optional_text(row.get("shard_id")),
+                        }
+                    )
+    if saw_recommendations and not rows:
+        return []
+    if not rows:
+        fallback_action = {
+            "prepare_servers": "prepare_server",
+            "probe_resources": "probe_resources",
+            "schedule_or_prepare": "schedule",
+            "wait_for_completion": "monitor",
+            "collect_results": "collect_artifacts",
+            "create_analysis": "analyze_results",
+            "plan_next_round": "plan_followups",
+        }.get(gate)
+        if fallback_action:
+            rows.append(
+                {
+                    "action": fallback_action,
+                    "title": _next_action_title(fallback_action),
+                    "reason": f"{gate} is the current ARIS workflow gate",
+                    "server_id": None,
+                    "shard_id": _optional_text(latest_analysis.get("shard_id")) if fallback_action == "plan_followups" else None,
+                }
+            )
+    for row in rows:
+        row["risk"] = "medium" if row["action"] in {"prepare_server", "schedule", "collect_artifacts", "plan_followups"} else "low"
+        row["safe_auto"] = row["action"] in {"probe_resources", "monitor"}
+        if gate == "plan_next_round":
+            row["extra"] = {
+                "result_to_claim": result_to_claim,
+                "iteration_policy": iteration_policy,
+            }
+    return rows
+
+
+def _normalize_loop_action(action: str) -> str:
+    return {
+        "monitor_running": "monitor",
+        "review_dispatch": "schedule",
+        "check_server_resources": "probe_resources",
+    }.get(action, action)
+
+
+def _latest_analysis_memory_row(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    for row in reversed(rows):
+        if isinstance(row, dict):
+            return row
+    return {}
+
+
+def _action_dedupe_key(action: str, server_id: str | None, shard_id: str | None) -> tuple[str, str, str]:
+    return (_text(action, ""), server_id or "", shard_id or "")
 
 
 def build_research_loop_status(

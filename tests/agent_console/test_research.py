@@ -29,6 +29,7 @@ from agent_console.research import (
     apply_plan_patch,
     append_project_event,
     build_aris_workflow_state,
+    build_research_loop_engine,
     build_research_project_memory,
     build_research_loop_status,
     build_research_next_actions,
@@ -1421,6 +1422,50 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertIn("Collected 2 artifact files", memory["analysis_memory"][0]["summary"])
         self.assertEqual(memory["analysis_memory"][0]["artifact_paths"], ["results/metrics.json", "EXPERIMENT_LOG.md"])
 
+    def test_build_research_project_memory_exposes_result_to_claim_state(self):
+        project = ResearchProject(id="current", title="Current", active_run_id="rt-test")
+        run = ResearchRun(id="rt-test", title="Test", objective="Reproduce and explore")
+        event = ProjectEvent(
+            id="evt-analysis",
+            project_id="current",
+            run_id="rt-test",
+            type="analysis_created",
+            source="analyzer",
+            subject_id="shard-negative",
+            payload={
+                "summary": "Collected metrics show no improvement over baseline.",
+                "artifact_paths": ["results/metrics.json"],
+                "result_to_claim": {
+                    "verdict": "negative",
+                    "claim_supported": "no",
+                    "failure_mode": "method_signal",
+                    "confidence": "medium",
+                    "missing_evidence": ["sanity check", "small repair sweep"],
+                },
+                "iteration_policy": {
+                    "next_step": "repair_or_sweep",
+                    "rationale": "negative signal should trigger a bounded repair sweep before pivoting",
+                    "recommended_shards": ["sanity_check", "repair_sweep"],
+                },
+            },
+        )
+
+        memory = build_research_project_memory(
+            project=project,
+            runs=[run],
+            shards=[],
+            messages_by_run={},
+            events=[event],
+            dataset_plans=[],
+            readiness=[],
+            resource_snapshots=[],
+        )
+
+        analysis = memory["analysis_memory"][0]
+        self.assertEqual(analysis["result_to_claim"]["verdict"], "negative")
+        self.assertEqual(analysis["result_to_claim"]["claim_supported"], "no")
+        self.assertEqual(analysis["iteration_policy"]["next_step"], "repair_or_sweep")
+
     def test_build_research_next_actions_guides_probe_prepare_and_dispatch_review(self):
         project = ResearchProject(id="current", title="Current", active_run_id="rt-current")
         run = ResearchRun(id="rt-current", title="Current", objective="Reproduce and explore", permission_profile="ask_before_dispatch")
@@ -1528,6 +1573,100 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(followup_actions[0]["action"], "plan_followups")
         self.assertEqual(followup_actions[0]["shard_id"], "shard-results")
         self.assertIn("analysis is ready", followup_actions[0]["reason"])
+
+    def test_build_research_loop_engine_routes_gate_to_standard_actions(self):
+        project = ResearchProject(id="current", title="Current", active_run_id="rt-current")
+        run = ResearchRun(id="rt-current", title="Current", objective="Reproduce and explore")
+        shard = ResearchShard(
+            id="shard-results",
+            run_id="rt-current",
+            title="Collected baseline results",
+            phase="experiment_bridge",
+            status="collected",
+            server_id="gpu-a",
+            artifact_status="collected",
+        )
+        workflow = {"gate": "create_analysis", "phase": "analyze_results", "workflow": "analysis"}
+        loop_status = {
+            "stage": "analyze_results",
+            "recommended_actions": [
+                {"action": "analyze_results", "title": "Analyze collected results", "reason": "collected artifacts", "shard_id": "shard-results"}
+            ],
+        }
+
+        engine = build_research_loop_engine(
+            project=project,
+            run=run,
+            shards=[shard],
+            aris_workflow=workflow,
+            loop_status=loop_status,
+            analysis_memory=[],
+            pending_actions=[],
+        )
+
+        self.assertEqual(engine["gate"], "create_analysis")
+        self.assertEqual(engine["standard_actions"][0]["action"], "analyze_results")
+        self.assertEqual(engine["standard_actions"][0]["shard_id"], "shard-results")
+        self.assertEqual(engine["standard_actions"][0]["source"], "gate_router")
+        self.assertTrue(engine["standard_actions"][0]["requires_confirmation"])
+
+        with_pending = build_research_loop_engine(
+            project=project,
+            run=run,
+            shards=[shard],
+            aris_workflow=workflow,
+            loop_status=loop_status,
+            analysis_memory=[],
+            pending_actions=[
+                ResearchAction(
+                    id="act-analysis",
+                    project_id="current",
+                    run_id="rt-current",
+                    action="analyze_results",
+                    title="Analyze collected results",
+                    status="pending",
+                    shard_id="shard-results",
+                )
+            ],
+        )
+
+        self.assertEqual(with_pending["standard_actions"], [])
+        self.assertEqual(with_pending["blocked_by_pending"][0]["action"], "analyze_results")
+
+    def test_build_research_loop_engine_uses_iteration_policy_after_negative_results(self):
+        project = ResearchProject(id="current", title="Current", active_run_id="rt-current")
+        run = ResearchRun(id="rt-current", title="Current", objective="Reproduce and explore")
+        shard = ResearchShard(
+            id="shard-negative",
+            run_id="rt-current",
+            title="Negative pilot",
+            phase="experiment_bridge",
+            status="collected",
+            artifact_status="collected",
+        )
+        analysis_memory = [
+            {
+                "shard_id": "shard-negative",
+                "summary": "Collected metrics show no improvement.",
+                "result_to_claim": {"verdict": "negative", "claim_supported": "no", "failure_mode": "method_signal"},
+                "iteration_policy": {"next_step": "repair_or_sweep", "recommended_shards": ["sanity_check", "repair_sweep"]},
+            }
+        ]
+
+        engine = build_research_loop_engine(
+            project=project,
+            run=run,
+            shards=[shard],
+            aris_workflow={"gate": "plan_next_round", "phase": "result_to_claim", "workflow": "followup"},
+            loop_status={"stage": "plan_followups", "recommended_actions": []},
+            analysis_memory=analysis_memory,
+            pending_actions=[],
+        )
+
+        self.assertEqual(engine["result_to_claim"]["verdict"], "negative")
+        self.assertEqual(engine["iteration_policy"]["next_step"], "repair_or_sweep")
+        self.assertEqual(engine["standard_actions"][0]["action"], "plan_followups")
+        self.assertEqual(engine["standard_actions"][0]["payload"]["iteration_policy"]["next_step"], "repair_or_sweep")
 
     def test_build_research_loop_status_tracks_aris_closed_loop_stages(self):
         project = ResearchProject(id="current", title="Current", active_run_id="rt-current")

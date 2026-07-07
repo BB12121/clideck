@@ -2139,6 +2139,128 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(patches, [])
         start.assert_not_called()
 
+    def test_research_project_chat_preserves_generic_manager_payload_when_gate_action_is_specific(self):
+        from agent_console import server
+        from agent_console.research import (
+            CodeSnapshot,
+            LocalWorkspace,
+            ProjectEvent,
+            ResearchProject,
+            ResearchShard,
+            ServerReadiness,
+            append_project_event,
+            load_project_actions,
+            save_code_snapshot,
+            save_local_workspace,
+            save_research_project,
+            save_research_shards,
+            save_server_readiness,
+        )
+
+        manager_payload = {
+            "assistant_summary": "Use a custom repair plan from the analysis.",
+            "manager_stage": "followup",
+            "plan_operations": [],
+            "actions": [
+                {
+                    "action": "plan_followups",
+                    "title": "Plan custom repair",
+                    "reason": "manager supplied a custom follow-up patch",
+                    "risk": "medium",
+                    "plan_operations": [
+                        {
+                            "op": "update_intent",
+                            "path": "/open_questions/-",
+                            "value": "Does a targeted repair beat the failed pilot?",
+                        }
+                    ],
+                }
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post("/api/research/servers", json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/repo"})
+            client.post("/api/research/runs", json={"id": "rt-manager-specific", "title": "Manager Specific", "objective": "Follow up"})
+            project = save_research_project(
+                ResearchProject(
+                    id="manager-specific",
+                    title="Manager Specific",
+                    active_run_id="rt-manager-specific",
+                    local_workspace_id="ws-manager-specific",
+                    active_code_snapshot_id="snap-manager-specific",
+                ),
+                state_path,
+            )
+            save_local_workspace(
+                LocalWorkspace(
+                    id="ws-manager-specific",
+                    project_id=project.id,
+                    local_root="D:/repo",
+                    git_remote="https://example/repo.git",
+                    git_commit="abc123",
+                ),
+                state_path,
+            )
+            save_code_snapshot(
+                CodeSnapshot(
+                    id="snap-manager-specific",
+                    project_id=project.id,
+                    workspace_id="ws-manager-specific",
+                    git_remote="https://example/repo.git",
+                    branch="main",
+                    commit="abc123",
+                ),
+                state_path,
+            )
+            save_server_readiness(ServerReadiness(project_id=project.id, server_id="gpu-a", remote_workspace="/srv/repro", status="ready"), state_path)
+            save_research_shards(
+                "rt-manager-specific",
+                [
+                    ResearchShard(
+                        id="shard-done",
+                        run_id="rt-manager-specific",
+                        title="Done",
+                        phase="experiment_bridge",
+                        status="collected",
+                        server_id="gpu-a",
+                        artifact_status="collected",
+                    ),
+                ],
+                state_path,
+            )
+            append_project_event(
+                ProjectEvent(
+                    id="evt-manager-specific-analysis",
+                    project_id=project.id,
+                    run_id="rt-manager-specific",
+                    type="analysis_created",
+                    source="analyzer",
+                    subject_id="shard-done",
+                    payload={"summary": "Analysis ready.", "artifact_paths": ["results/metrics.json"]},
+                ),
+                state_path,
+            )
+
+            with patch.object(server, "_run_aris_manager_planner", return_value=(manager_payload, None)):
+                chat = client.post(
+                    "/api/research/projects/chat",
+                    json={"project_id": project.id, "message": "继续推进", "use_aris_manager": True},
+                )
+            actions = load_project_actions(project.id, state_path, include_terminal=False)
+
+        self.assertEqual(chat.status_code, 200)
+        plan_actions = [action for action in actions if action.action == "plan_followups"]
+        self.assertEqual(len(plan_actions), 1)
+        self.assertEqual(plan_actions[0].shard_id, "shard-done")
+        self.assertEqual(plan_actions[0].payload["source"], "gate_router")
+        self.assertEqual(plan_actions[0].payload["plan_operations"][0]["value"], "Does a targeted repair beat the failed pilot?")
+
     def test_research_project_manager_resume_launches_codex_thread(self):
         from agent_console import server
         from agent_console.research import LocalWorkspace, ResearchProject, save_local_workspace, save_research_project
@@ -3376,6 +3498,96 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(patches[-1].source_event_id, "evt-analysis")
         start.assert_not_called()
 
+    def test_research_project_confirm_plan_followups_uses_negative_iteration_policy(self):
+        from agent_console import server
+        from agent_console.research import (
+            ProjectEvent,
+            ResearchAction,
+            ResearchProject,
+            ResearchShard,
+            append_project_event,
+            save_project_action,
+            save_research_project,
+            save_research_shards,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post("/api/research/runs", json={"id": "rt-negative", "title": "Negative", "objective": "Improve baseline"})
+            project = save_research_project(ResearchProject(id="negative-followup", title="Negative", active_run_id="rt-negative"), state_path)
+            save_research_shards(
+                "rt-negative",
+                [
+                    ResearchShard(
+                        id="shard-negative",
+                        run_id="rt-negative",
+                        title="Negative pilot",
+                        phase="experiment_bridge",
+                        status="collected",
+                        artifact_status="collected",
+                    ),
+                ],
+                state_path,
+            )
+            append_project_event(
+                ProjectEvent(
+                    id="evt-negative-analysis",
+                    project_id=project.id,
+                    run_id="rt-negative",
+                    type="analysis_created",
+                    source="analyzer",
+                    subject_id="shard-negative",
+                    payload={
+                        "summary": "Collected metrics show no improvement over baseline.",
+                        "result_to_claim": {
+                            "verdict": "negative",
+                            "claim_supported": "no",
+                            "failure_mode": "method_signal",
+                        },
+                        "iteration_policy": {
+                            "next_step": "repair_or_sweep",
+                            "recommended_shards": ["sanity_check", "repair_sweep"],
+                        },
+                    },
+                ),
+                state_path,
+            )
+            action = save_project_action(
+                ResearchAction(
+                    id="plan-negative-followups",
+                    project_id=project.id,
+                    run_id="rt-negative",
+                    action="plan_followups",
+                    title="Plan negative follow-up",
+                    status="pending",
+                    shard_id="shard-negative",
+                    requires_confirmation=True,
+                ),
+                state_path,
+            )
+
+            with patch.object(server, "start_ssh_screen_session") as start:
+                confirmed = client.post(
+                    "/api/research/projects/negative-followup/actions/confirm",
+                    json={"action_id": action.id},
+                )
+
+        data = confirmed.json()
+        self.assertEqual(confirmed.status_code, 200)
+        shard_ids = {row["id"] for row in data["shards"]}
+        self.assertIn("followup-shard-negative-sanity", shard_ids)
+        self.assertIn("followup-shard-negative-repair-sweep", shard_ids)
+        self.assertNotIn("followup-shard-negative-ablation", shard_ids)
+        repair = next(row for row in data["shards"] if row["id"] == "followup-shard-negative-repair-sweep")
+        self.assertIn("repair", repair["prompt"].lower())
+        self.assertIn("result-to-claim", repair["prompt"])
+        start.assert_not_called()
+
     def test_research_project_confirm_collect_action_can_target_one_shard(self):
         from agent_console import server
         from agent_console.research import ResearchAction, ResearchProject, ResearchShard
@@ -3476,6 +3688,56 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(second.json()["run"]["id"], "rt-existing")
         self.assertEqual([row["role"] for row in second.json()["messages"]], ["user", "assistant", "user", "assistant"])
         self.assertIn("algorithm compression", second.json()["messages"][2]["text"])
+
+    def test_research_project_chat_records_loop_engine_gate_action(self):
+        from agent_console import server
+        from agent_console.research import ResearchProject, ResearchShard, save_research_project, save_research_shards
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post("/api/research/servers", json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/repo"})
+            client.post("/api/research/runs", json={"id": "rt-loop", "title": "Loop", "objective": "Iterate from results"})
+            save_research_project(ResearchProject(id="loop-project", title="Loop", active_run_id="rt-loop"), state_path)
+            local_root = Path(tmp) / "repo"
+            local_root.mkdir()
+            self.make_git_repo(local_root)
+            client.post("/api/research/projects/loop-project/workspace", json={"local_root": str(local_root)})
+            client.post("/api/research/projects/loop-project/workspace/inspect", json={})
+            client.post("/api/research/projects/loop-project/code-snapshots", json={"sync_policy": "git_only"})
+            save_research_shards(
+                "rt-loop",
+                [
+                    ResearchShard(
+                        id="shard-results",
+                        run_id="rt-loop",
+                        title="Collected baseline results",
+                        phase="experiment_bridge",
+                        status="collected",
+                        server_id="gpu-a",
+                        artifact_status="collected",
+                    )
+                ],
+                state_path,
+            )
+
+            response = client.post(
+                "/api/research/projects/chat",
+                json={"project_id": "loop-project", "message": "继续推进"},
+            )
+
+        data = response.json()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(data["memory"]["aris_workflow"]["gate"], "create_analysis")
+        self.assertEqual(data["memory"]["loop_engine"]["gate"], "create_analysis")
+        self.assertEqual(data["memory"]["loop_engine"]["standard_actions"][0]["action"], "analyze_results")
+        pending_by_action = {row["action"]: row for row in data["pending_actions"]}
+        self.assertIn("analyze_results", pending_by_action)
+        self.assertEqual(pending_by_action["analyze_results"]["payload"]["source"], "gate_router")
 
     def test_research_project_chat_reuses_active_run_when_run_id_is_omitted(self):
         from agent_console import server
