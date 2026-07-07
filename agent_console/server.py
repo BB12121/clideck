@@ -2020,7 +2020,7 @@ def _build_aris_manager_prompt(
         "message": message,
         "memory": memory,
         "controller_context": controller_context,
-        "enabled_servers": [server.to_dict() for server in load_research_servers(_research_servers_path(app)) if server.enabled],
+        "enabled_servers": [server.to_public_dict() for server in load_research_servers(_research_servers_path(app)) if server.enabled],
         "aris_inventory": _aris_inventory(),
     }
     schema = {
@@ -2087,6 +2087,7 @@ def _aris_manager_controller_context(app: FastAPI, project: ResearchProject, mem
     action_rows = memory.get("action_ledger") if isinstance(memory.get("action_ledger"), list) else []
     dispatch_rows = memory.get("dispatch_ledger") if isinstance(memory.get("dispatch_ledger"), list) else []
     completion_rows = memory.get("completion_memory") if isinstance(memory.get("completion_memory"), list) else []
+    suggested_next_actions = _aris_manager_suggested_next_actions(app, project)
     pending_actions = [
         row for row in action_rows if isinstance(row, dict) and row.get("status") == "pending"
     ]
@@ -2108,9 +2109,32 @@ def _aris_manager_controller_context(app: FastAPI, project: ResearchProject, mem
         "dataset_memory": memory.get("dataset_memory") if isinstance(memory.get("dataset_memory"), list) else [],
         "artifact_memory": memory.get("artifact_memory") if isinstance(memory.get("artifact_memory"), list) else [],
         "completion_memory": completion_rows[-20:],
+        "suggested_next_actions": suggested_next_actions[:10],
         "approvals": _research_manager_approvals(app, thread_id),
         "timeline": _research_manager_timeline(app, thread_id, limit=20),
     }
+
+
+def _aris_manager_suggested_next_actions(app: FastAPI, project: ResearchProject) -> list[dict[str, Any]]:
+    if not project.active_run_id:
+        return []
+    run = next((row for row in load_research_runs(_research_state_path(app)) if row.id == project.active_run_id), None)
+    if run is None:
+        return []
+    shards = load_research_shards(run.id, _research_state_path(app))
+    research_servers = load_research_servers(_research_servers_path(app))
+    snapshots = latest_resource_snapshots(_research_state_path(app), ttl_seconds=120)
+    readiness = load_server_readiness(project.id, _research_state_path(app))
+    decisions = schedule_research_shards(run, shards, research_servers, snapshots, readiness)
+    return build_research_next_actions(
+        project=project,
+        run=run,
+        shards=shards,
+        servers=research_servers,
+        resource_snapshots=snapshots,
+        readiness=readiness,
+        dispatch_decisions=decisions,
+    )
 
 
 def _aris_manager_thread_id(project: ResearchProject) -> str:

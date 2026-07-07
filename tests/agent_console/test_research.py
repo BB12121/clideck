@@ -1388,6 +1388,34 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(ready_actions[0]["shard_id"], "shard-smoke")
         self.assertEqual(ready_actions[0]["server_id"], "gpu-a")
 
+    def test_build_research_next_actions_guides_analysis_after_artifact_collection(self):
+        project = ResearchProject(id="current", title="Current", active_run_id="rt-current")
+        run = ResearchRun(id="rt-current", title="Current", objective="Reproduce and explore")
+        server = ResearchServer(id="gpu-a", label="GPU A", ssh="gpu", remote_cwd="/repo")
+        shard = ResearchShard(
+            id="shard-results",
+            run_id="rt-current",
+            title="Collected baseline results",
+            phase="experiment_bridge",
+            status="collected",
+            server_id="gpu-a",
+            artifact_status="collected",
+        )
+
+        actions = build_research_next_actions(
+            project=project,
+            run=run,
+            shards=[shard],
+            servers=[server],
+            resource_snapshots=[],
+            readiness=[],
+            dispatch_decisions=[],
+        )
+
+        self.assertEqual(actions[0]["action"], "analyze_results")
+        self.assertEqual(actions[0]["shard_id"], "shard-results")
+        self.assertIn("collected artifacts", actions[0]["reason"])
+
     def test_research_action_ledger_round_trip_and_updates(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "state.json"

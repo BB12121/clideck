@@ -1384,6 +1384,11 @@ class AgentConsoleServerTests(unittest.TestCase):
             app.state.agent_console.research_runs_dir = runs_dir
             app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
             app.state.agent_console.codex_app_server = FakeAppServer()
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/repo"},
+            )
             project = save_research_project(
                 ResearchProject(
                     id="current",
@@ -1456,6 +1461,8 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(controller_context["pending_actions"][0]["action"], "schedule")
         self.assertEqual(controller_context["blocked_or_uncollected_shards"][0]["shard_id"], "shard-smoke")
         self.assertEqual(controller_context["server_memory"][0]["last_error"], "dataset check failed")
+        self.assertEqual(controller_context["suggested_next_actions"][0]["action"], "repair_readiness")
+        self.assertEqual(controller_context["suggested_next_actions"][0]["server_id"], "gpu-a")
         self.assertEqual(controller_context["approvals"][0]["detail"], "python train.py")
         self.assertIn("Waiting on dataset readiness", controller_context["timeline"][0]["text"])
 
@@ -2757,6 +2764,66 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(shards["shard-running"]["artifact_status"], "not_collected")
         self.assertTrue(any(event["type"] == "artifact_collected" for event in data["events"]))
         collect.assert_called_once()
+
+    def test_research_project_confirm_collect_action_suggests_analysis_when_results_are_ready(self):
+        from agent_console import server
+        from agent_console.research import ResearchProject, ResearchShard
+        from agent_console.research import save_research_project, save_research_shards
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            app = server.create_app()
+            app.state.agent_console.research_servers_path = Path(tmp) / "servers.json"
+            app.state.agent_console.research_state_path = state_path
+            app.state.agent_console.research_runs_dir = Path(tmp) / "runs"
+            client = TestClient(app)
+            client.post(
+                "/api/research/servers",
+                json={"id": "gpu-a", "label": "GPU A", "ssh": "alice@gpu-a", "remote_cwd": "/srv/repro"},
+            )
+            client.post("/api/research/runs", json={"id": "rt-collect-ready", "title": "Collect Ready", "objective": "Collect results"})
+            save_research_project(ResearchProject(id="collect-ready", title="Collect Ready", active_run_id="rt-collect-ready"), state_path)
+            save_research_shards(
+                "rt-collect-ready",
+                [
+                    ResearchShard(
+                        id="shard-done",
+                        run_id="rt-collect-ready",
+                        title="Done",
+                        phase="experiment_bridge",
+                        status="completed",
+                        server_id="gpu-a",
+                        remote_cwd="/srv/repro",
+                    ),
+                ],
+                state_path,
+            )
+            chat = client.post(
+                "/api/research/projects/chat",
+                json={
+                    "project_id": "collect-ready",
+                    "message": "Collect results.",
+                    "orchestration_mode": "suggest_next",
+                },
+            )
+            pending_action = chat.json()["pending_actions"][0]
+
+            with patch.object(
+                server,
+                "collect_ssh_artifacts",
+                return_value=([{"path": "results/metrics.json", "size": 2, "content": "{}"}], [], None),
+            ):
+                confirmed = client.post(
+                    "/api/research/projects/collect-ready/actions/confirm",
+                    json={"action_id": pending_action["id"]},
+                )
+
+        data = confirmed.json()
+        self.assertEqual(confirmed.status_code, 200)
+        self.assertEqual(data["action_results"][0]["collected"], 1)
+        self.assertEqual(data["next_actions"][0]["action"], "analyze_results")
+        self.assertEqual(data["next_actions"][0]["shard_id"], "shard-done")
+        self.assertIn("collected artifacts", data["next_actions"][0]["reason"])
 
     def test_research_project_confirm_collect_action_can_target_one_shard(self):
         from agent_console import server

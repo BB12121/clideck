@@ -1704,6 +1704,15 @@ def build_research_next_actions(
                 priority=25,
                 title="Collect shard artifacts",
             )
+        if shard.artifact_status == "collected" and shard.status in {"completed", "collected"}:
+            add_action(
+                "analyze_results",
+                shard_id=shard.id,
+                server_id=shard.server_id,
+                reason=f"{shard.id} has collected artifacts ready for analysis and next-step planning",
+                priority=35,
+                title="Analyze collected results",
+            )
 
     for decision in dispatch_decisions:
         shard = shard_by_id.get(decision.shard_id)
@@ -1809,6 +1818,7 @@ def _next_action_title(action: str) -> str:
         "continue_planning": "Continue project planning",
         "monitor_running": "Monitor running shard",
         "collect_artifacts": "Collect shard artifacts",
+        "analyze_results": "Analyze collected results",
         "review_dispatch": "Review dispatch suggestion",
         "probe_resources": "Probe live server resources",
         "prepare_server": "Prepare server for this project",
