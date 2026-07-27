@@ -8,6 +8,7 @@ from unittest.mock import patch
 from agent_console.config import delete_host, discover_ssh_hosts, load_hosts, save_host
 from agent_console.collectors.ssh import (
     REMOTE_PROBE,
+    REMOTE_PYTHON_STDIN_COMMAND,
     REMOTE_SCREEN_INPUT_PROBE,
     REMOTE_START_SCREEN_PROBE,
     REMOTE_TIMELINE_PROBE,
@@ -461,11 +462,18 @@ class ConfigAndSshCollectorTests(unittest.TestCase):
 
         run_mock.assert_called_once()
         args, kwargs = run_mock.call_args
-        self.assertEqual(args[0], ["ssh", "user@gpu-a", "python3", "-"])
+        self.assertEqual(args[0], ["ssh", "user@gpu-a", REMOTE_PYTHON_STDIN_COMMAND])
         self.assertNotIn("shell", kwargs)
         self.assertTrue(kwargs["capture_output"])
         self.assertTrue(kwargs["text"])
         self.assertEqual(kwargs["timeout"], 7)
+
+    def test_remote_python_probe_falls_back_to_common_conda_locations(self):
+        self.assertIn("command -v python3", REMOTE_PYTHON_STDIN_COMMAND)
+        self.assertIn('$HOME/miniconda3/bin/python3', REMOTE_PYTHON_STDIN_COMMAND)
+        self.assertIn('$HOME/anaconda3/bin/python3', REMOTE_PYTHON_STDIN_COMMAND)
+        self.assertIn("sys.version_info[0] >= 3", REMOTE_PYTHON_STDIN_COMMAND)
+        self.assertIn('exec "$python_bin" -', REMOTE_PYTHON_STDIN_COMMAND)
 
     @patch("agent_console.collectors.ssh._run_probe_paramiko")
     def test_collect_ssh_snapshot_uses_paramiko_when_password_is_saved(self, run_paramiko):

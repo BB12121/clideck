@@ -12,6 +12,35 @@ from agent_console.models import CollectorError, HostSession, HostSnapshot, now_
 
 CODEX_FULL_ACCESS_COMMAND = "codex --dangerously-bypass-approvals-and-sandbox"
 DEFAULT_REMOTE_CODEX_START_PROMPT = "你好"
+REMOTE_PYTHON_STDIN_COMMAND = r'''
+python_bin=""
+for candidate in \
+    "$(command -v python3 2>/dev/null)" \
+    "$(command -v python 2>/dev/null)" \
+    "$HOME/miniconda3/bin/python3" \
+    "$HOME/miniconda3/bin/python" \
+    "$HOME/anaconda3/bin/python3" \
+    "$HOME/anaconda3/bin/python" \
+    "$HOME/miniforge3/bin/python3" \
+    "$HOME/miniforge3/bin/python" \
+    "$HOME/mambaforge/bin/python3" \
+    "$HOME/mambaforge/bin/python" \
+    "/opt/conda/bin/python3" \
+    "/opt/conda/bin/python"
+do
+    if [ -n "$candidate" ] && [ -x "$candidate" ] && \
+        "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1
+    then
+        python_bin="$candidate"
+        break
+    fi
+done
+if [ -z "$python_bin" ]; then
+    echo "CliDeck remote probe requires Python 3; checked PATH and common Conda locations" >&2
+    exit 127
+fi
+exec "$python_bin" -
+'''.strip()
 
 
 def _text_to_utf8_b64(value: str | None) -> str | None:
@@ -1125,7 +1154,7 @@ def _run_probe(ssh_target: str, probe: str, password: str | None, timeout_second
     if password:
         return _run_probe_paramiko(ssh_target, probe, password, timeout_seconds)
     return subprocess.run(
-        ["ssh", ssh_target, "python3", "-"],
+        ["ssh", ssh_target, REMOTE_PYTHON_STDIN_COMMAND],
         input=probe,
         capture_output=True,
         text=True,
@@ -1156,7 +1185,10 @@ def _run_probe_paramiko(ssh_target: str, probe: str, password: str, timeout_seco
             look_for_keys=False,
             allow_agent=False,
         )
-        stdin, stdout, stderr = client.exec_command("python3 -", timeout=timeout_seconds)
+        stdin, stdout, stderr = client.exec_command(
+            REMOTE_PYTHON_STDIN_COMMAND,
+            timeout=timeout_seconds,
+        )
         stdin.write(probe)
         stdin.channel.shutdown_write()
         out = stdout.read().decode("utf-8", errors="replace")
