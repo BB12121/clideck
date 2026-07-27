@@ -1,20 +1,31 @@
 import json
+import subprocess
+import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from agent_console.config import delete_host, discover_ssh_hosts, load_hosts, save_host
 from agent_console.collectors.ssh import (
     REMOTE_PROBE,
+    REMOTE_MANAGED_SNAPSHOT_DEPLOY_PROBE,
     REMOTE_PROJECT_INSPECTION_PROBE,
+    REMOTE_RESEARCH_INVENTORY_PROBE,
     REMOTE_SCREEN_INPUT_PROBE,
+    REMOTE_SKILL_MANIFEST_PROBE,
     REMOTE_START_SCREEN_PROBE,
     REMOTE_TIMELINE_PROBE,
+    REMOTE_WORKER_LIFECYCLE_PROBE,
     collect_ssh_artifacts,
     collect_ssh_snapshot,
+    discover_ssh_research_inventory,
+    deploy_ssh_managed_snapshot,
     inspect_ssh_research_project,
+    probe_ssh_skill_manifest,
+    read_ssh_worker_lifecycle,
     read_ssh_screen_capture,
     read_ssh_timeline,
     send_ssh_screen_input,
@@ -415,6 +426,143 @@ class ConfigAndSshCollectorTests(unittest.TestCase):
         self.assertIn("screen session exited before it was ready", REMOTE_START_SCREEN_PROBE)
         self.assertIn("screen session disappeared before initial prompt", REMOTE_START_SCREEN_PROBE)
 
+    def test_probe_ssh_skill_manifest_reports_available_and_missing_skills(self):
+        payload = {
+            "requested": ["experiment-bridge", "run-experiment"],
+            "available": [
+                {
+                    "name": "experiment-bridge",
+                    "path": "/root/.codex/skills/experiment-bridge/SKILL.md",
+                    "sha256": "a" * 64,
+                }
+            ],
+            "missing": ["run-experiment"],
+            "error": None,
+        }
+        with patch(
+            "agent_console.collectors.ssh._run_probe",
+            return_value=SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr=""),
+        ) as run_probe:
+            manifest, error = probe_ssh_skill_manifest(
+                "user@gpu-a",
+                ["experiment-bridge", "run-experiment"],
+                password="secret",
+                timeout_seconds=8,
+            )
+
+        self.assertIsNone(error)
+        self.assertEqual(manifest["missing"], ["run-experiment"])
+        self.assertIn("experiment-bridge", run_probe.call_args.args[1])
+        self.assertIn("hashlib.sha256", REMOTE_SKILL_MANIFEST_PROBE)
+
+    def test_start_ssh_screen_session_preflights_skills_and_starts_bounded_worker(self):
+        manifest = {
+            "requested": ["experiment-bridge"],
+            "available": [
+                {
+                    "name": "experiment-bridge",
+                    "path": "/root/.codex/skills/experiment-bridge/SKILL.md",
+                    "sha256": "a" * 64,
+                }
+            ],
+            "missing": [],
+            "error": None,
+        }
+        started = {
+            "started": True,
+            "screen_session": "rt-worker",
+            "cwd": "/repo",
+            "command": "codex",
+            "worker_lifecycle_path": "/repo/.clideck/lifecycle/rt-worker.json",
+        }
+        with patch(
+            "agent_console.collectors.ssh._run_probe",
+            side_effect=[
+                SimpleNamespace(returncode=0, stdout=json.dumps(manifest), stderr=""),
+                SimpleNamespace(returncode=0, stdout=json.dumps(started), stderr=""),
+            ],
+        ) as run_probe:
+            result, error = start_ssh_screen_session(
+                "user@gpu-a",
+                cwd="/repo",
+                screen_name="rt-worker",
+                initial_prompt="Run the assigned experiment.",
+                full_access=False,
+                required_skills=["experiment-bridge"],
+                worker_mode=True,
+                worker_timeout_seconds=3600,
+            )
+
+        self.assertIsNone(error)
+        self.assertEqual(result["worker_lifecycle_path"], "/repo/.clideck/lifecycle/rt-worker.json")
+        self.assertEqual(result["skill_manifest"]["missing"], [])
+        self.assertEqual(run_probe.call_count, 2)
+        start_probe = run_probe.call_args_list[1].args[1]
+        self.assertIn("worker_mode = True", start_probe)
+        self.assertIn("worker_timeout_seconds = 3600", start_probe)
+        self.assertIn("worker_full_access = False", start_probe)
+        self.assertIn('args = [command_parts[0], "exec"]', start_probe)
+        self.assertIn('"--skip-git-repo-check"', start_probe)
+        self.assertIn('if not config["full_access"]:', start_probe)
+        self.assertIn('args.extend(["--sandbox", "workspace-write"])', start_probe)
+        self.assertIn("stderr=subprocess.STDOUT", start_probe)
+        self.assertIn("def read_log_tail():", start_probe)
+        self.assertIn('"log_path": log_path', start_probe)
+        self.assertIn("worker_lifecycle_path", REMOTE_START_SCREEN_PROBE)
+
+    def test_start_ssh_screen_session_blocks_before_launch_when_skill_is_missing(self):
+        manifest = {
+            "requested": ["experiment-bridge"],
+            "available": [],
+            "missing": ["experiment-bridge"],
+            "error": None,
+        }
+        with patch(
+            "agent_console.collectors.ssh._run_probe",
+            return_value=SimpleNamespace(returncode=0, stdout=json.dumps(manifest), stderr=""),
+        ) as run_probe:
+            result, error = start_ssh_screen_session(
+                "user@gpu-a",
+                cwd="/repo",
+                screen_name="rt-worker",
+                initial_prompt="Run the assigned experiment.",
+                required_skills=["experiment-bridge"],
+                worker_mode=True,
+            )
+
+        self.assertFalse(result["started"])
+        self.assertTrue(result["preflight_failed"])
+        self.assertIn("experiment-bridge", error)
+        self.assertEqual(run_probe.call_count, 1)
+
+    def test_read_ssh_worker_lifecycle_parses_terminal_state(self):
+        payload = {
+            "exists": True,
+            "lifecycle": {
+                "status": "completed",
+                "started_at": "2026-07-14T01:00:00Z",
+                "ended_at": "2026-07-14T01:12:00Z",
+                "exit_code": 0,
+                "error": None,
+            },
+            "error": None,
+        }
+        with patch(
+            "agent_console.collectors.ssh._run_probe",
+            return_value=SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr=""),
+        ) as run_probe:
+            lifecycle, error = read_ssh_worker_lifecycle(
+                "user@gpu-a",
+                "/repo/.clideck/lifecycle/rt-worker.json",
+                password="secret",
+                timeout_seconds=8,
+            )
+
+        self.assertIsNone(error)
+        self.assertEqual(lifecycle["status"], "completed")
+        self.assertIn("lifecycle_path", run_probe.call_args.args[1])
+        self.assertIn("json.load", REMOTE_WORKER_LIFECYCLE_PROBE)
+
     def test_project_inspection_probe_is_read_only_and_reports_project_state(self):
         self.assertIn("def safe_check_command", REMOTE_PROJECT_INSPECTION_PROBE)
         self.assertIn('"git", "-C"', REMOTE_PROJECT_INSPECTION_PROBE)
@@ -460,10 +608,189 @@ class ConfigAndSshCollectorTests(unittest.TestCase):
         self.assertEqual(result["datasets"][0]["status"], "ready")
         args = run_probe.call_args.args
         self.assertEqual(args[0], "user@gpu-a")
-        self.assertIn('"/srv/repro"', args[1])
-        self.assertIn('"data-current-main"', args[1])
+        self.assertIn("/srv/repro", args[1])
+        self.assertIn("data-current-main", args[1])
         self.assertEqual(args[2], "secret")
         self.assertEqual(args[3], 8)
+
+    def test_inspect_ssh_research_project_embeds_nulls_as_valid_python(self):
+        import ast
+
+        datasets = [
+            {
+                "id": "data-main",
+                "label": "main",
+                "target_path": "/data/main",
+                "check_command": None,
+            }
+        ]
+        with patch(
+            "agent_console.collectors.ssh._run_probe",
+            return_value=SimpleNamespace(returncode=0, stdout="{}", stderr=""),
+        ) as run_probe:
+            inspect_ssh_research_project(
+                "root@gpu-a",
+                "/root",
+                datasets=datasets,
+                expected_commit=None,
+            )
+
+        probe = run_probe.call_args.args[1]
+        module = ast.parse(probe)
+        assignments = {
+            node.targets[0].id: eval(
+                compile(ast.Expression(node.value), "<probe>", "eval"),
+                {"json": json},
+            )
+            for node in module.body
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+        }
+        self.assertEqual(assignments["REMOTE_WORKSPACE"], "/root")
+        self.assertEqual(assignments["DATASETS"], datasets)
+        self.assertIsNone(assignments["EXPECTED_COMMIT"])
+
+    def test_discover_ssh_research_inventory_parses_non_git_code_and_data(self):
+        payload = {
+            "roots": ["/workspace", "/data"],
+            "code_candidates": [
+                {"path": "/workspace/plain", "markers": ["pyproject.toml"], "git": False}
+            ],
+            "dataset_candidates": [{"path": "/data/corpus", "size_bytes": 4096}],
+            "environments": [{"kind": "python", "path": "/usr/bin/python3", "version": "3.11"}],
+            "warnings": [],
+            "probe_status": "ok",
+        }
+        with patch(
+            "agent_console.collectors.ssh._run_probe",
+            return_value=SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr=""),
+        ) as run_probe:
+            result, error = discover_ssh_research_inventory(
+                "user@gpu-a",
+                ["/workspace", "/data"],
+                password="secret",
+                timeout_seconds=12,
+            )
+
+        self.assertIsNone(error)
+        self.assertFalse(result["code_candidates"][0]["git"])
+        self.assertEqual(result["dataset_candidates"][0]["path"], "/data/corpus")
+        probe = run_probe.call_args.args[1]
+        self.assertIn("/workspace", probe)
+        self.assertIn("MAX_DEPTH = 4", REMOTE_RESEARCH_INVENTORY_PROBE)
+        self.assertIn("MAX_RESULTS = 80", REMOTE_RESEARCH_INVENTORY_PROBE)
+
+    def test_remote_inventory_skips_editor_and_conda_internals_as_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "research-project"
+            project.mkdir()
+            (project / "train.py").write_text("print('train')\n", encoding="utf-8")
+            editor = root / ".vscode-server" / "extensions" / "python"
+            editor.mkdir(parents=True)
+            (editor / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+            conda_internal = root / "miniconda3" / "lib" / "python" / "unittest"
+            conda_internal.mkdir(parents=True)
+            (conda_internal / "main.py").write_text("print('stdlib')\n", encoding="utf-8")
+            probe = REMOTE_RESEARCH_INVENTORY_PROBE.replace(
+                "__ROOTS_JSON__",
+                json.dumps(json.dumps([str(root)])),
+            )
+            completed = subprocess.run(
+                [sys.executable, "-c", probe],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload = json.loads(completed.stdout)
+
+        paths = {Path(row["path"]).name for row in payload["code_candidates"]}
+        self.assertIn("research-project", paths)
+        self.assertNotIn("python", paths)
+        self.assertNotIn("unittest", paths)
+
+    def test_deploy_ssh_managed_snapshot_uploads_archive_and_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "workspace.tar.gz"
+            manifest = Path(tmp) / "manifest.json"
+            archive.write_bytes(b"archive")
+            manifest.write_text('{"version": 1}', encoding="utf-8")
+            client = MagicMock()
+            sftp = MagicMock()
+            client.open_sftp.return_value = sftp
+            stdout = MagicMock()
+            stdout.read.return_value = json.dumps(
+                {
+                    "deployed": True,
+                    "remote_workspace": "/root/.clideck-workspaces/demo",
+                    "archive_sha256": "abc",
+                }
+            ).encode("utf-8")
+            stderr = MagicMock()
+            stderr.read.return_value = b""
+            client.exec_command.return_value = (MagicMock(), stdout, stderr)
+            with patch("agent_console.collectors.ssh._open_paramiko_client", return_value=client):
+                result, error = deploy_ssh_managed_snapshot(
+                    "root@gpu-a:2222",
+                    archive,
+                    manifest,
+                    remote_root="/root",
+                    project_id="demo",
+                    snapshot_id="snap-demo",
+                    archive_sha256="abc",
+                    password="secret",
+                    timeout_seconds=20,
+                )
+
+        self.assertIsNone(error)
+        self.assertTrue(result["deployed"])
+        uploaded = [call.args[1] for call in sftp.put.call_args_list]
+        self.assertTrue(any(path.endswith("/workspace.tar.gz") for path in uploaded))
+        self.assertTrue(any(path.endswith("/manifest.json") for path in uploaded))
+        client.close.assert_called_once()
+
+    def test_managed_snapshot_probe_uses_versioned_create_only_owned_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            (source / "train.py").write_text("print('ok')\n", encoding="utf-8")
+            archive = root / "workspace.tar.gz"
+            with tarfile.open(archive, "w:gz") as bundle:
+                bundle.add(source / "train.py", arcname="train.py")
+            manifest = root / "manifest.json"
+            manifest.write_text('{"version": 1}', encoding="utf-8")
+            import hashlib
+
+            archive_sha256 = hashlib.sha256(archive.read_bytes()).hexdigest()
+            remote_root = root / "remote"
+            remote_root.mkdir()
+            probe = (
+                REMOTE_MANAGED_SNAPSHOT_DEPLOY_PROBE.replace(
+                    "__ARCHIVE_PATH_JSON__", json.dumps(json.dumps(str(archive)))
+                )
+                .replace("__MANIFEST_PATH_JSON__", json.dumps(json.dumps(str(manifest))))
+                .replace("__REMOTE_ROOT_JSON__", json.dumps(json.dumps(str(remote_root))))
+                .replace("__PROJECT_ID_JSON__", json.dumps(json.dumps("demo")))
+                .replace("__SNAPSHOT_ID_JSON__", json.dumps(json.dumps("snap-demo")))
+                .replace("__EXPECTED_SHA256_JSON__", json.dumps(json.dumps(archive_sha256)))
+            )
+            first = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
+            second = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True)
+            first_payload = json.loads(first.stdout)
+            second_payload = json.loads(second.stdout)
+            target = Path(first_payload["remote_workspace"])
+            ownership = target / ".clideck-snapshot.json"
+            ownership.write_text(
+                json.dumps({"snapshot_id": "snap-demo", "archive_sha256": "different"}),
+                encoding="utf-8",
+            )
+            collided = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+
+        self.assertTrue(first_payload["remote_workspace"].replace("\\", "/").endswith("/.clideck-workspaces/demo/snapshots/snap-demo"))
+        self.assertFalse(first_payload["reused"])
+        self.assertTrue(second_payload["reused"])
+        self.assertNotEqual(collided.returncode, 0)
+        self.assertIn("collision", collided.stderr)
 
     def test_start_ssh_screen_session_rejects_unsafe_screen_name(self):
         result, error = start_ssh_screen_session("user@gpu-a", screen_name="bad name; rm")

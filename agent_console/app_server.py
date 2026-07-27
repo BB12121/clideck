@@ -5,11 +5,13 @@ import queue
 import shutil
 import subprocess
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
 
 APP_SERVER_TIMEOUT_SECONDS = 20
+TERMINAL_TURN_CACHE_SIZE = 2_000
 
 
 @dataclass
@@ -28,6 +30,8 @@ class CodexAppServerClient:
         self._next_id = 1
         self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
         self._pending_approvals: dict[str, dict[str, Any]] = {}
+        self._active_turns: dict[str, str] = {}
+        self._terminal_turns: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
         self._notifications: list[dict[str, Any]] = []
         self._reader: threading.Thread | None = None
 
@@ -38,6 +42,36 @@ class CodexAppServerClient:
         if process and process.poll() is None:
             process.terminate()
 
+    def start_thread(self, *, cwd: str | None = None, model: str | None = None) -> str:
+        params: dict[str, Any] = {}
+        if cwd:
+            params["cwd"] = cwd
+        if model:
+            params["model"] = model
+        result = self.request("thread/start", params)
+        thread = result.get("thread") if isinstance(result.get("thread"), dict) else {}
+        thread_id = thread.get("id") if isinstance(thread.get("id"), str) else None
+        if not thread_id:
+            raise RuntimeError("Codex app-server thread/start returned no thread id")
+        return thread_id
+
+    def resume_thread(
+        self,
+        thread_id: str,
+        *,
+        cwd: str | None = None,
+        path: str | None = None,
+    ) -> str:
+        params: dict[str, Any] = {"threadId": thread_id}
+        if cwd:
+            params["cwd"] = cwd
+        if path:
+            params["path"] = path
+        result = self.request("thread/resume", params)
+        thread = result.get("thread") if isinstance(result.get("thread"), dict) else {}
+        resumed_id = thread.get("id") if isinstance(thread.get("id"), str) else thread_id
+        return resumed_id
+
     def start_turn(
         self,
         thread_id: str,
@@ -45,25 +79,137 @@ class CodexAppServerClient:
         *,
         cwd: str | None = None,
         path: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        approval_policy: str | dict[str, Any] | None = None,
+        sandbox_policy: dict[str, Any] | None = None,
+        output_schema: dict[str, Any] | None = None,
+        resume: bool = True,
     ) -> AppServerResult:
         self._ensure_started()
-        resume_params: dict[str, Any] = {"threadId": thread_id}
-        if cwd:
-            resume_params["cwd"] = cwd
-        if path:
-            resume_params["path"] = path
-        self.request("thread/resume", resume_params)
-        result = self.request(
-            "turn/start",
-            {
-                "threadId": thread_id,
-                "input": [{"type": "text", "text": text}],
-            },
-            timeout=APP_SERVER_TIMEOUT_SECONDS,
-        )
+        if resume:
+            self.resume_thread(thread_id, cwd=cwd, path=path)
+        turn_params: dict[str, Any] = {
+            "threadId": thread_id,
+            "input": [{"type": "text", "text": text}],
+        }
+        if model:
+            turn_params["model"] = model
+        if effort:
+            turn_params["effort"] = effort
+        if cwd is not None:
+            turn_params["cwd"] = cwd
+        if approval_policy is not None:
+            turn_params["approvalPolicy"] = (
+                dict(approval_policy) if isinstance(approval_policy, dict) else approval_policy
+            )
+        if sandbox_policy is not None:
+            turn_params["sandboxPolicy"] = dict(sandbox_policy)
+        if output_schema is not None:
+            turn_params["outputSchema"] = dict(output_schema)
+        result = self.request("turn/start", turn_params, timeout=APP_SERVER_TIMEOUT_SECONDS)
         turn = result.get("turn") if isinstance(result.get("turn"), dict) else {}
         turn_id = turn.get("id") if isinstance(turn.get("id"), str) else None
+        if turn_id:
+            with self._lock:
+                self._active_turns[thread_id] = turn_id
         return AppServerResult(mode="app-server", thread_id=thread_id, turn_id=turn_id, response=result)
+
+    def list_models(self) -> list[dict[str, Any]]:
+        models: list[dict[str, Any]] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        for _page in range(20):
+            params: dict[str, Any] = {"limit": 100}
+            if cursor:
+                params["cursor"] = cursor
+            result = self.request("model/list", params)
+            data = result.get("data")
+            if isinstance(data, list):
+                models.extend(row for row in data if isinstance(row, dict))
+            next_cursor = result.get("nextCursor")
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return models
+
+    def active_turn(self, thread_id: str) -> str | None:
+        with self._lock:
+            return self._active_turns.get(thread_id)
+
+    def terminal_turn(self, thread_id: str, turn_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            terminal = self._terminal_turns.get((thread_id, turn_id))
+            return dict(terminal) if terminal is not None else None
+
+    def mark_turn_failed(
+        self,
+        thread_id: str,
+        turn_id: str,
+        *,
+        message: str,
+        codex_error_info: str,
+    ) -> dict[str, Any]:
+        terminal = {
+            "thread_id": thread_id,
+            "turn_id": turn_id,
+            "status": "failed",
+            "message": message,
+            "codex_error_info": codex_error_info,
+        }
+        self._remember_terminal_turn(terminal)
+        return dict(terminal)
+
+    def read_turn(self, thread_id: str, turn_id: str) -> dict[str, Any] | None:
+        cached = self.terminal_turn(thread_id, turn_id)
+        if cached is not None and not (cached.get("status") == "completed" and "items" not in cached):
+            return cached
+        result = self.request("thread/read", {"threadId": thread_id, "includeTurns": True})
+        thread = result.get("thread") if isinstance(result.get("thread"), dict) else {}
+        turns = thread.get("turns") if isinstance(thread.get("turns"), list) else []
+        for turn in turns:
+            if not isinstance(turn, dict) or turn.get("id") != turn_id:
+                continue
+            items = turn.get("items") if isinstance(turn.get("items"), list) else []
+            agent_items = [
+                dict(item)
+                for item in items
+                if isinstance(item, dict) and item.get("type") in {"agentMessage", "assistantMessage"}
+            ]
+            if turn.get("status") == "inProgress":
+                return {
+                    "thread_id": thread_id,
+                    "turn_id": turn_id,
+                    "status": "inProgress",
+                    "message": "",
+                    "codex_error_info": None,
+                    "items": agent_items,
+                }
+            terminal = _terminal_turn_from_turn(thread_id, turn)
+            has_agent_message = bool(agent_items)
+            if terminal is not None and terminal.get("status") == "completed" and not has_agent_message:
+                terminal = {
+                    **terminal,
+                    "status": "failed",
+                    "message": "Codex turn completed without an assistant response.",
+                    "codex_error_info": "missingAssistantResponse",
+                }
+            if terminal is not None:
+                terminal["items"] = agent_items
+                self._remember_terminal_turn(terminal)
+            return terminal
+        return None
+
+    def interrupt_turn(self, thread_id: str, turn_id: str | None = None) -> dict[str, str]:
+        target_turn_id = turn_id or self.active_turn(thread_id)
+        if not target_turn_id:
+            raise KeyError(f"no active turn for thread: {thread_id}")
+        self.request(
+            "turn/interrupt",
+            {"threadId": thread_id, "turnId": target_turn_id},
+        )
+        return {"thread_id": thread_id, "turn_id": target_turn_id}
 
     def request(
         self,
@@ -169,13 +315,30 @@ class CodexAppServerClient:
     def _handle_message(self, message: dict[str, Any]) -> None:
         method = message.get("method")
         if isinstance(method, str):
+            params = message.get("params") if isinstance(message.get("params"), dict) else {}
+            thread_id = params.get("threadId") if isinstance(params.get("threadId"), str) else None
+            turn = params.get("turn") if isinstance(params.get("turn"), dict) else {}
+            turn_id = turn.get("id") if isinstance(turn.get("id"), str) else None
             approval = _approval_from_server_request(message)
             if approval is not None:
                 with self._lock:
                     self._pending_approvals[approval["id"]] = approval
             with self._lock:
+                if method == "turn/started" and thread_id and turn_id:
+                    self._active_turns[thread_id] = turn_id
+                elif method == "turn/completed" and thread_id and self._active_turns.get(thread_id) == turn_id:
+                    self._active_turns.pop(thread_id, None)
                 self._notifications.append(message)
                 self._notifications = self._notifications[-500:]
+            terminal = None
+            if method == "turn/completed" and thread_id:
+                terminal = _terminal_turn_from_turn(thread_id, turn)
+            elif method == "error" and params.get("willRetry") is False:
+                error_turn_id = params.get("turnId") if isinstance(params.get("turnId"), str) else None
+                if thread_id and error_turn_id:
+                    terminal = _terminal_turn_from_error(thread_id, error_turn_id, params.get("error"))
+            if terminal is not None:
+                self._remember_terminal_turn(terminal)
             return
 
         request_id = message.get("id")
@@ -195,6 +358,18 @@ class CodexAppServerClient:
         except OSError as exc:
             raise RuntimeError(f"Codex app-server approval response failed: {exc}") from exc
 
+    def _remember_terminal_turn(self, terminal: dict[str, Any]) -> None:
+        thread_id = terminal["thread_id"]
+        turn_id = terminal["turn_id"]
+        with self._lock:
+            if self._active_turns.get(thread_id) == turn_id:
+                self._active_turns.pop(thread_id, None)
+            key = (thread_id, turn_id)
+            self._terminal_turns[key] = dict(terminal)
+            self._terminal_turns.move_to_end(key)
+            while len(self._terminal_turns) > TERMINAL_TURN_CACHE_SIZE:
+                self._terminal_turns.popitem(last=False)
+
 
 def _find_codex_command() -> str | None:
     return shutil.which("codex.cmd") or shutil.which("codex.exe") or shutil.which("codex")
@@ -209,6 +384,32 @@ def _jsonrpc_error_text(error: Any) -> str:
         if message:
             return str(message)
     return str(error)
+
+
+def _terminal_turn_from_turn(thread_id: str, turn: dict[str, Any]) -> dict[str, Any] | None:
+    turn_id = turn.get("id") if isinstance(turn.get("id"), str) else None
+    status = turn.get("status") if isinstance(turn.get("status"), str) else None
+    if not turn_id or status not in {"completed", "interrupted", "failed"}:
+        return None
+    error = turn.get("error") if isinstance(turn.get("error"), dict) else {}
+    return {
+        "thread_id": thread_id,
+        "turn_id": turn_id,
+        "status": status,
+        "message": error.get("message") if isinstance(error.get("message"), str) else "",
+        "codex_error_info": error.get("codexErrorInfo"),
+    }
+
+
+def _terminal_turn_from_error(thread_id: str, turn_id: str, error: Any) -> dict[str, Any]:
+    error_row = error if isinstance(error, dict) else {}
+    return {
+        "thread_id": thread_id,
+        "turn_id": turn_id,
+        "status": "failed",
+        "message": error_row.get("message") if isinstance(error_row.get("message"), str) else str(error or ""),
+        "codex_error_info": error_row.get("codexErrorInfo"),
+    }
 
 
 def _approval_from_server_request(message: dict[str, Any]) -> dict[str, Any] | None:

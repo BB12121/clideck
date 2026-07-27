@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import platform
 import re
 import subprocess
+import tarfile
+import tempfile
 import time
 import calendar
 from dataclasses import asdict, dataclass, field, replace
@@ -12,11 +15,13 @@ from pathlib import Path
 from typing import Any
 
 from agent_console.config import HostConfig
+from agent_console.resource_binding import ProjectServerBinding
 
 
 SERVERS_FILE = Path("research-terminal-servers.json")
 STATE_FILE = Path("research-terminal-state.json")
 RUNS_DIR = Path("research-runs")
+RESEARCH_STATE_SCHEMA_VERSION = 2
 
 PERMISSION_PROFILES = [
     "plan_only",
@@ -30,10 +35,14 @@ SHARD_STATUSES = {"draft", "ready", "queued", "dispatching", "running", "waiting
 ARTIFACT_STATUSES = {"not_collected", "collected", "partial", "failed"}
 RISK_LEVELS = {"low", "medium", "high"}
 ORCHESTRATION_MODES = {"manual", "suggest_next", "auto_safe", "budgeted_auto"}
-ACTION_STATUSES = {"pending", "completed", "failed", "rejected", "skipped"}
+ARIS_MANAGER_ACCESS_MODES = {"read_only", "workspace_write", "full_access"}
+ARIS_MANAGER_APPROVAL_POLICIES = {"untrusted", "on_request", "never"}
+ACTION_STATUSES = {"pending", "running", "completed", "failed", "rejected", "skipped"}
+OVERNIGHT_SESSION_STATUSES = {"running", "paused", "stopped", "completed", "failed"}
 RESOURCE_GPU_MODES = {"none", "preferred", "required"}
 RESOURCE_PROBE_STATUSES = {"ok", "partial", "failed"}
-SYNC_POLICIES = {"git_only", "git_plus_patch"}
+SYNC_POLICIES = {"git_only", "git_plus_patch", "managed_archive"}
+CODE_SNAPSHOT_SOURCE_KINDS = {"git", "managed_archive"}
 WORKSPACE_PLATFORMS = {"windows", "posix", "unknown"}
 DATASET_SOURCE_TYPES = {"existing_path", "project_script", "dvc", "huggingface", "custom_command"}
 READINESS_STATUSES = {"unknown", "preparing", "ready", "failed", "stale"}
@@ -59,7 +68,23 @@ EVENT_TYPES = {
     "review_verdict",
     "summary_created",
     "monitor_snapshot",
+    "server_inventory",
+    "resource_binding_recomputed",
+    "resource_binding_updated",
+    "manager_turn_started",
+    "manager_turn_failed",
+    "manager_recovery_claimed",
+    "manager_restarted",
     "manager_reconciled",
+    "manager_local_work",
+    "manager_settings_updated",
+    "overnight_started",
+    "overnight_manager_turn_requested",
+    "overnight_manager_turn_start_failed",
+    "overnight_manager_round_completed",
+    "overnight_tick",
+    "overnight_stopped",
+    "controller_permission_migrated",
 }
 PLAN_PATCH_STATUSES = {"proposed", "applied", "rejected"}
 ACTIVE_SHARD_STATUSES = {"dispatching", "running", "waiting", "collecting"}
@@ -97,6 +122,39 @@ DEFAULT_EXCLUDE_PATTERNS = [
     ".git/**",
     ".aris/traces/**",
 ]
+
+PHASE_REQUIRED_SKILLS = {
+    "setup": ["run-experiment"],
+    "research_lit": ["research-lit"],
+    "idea_discovery": ["idea-discovery"],
+    "research_refine": ["research-refine", "experiment-plan"],
+    "experiment_plan": ["experiment-plan"],
+    "smoke_experiment": ["experiment-plan"],
+    "experiment_bridge": ["experiment-bridge"],
+    "run_experiment": ["run-experiment"],
+    "monitor_experiment": ["monitor-experiment"],
+    "analysis": ["analyze-results", "result-to-claim"],
+    "result_analysis": ["analyze-results", "result-to-claim"],
+    "result_to_claim": ["result-to-claim"],
+}
+
+
+def required_skills_for_phase(phase: str) -> list[str]:
+    normalized = re.sub(r"[^a-z0-9]+", "_", (phase or "").strip().lower()).strip("_")
+    exact = PHASE_REQUIRED_SKILLS.get(normalized)
+    if exact is not None:
+        return list(exact)
+    if "analysis" in normalized or "result" in normalized:
+        return ["analyze-results", "result-to-claim"]
+    if "experiment" in normalized or "train" in normalized or "eval" in normalized:
+        return ["run-experiment"]
+    if "idea" in normalized:
+        return ["idea-discovery"]
+    if "refine" in normalized:
+        return ["research-refine"]
+    if "lit" in normalized or "paper" in normalized:
+        return ["research-lit"]
+    return []
 
 
 def now_iso() -> str:
@@ -156,6 +214,10 @@ class ResearchProject:
     orchestration_mode: str = "suggest_next"
     aris_manager_thread_id: str | None = None
     aris_manager_last_turn_id: str | None = None
+    aris_manager_model: str | None = None
+    aris_manager_effort: str | None = None
+    aris_manager_access_mode: str = "workspace_write"
+    aris_manager_approval_policy: str = "on_request"
     local_workspace_id: str | None = None
     active_code_snapshot_id: str | None = None
     dataset_plan_ids: list[str] = field(default_factory=list)
@@ -173,6 +235,18 @@ class ResearchProject:
             orchestration_mode=_choice(_text(row.get("orchestration_mode"), "suggest_next"), ORCHESTRATION_MODES, "orchestration_mode"),
             aris_manager_thread_id=_optional_text(row.get("aris_manager_thread_id")),
             aris_manager_last_turn_id=_optional_text(row.get("aris_manager_last_turn_id")),
+            aris_manager_model=_optional_text(row.get("aris_manager_model")),
+            aris_manager_effort=_optional_text(row.get("aris_manager_effort")),
+            aris_manager_access_mode=_choice(
+                _text(row.get("aris_manager_access_mode"), "workspace_write"),
+                ARIS_MANAGER_ACCESS_MODES,
+                "aris_manager_access_mode",
+            ),
+            aris_manager_approval_policy=_choice(
+                _text(row.get("aris_manager_approval_policy"), "on_request"),
+                ARIS_MANAGER_APPROVAL_POLICIES,
+                "aris_manager_approval_policy",
+            ),
             local_workspace_id=_optional_text(row.get("local_workspace_id")),
             active_code_snapshot_id=_optional_text(row.get("active_code_snapshot_id")),
             dataset_plan_ids=_text_list(row.get("dataset_plan_ids")),
@@ -184,6 +258,86 @@ class ResearchProject:
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["intent"] = self.intent.to_dict()
+        return data
+
+
+@dataclass
+class OvernightPolicy:
+    duration_hours: float = 8.0
+    max_iterations: int = 24
+    poll_interval_seconds: int = 60
+    max_actions_per_tick: int = 4
+    max_consecutive_failures: int = 5
+    max_no_progress_rounds: int = 6
+    auto_full_access: bool = True
+    snapshot_each_round: bool = True
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any] | None) -> "OvernightPolicy":
+        data = row if isinstance(row, dict) else {}
+        duration_hours = _optional_positive_float(data.get("duration_hours", 8.0), "duration_hours")
+        max_iterations = _positive_int(data.get("max_iterations", 24), "max_iterations")
+        poll_interval_seconds = _positive_int(data.get("poll_interval_seconds", 60), "poll_interval_seconds")
+        if poll_interval_seconds < 5:
+            raise ValueError("poll_interval_seconds must be at least 5")
+        return cls(
+            duration_hours=duration_hours or 8.0,
+            max_iterations=max_iterations,
+            poll_interval_seconds=poll_interval_seconds,
+            max_actions_per_tick=_positive_int(data.get("max_actions_per_tick", 4), "max_actions_per_tick"),
+            max_consecutive_failures=_positive_int(
+                data.get("max_consecutive_failures", 5), "max_consecutive_failures"
+            ),
+            max_no_progress_rounds=_positive_int(data.get("max_no_progress_rounds", 6), "max_no_progress_rounds"),
+            auto_full_access=_bool(data.get("auto_full_access"), True, "auto_full_access"),
+            snapshot_each_round=_bool(data.get("snapshot_each_round"), True, "snapshot_each_round"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class OvernightSession:
+    id: str
+    project_id: str
+    status: str = "running"
+    policy: OvernightPolicy = field(default_factory=OvernightPolicy)
+    started_at: str = field(default_factory=now_iso)
+    ends_at: str = ""
+    iteration: int = 0
+    consecutive_failures: int = 0
+    no_progress_rounds: int = 0
+    last_action: str = ""
+    last_error: str | None = None
+    last_tick_at: str | None = None
+    stop_reason: str | None = None
+    created_at: str = field(default_factory=now_iso)
+    updated_at: str = field(default_factory=now_iso)
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any]) -> "OvernightSession":
+        return cls(
+            id=_required_text(row.get("id"), "id"),
+            project_id=_required_text(row.get("project_id"), "project_id"),
+            status=_choice(_text(row.get("status"), "running"), OVERNIGHT_SESSION_STATUSES, "status"),
+            policy=OvernightPolicy.from_dict(row.get("policy") if isinstance(row.get("policy"), dict) else None),
+            started_at=_text(row.get("started_at"), now_iso()),
+            ends_at=_required_text(row.get("ends_at"), "ends_at"),
+            iteration=_non_negative_int(row.get("iteration", 0), "iteration"),
+            consecutive_failures=_non_negative_int(row.get("consecutive_failures", 0), "consecutive_failures"),
+            no_progress_rounds=_non_negative_int(row.get("no_progress_rounds", 0), "no_progress_rounds"),
+            last_action=_text(row.get("last_action"), ""),
+            last_error=_optional_text(row.get("last_error")),
+            last_tick_at=_optional_text(row.get("last_tick_at")),
+            stop_reason=_optional_text(row.get("stop_reason")),
+            created_at=_text(row.get("created_at"), now_iso()),
+            updated_at=_text(row.get("updated_at"), now_iso()),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["policy"] = self.policy.to_dict()
         return data
 
 
@@ -340,27 +494,47 @@ class CodeSnapshot:
     id: str
     project_id: str
     workspace_id: str
-    git_remote: str
-    commit: str
+    git_remote: str | None = None
+    commit: str | None = None
     branch: str | None = None
     dirty_patch_path: str | None = None
     dirty_patch_sha256: str | None = None
     sync_policy: str = "git_only"
+    source_kind: str = "git"
+    manifest_path: str | None = None
+    archive_path: str | None = None
+    archive_sha256: str | None = None
+    content_sha256: str | None = None
     created_at: str = field(default_factory=now_iso)
     created_by_event_id: str | None = None
 
     @classmethod
     def from_dict(cls, row: dict[str, Any]) -> "CodeSnapshot":
+        source_kind = _choice(
+            _text(row.get("source_kind"), "managed_archive" if row.get("archive_path") else "git"),
+            CODE_SNAPSHOT_SOURCE_KINDS,
+            "source_kind",
+        )
+        git_remote = _optional_text(row.get("git_remote"))
+        commit = _optional_text(row.get("commit"))
+        if source_kind == "git":
+            git_remote = _required_text(git_remote, "git_remote")
+            commit = _required_text(commit, "commit")
         return cls(
             id=_required_text(row.get("id"), "id"),
             project_id=_required_text(row.get("project_id"), "project_id"),
             workspace_id=_required_text(row.get("workspace_id"), "workspace_id"),
-            git_remote=_required_text(row.get("git_remote"), "git_remote"),
-            commit=_required_text(row.get("commit"), "commit"),
+            git_remote=git_remote,
+            commit=commit,
             branch=_optional_text(row.get("branch")),
             dirty_patch_path=_optional_text(row.get("dirty_patch_path")),
             dirty_patch_sha256=_optional_text(row.get("dirty_patch_sha256")),
             sync_policy=_choice(_text(row.get("sync_policy"), "git_only"), SYNC_POLICIES, "sync_policy"),
+            source_kind=source_kind,
+            manifest_path=_optional_text(row.get("manifest_path")),
+            archive_path=_optional_text(row.get("archive_path")),
+            archive_sha256=_optional_text(row.get("archive_sha256")),
+            content_sha256=_optional_text(row.get("content_sha256")),
             created_at=_text(row.get("created_at"), now_iso()),
             created_by_event_id=_optional_text(row.get("created_by_event_id")),
         )
@@ -458,6 +632,7 @@ class ResearchServer:
     codex_command: str = "codex"
     allow_full_access_codex: bool = False
     permission_ceiling: str = "auto_safe_tasks"
+    permission_inherits_project: bool = False
     max_concurrent_shards: int = 1
     tags: list[str] = field(default_factory=list)
     enabled: bool = True
@@ -476,6 +651,7 @@ class ResearchServer:
             codex_command=_text(row.get("codex_command"), "codex"),
             allow_full_access_codex=_bool(row.get("allow_full_access_codex"), False, "allow_full_access_codex"),
             permission_ceiling=_permission_profile(row.get("permission_ceiling"), "permission_ceiling"),
+            permission_inherits_project=_bool(row.get("permission_inherits_project"), False, "permission_inherits_project"),
             max_concurrent_shards=_positive_int(row.get("max_concurrent_shards", 1), "max_concurrent_shards"),
             tags=_text_list(row.get("tags")),
             enabled=_bool(row.get("enabled"), True, "enabled"),
@@ -627,11 +803,52 @@ class ResearchResourceSnapshot:
 
 
 @dataclass
+class ServerInventorySnapshot:
+    server_id: str
+    server_label: str
+    roots: list[str] = field(default_factory=list)
+    code_candidates: list[dict[str, Any]] = field(default_factory=list)
+    dataset_candidates: list[dict[str, Any]] = field(default_factory=list)
+    environments: list[dict[str, Any]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    probe_status: str = "ok"
+    observed_at: str = field(default_factory=now_iso)
+    error: str | None = None
+
+    @classmethod
+    def from_dict(cls, row: dict[str, Any]) -> "ServerInventorySnapshot":
+        return cls(
+            server_id=_required_text(row.get("server_id"), "server_id"),
+            server_label=_text(row.get("server_label"), _text(row.get("server_id"), "server")),
+            roots=_text_list(row.get("roots")),
+            code_candidates=[dict(item) for item in row.get("code_candidates", []) if isinstance(item, dict)]
+            if isinstance(row.get("code_candidates"), list)
+            else [],
+            dataset_candidates=[dict(item) for item in row.get("dataset_candidates", []) if isinstance(item, dict)]
+            if isinstance(row.get("dataset_candidates"), list)
+            else [],
+            environments=[dict(item) for item in row.get("environments", []) if isinstance(item, dict)]
+            if isinstance(row.get("environments"), list)
+            else [],
+            warnings=_text_list(row.get("warnings")),
+            probe_status=_choice(_text(row.get("probe_status"), "ok"), RESOURCE_PROBE_STATUSES, "probe_status"),
+            observed_at=_text(row.get("observed_at"), now_iso()),
+            error=_optional_text(row.get("error")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class SchedulerDecision:
     shard_id: str
     decision: str
     server_id: str | None = None
     score: float = 0.0
+    permission_profile: str | None = None
+    requires_approval: bool = False
+    hard_confirmations: list[str] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)
     blocking_reasons: list[str] = field(default_factory=list)
 
@@ -642,6 +859,9 @@ class SchedulerDecision:
             decision=_choice(_text(row.get("decision"), "hold"), SCHEDULER_DECISIONS, "decision"),
             server_id=_optional_text(row.get("server_id")),
             score=float(row.get("score")) if isinstance(row.get("score"), (int, float)) and not isinstance(row.get("score"), bool) else 0.0,
+            permission_profile=_optional_text(row.get("permission_profile")),
+            requires_approval=_bool(row.get("requires_approval"), False, "requires_approval"),
+            hard_confirmations=_text_list(row.get("hard_confirmations")),
             reasons=_text_list(row.get("reasons")),
             blocking_reasons=_text_list(row.get("blocking_reasons")),
         )
@@ -661,8 +881,10 @@ class ResearchShard:
     server_id: str | None = None
     screen_session: str | None = None
     remote_cwd: str | None = None
+    worker_lifecycle_path: str | None = None
     prompt: str = ""
     expected_artifacts: list[str] = field(default_factory=list)
+    required_skills: list[str] = field(default_factory=list)
     depends_on: list[str] = field(default_factory=list)
     resource_request: ResourceRequest = field(default_factory=ResourceRequest)
     artifact_status: str = "not_collected"
@@ -674,18 +896,21 @@ class ResearchShard:
 
     @classmethod
     def from_dict(cls, row: dict[str, Any]) -> "ResearchShard":
+        phase = _required_text(row.get("phase"), "phase")
         return cls(
             id=_required_text(row.get("id"), "id"),
             run_id=_required_text(row.get("run_id"), "run_id"),
             title=_required_text(row.get("title"), "title"),
-            phase=_required_text(row.get("phase"), "phase"),
+            phase=phase,
             status=_choice(_text(row.get("status"), "draft"), SHARD_STATUSES, "status"),
             risk=_choice(_text(row.get("risk"), "low"), RISK_LEVELS, "risk"),
             server_id=_optional_text(row.get("server_id")),
             screen_session=_optional_text(row.get("screen_session")),
             remote_cwd=_optional_text(row.get("remote_cwd")),
+            worker_lifecycle_path=_optional_text(row.get("worker_lifecycle_path")),
             prompt=_text(row.get("prompt"), ""),
             expected_artifacts=_text_list(row.get("expected_artifacts")),
+            required_skills=_text_list(row.get("required_skills")) or required_skills_for_phase(phase),
             depends_on=_text_list(row.get("depends_on")),
             resource_request=ResourceRequest.from_dict(row.get("resource_request") if isinstance(row.get("resource_request"), dict) else None),
             artifact_status=_choice(_text(row.get("artifact_status"), "not_collected"), ARTIFACT_STATUSES, "artifact_status"),
@@ -698,6 +923,7 @@ class ResearchShard:
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        data["required_skills"] = list(self.required_skills or required_skills_for_phase(self.phase))
         data["resource_request"] = self.resource_request.to_dict()
         return data
 
@@ -758,6 +984,12 @@ def effective_permission(
     )
 
 
+def effective_server_permission_ceiling(run_profile: str, server: ResearchServer) -> str:
+    if server.permission_inherits_project:
+        return permission_profile_from_payload(run_profile, "ask_before_dispatch")
+    return permission_profile_from_payload(server.permission_ceiling, "auto_safe_tasks")
+
+
 def build_research_plan_preview(
     run: ResearchRun,
     servers: list[ResearchServer],
@@ -802,7 +1034,7 @@ def build_research_plan_preview(
             warnings.append(f"no enabled server available for {spec['phase']}")
         decision = effective_permission(
             run.permission_profile,
-            server.permission_ceiling if server else "plan_only",
+            effective_server_permission_ceiling(run.permission_profile, server) if server else "plan_only",
             spec["risk"],
             server,
             launch_full_access=False,
@@ -1063,12 +1295,18 @@ def _shard_spec(
 
 def render_shard_prompt(run: ResearchRun, shard: ResearchShard, assignment: str | None = None) -> str:
     artifacts = "\n".join(f"- {path}" for path in shard.expected_artifacts) or "- Standard ARIS artifacts from the assigned workflow"
+    required_skills = shard.required_skills or required_skills_for_phase(shard.phase)
+    skill_lines = "\n".join(f"- ${name}" for name in required_skills) or "- No phase-specific skill was declared"
     task = assignment or shard.title
     return (
         f"You are shard {shard.id} for Research Run {run.id}.\n\n"
         f"Objective:\n{run.objective}\n\n"
         f"Assignment:\n{task}\n\n"
-        "Use ARIS as the main workflow system. Prefer the named skills and workflows implied by this phase.\n\n"
+        "Use ARIS as the main workflow system.\n\n"
+        f"Required ARIS skills:\n{skill_lines}\n"
+        "Invoke the required ARIS skills explicitly before doing the assigned work. Follow their local SKILL.md instructions.\n"
+        "Do not broaden the assignment, re-plan the whole research project, audit unrelated experiments, or create unrelated artifacts.\n"
+        "If the assignment is blocked or ambiguous, record the blocker in the expected artifacts instead of switching to another research direction.\n\n"
         f"Phase:\n{shard.phase}\n\n"
         f"Remote working directory:\n{shard.remote_cwd or '~'}\n"
         "Use the existing remote working directory. Do not rsync, sync full workspaces, or create isolated workspaces; the first beta must not create isolated workspaces.\n"
@@ -1096,12 +1334,12 @@ def create_setup_shard(
     project_id: str,
     run: ResearchRun,
     server: ResearchServer,
-    code_snapshot: CodeSnapshot,
+    code_snapshot: CodeSnapshot | None,
     dataset_plans: list[DatasetPlan],
     local_workspace_root: str | None = None,
 ) -> tuple[ResearchShard, ServerReadiness]:
     del local_workspace_root
-    if code_snapshot.project_id != project_id:
+    if code_snapshot is not None and code_snapshot.project_id != project_id:
         raise ValueError("code snapshot belongs to a different project")
     for plan in dataset_plans:
         if plan.project_id != project_id:
@@ -1130,6 +1368,7 @@ def create_setup_shard(
         remote_cwd=remote_workspace,
         prompt=prompt,
         expected_artifacts=artifacts,
+        required_skills=["run-experiment"],
         permission_profile=server.permission_ceiling,
         hard_confirmations=_setup_hard_confirmations(dataset_plans, code_snapshot),
         resource_request=ResourceRequest(kind="setup", gpu="none", estimated_hours=0.25, min_disk_free_gb=5),
@@ -1138,7 +1377,7 @@ def create_setup_shard(
         project_id=project_id,
         server_id=server.id,
         remote_workspace=remote_workspace,
-        code_snapshot_id=code_snapshot.id,
+        code_snapshot_id=code_snapshot.id if code_snapshot else None,
         dataset_plan_ids=[plan.id for plan in dataset_plans],
         status="preparing",
         code_status="unknown",
@@ -1157,7 +1396,7 @@ def render_setup_shard_prompt(
     shard_id: str,
     server: ResearchServer,
     remote_workspace: str,
-    code_snapshot: CodeSnapshot,
+    code_snapshot: CodeSnapshot | None,
     dataset_plans: list[DatasetPlan],
     expected_artifacts: list[str],
 ) -> str:
@@ -1178,6 +1417,38 @@ def render_setup_shard_prompt(
         dataset_lines.append("- No dataset plans declared; record this in DATA_REPORT.md.")
     artifacts = "\n".join(f"- {path}" for path in expected_artifacts)
     env_setup = server.env_setup or "No server env_setup command declared; inspect and report the environment."
+    if code_snapshot is None:
+        code_snapshot_lines = (
+            "- source: accepted existing server workspace\n"
+            f"- path: {remote_workspace}\n"
+            "- local snapshot: none; validate the existing server code in place"
+        )
+        code_setup_instruction = (
+            "Inspect and validate the accepted existing server workspace in place; do not clone, fetch, "
+            "or overwrite it. Keep datasets outside this code workspace."
+        )
+    elif code_snapshot.source_kind == "managed_archive":
+        code_snapshot_lines = (
+            "- source: managed archive\n"
+            f"- snapshot: {code_snapshot.id}\n"
+            f"- content sha256: {code_snapshot.content_sha256 or '-'}\n"
+            "- deployment: CliDeck already extracted this snapshot into the remote workspace"
+        )
+        code_setup_instruction = (
+            "Validate the deployed managed archive in place; do not clone or fetch a repository. "
+            "Keep datasets outside this code workspace."
+        )
+    else:
+        code_snapshot_lines = (
+            f"- remote: {code_snapshot.git_remote}\n"
+            f"- branch: {code_snapshot.branch or '-'}\n"
+            f"- commit: {code_snapshot.commit}\n"
+            f"- sync policy: {code_snapshot.sync_policy}\n"
+            f"- dirty patch: {code_snapshot.dirty_patch_path or 'none'}"
+        )
+        code_setup_instruction = (
+            "Clone or fetch the repo, checkout the commit, and apply the patch only if the snapshot says so."
+        )
     return (
         f"You are setup shard {shard_id} for research project {project_id}.\n\n"
         f"Project objective:\n{run.objective}\n\n"
@@ -1185,25 +1456,25 @@ def render_setup_shard_prompt(
         "Do not use any Windows path. Do not reference the local control machine path. Do not rsync or copy full workspaces.\n"
         "Create or validate only the declared Linux remote workspace.\n\n"
         "Code snapshot:\n"
-        f"- remote: {code_snapshot.git_remote}\n"
-        f"- branch: {code_snapshot.branch or '-'}\n"
-        f"- commit: {code_snapshot.commit}\n"
-        f"- sync policy: {code_snapshot.sync_policy}\n"
-        f"- dirty patch: {code_snapshot.dirty_patch_path or 'none'}\n\n"
+        f"{code_snapshot_lines}\n\n"
         "Dataset plans:\n"
         + "\n".join(dataset_lines)
         + "\n\n"
         f"Environment setup hint:\n{env_setup}\n\n"
-        "Prepare this Linux server for later experiment shards. Clone or fetch the repo, checkout the commit, apply the patch only if the snapshot says so, materialize or validate datasets only inside declared target paths, inspect the Python/CUDA environment, and run a small smoke check if one is obvious and safe.\n\n"
+        "Required ARIS skill:\n- $run-experiment\n"
+        "Invoke $run-experiment and follow its local SKILL.md instructions for this bounded setup assignment. "
+        "Do not re-plan the whole research project, audit unrelated experiments, or create unrelated artifacts.\n\n"
+        f"Prepare this Linux server for later experiment shards. {code_setup_instruction} "
+        "Materialize or validate datasets only inside declared target paths, inspect the Python/CUDA environment, and run a small smoke check if one is obvious and safe.\n\n"
         "Expected reports:\n"
         f"{artifacts}\n\n"
         "Write setup/status.json with keys status, code_status, data_status, env_status, smoke_status, error. Valid status values are ready or failed. Keep reports concise and do not include secrets, dataset contents, checkpoints, model weights, or large logs."
     )
 
 
-def _setup_hard_confirmations(dataset_plans: list[DatasetPlan], code_snapshot: CodeSnapshot) -> list[str]:
+def _setup_hard_confirmations(dataset_plans: list[DatasetPlan], code_snapshot: CodeSnapshot | None) -> list[str]:
     confirmations: list[str] = []
-    if code_snapshot.sync_policy == "git_plus_patch":
+    if code_snapshot is not None and code_snapshot.sync_policy == "git_plus_patch":
         confirmations.append("apply_dirty_patch")
     if any(plan.source_type == "custom_command" for plan in dataset_plans):
         confirmations.append("custom_dataset_command")
@@ -1259,6 +1530,15 @@ def schedule_research_shards(
     readiness_by_server = {row.server_id: row for row in readiness or []}
     use_readiness_gate = readiness is not None
     enabled_servers = [server for server in servers if server.enabled]
+    reserved_slots = {
+        server.id: max(
+            active_shard_count(server.id, shards),
+            snapshot_by_server.get(server.id).active_research_shards
+            if snapshot_by_server.get(server.id) is not None
+            else 0,
+        )
+        for server in enabled_servers
+    }
     decisions: list[SchedulerDecision] = []
     for shard in shards:
         if shard.status in {"running", "dispatching", "completed", "collected", "failed"}:
@@ -1274,6 +1554,9 @@ def schedule_research_shards(
         candidates: list[SchedulerDecision] = []
         hold_reasons: list[str] = []
         for server in enabled_servers:
+            if reserved_slots.get(server.id, 0) >= server.max_concurrent_shards:
+                hold_reasons.append("server concurrency limit reached")
+                continue
             readiness_block = server_readiness_block(shard, server, readiness_by_server) if use_readiness_gate else None
             if readiness_block:
                 candidates.append(
@@ -1295,7 +1578,7 @@ def schedule_research_shards(
                 continue
             permission = effective_permission(
                 run.permission_profile,
-                server.permission_ceiling,
+                effective_server_permission_ceiling(run.permission_profile, server),
                 shard.risk,
                 server,
                 launch_full_access=server.codex_command == "codex --dangerously-bypass-approvals-and-sandbox",
@@ -1306,6 +1589,9 @@ def schedule_research_shards(
                         shard_id=shard.id,
                         decision="blocked",
                         server_id=server.id,
+                        permission_profile=permission.effective_profile,
+                        requires_approval=permission.requires_approval,
+                        hard_confirmations=list(permission.hard_confirmations),
                         reasons=permission.reasons,
                         blocking_reasons=permission.hard_confirmations or permission.reasons,
                     )
@@ -1317,10 +1603,24 @@ def schedule_research_shards(
                 decision = "ask"
             else:
                 decision = "ready"
-            candidates.append(SchedulerDecision(shard_id=shard.id, decision=decision, server_id=server.id, score=score, reasons=reasons))
+            candidates.append(
+                SchedulerDecision(
+                    shard_id=shard.id,
+                    decision=decision,
+                    server_id=server.id,
+                    score=score,
+                    permission_profile=permission.effective_profile,
+                    requires_approval=permission.requires_approval,
+                    hard_confirmations=list(permission.hard_confirmations),
+                    reasons=reasons,
+                )
+            )
         if candidates:
             candidates.sort(key=lambda row: row.score, reverse=True)
-            decisions.append(candidates[0])
+            selected = candidates[0]
+            decisions.append(selected)
+            if selected.decision in {"ready", "ask"} and selected.server_id:
+                reserved_slots[selected.server_id] = reserved_slots.get(selected.server_id, 0) + 1
         else:
             reason = "no enabled server" if not enabled_servers else "no eligible server"
             unique_blocks = sorted(set(hold_reasons or [reason]))
@@ -1635,6 +1935,7 @@ def build_research_project_memory(
                 "shard_id": action.shard_id,
                 "reason": action.reason,
                 "error": action.error,
+                "overnight_attempt_id": action.payload.get("overnight_attempt_id"),
                 "created_at": action.created_at,
                 "updated_at": action.updated_at,
                 "completed_at": action.completed_at,
@@ -1724,6 +2025,10 @@ def build_aris_workflow_state(
         shard.status in {"completed", "failed"} and shard.artifact_status in {"not_collected", "failed", "partial"}
         for shard in shards
     )
+    blocking_uncollected = any(
+        shard.status in {"completed", "failed"} and shard.artifact_status in {"not_collected", "partial"}
+        for shard in shards
+    )
 
     if "experiment_plan" in shard_phases and loop_stage in {"server_readiness", "resource_probe", "dispatch_review", "experiment_planning"}:
         workflow = "experiment_plan"
@@ -1752,7 +2057,7 @@ def build_aris_workflow_state(
         phase = "monitor_experiment"
         gate = "wait_for_completion"
         deliverables = ["runs/EXPERIMENT_TRACKER.md", "results/raw_artifacts/"]
-    elif loop_stage in {"collect_results"} or finished_uncollected:
+    elif loop_stage in {"collect_results"} or blocking_uncollected or (finished_uncollected and not collected_unanalyzed and not analyzed):
         workflow = "execution"
         phase = "collect_artifacts"
         gate = "collect_results"
@@ -2012,16 +2317,32 @@ def build_research_loop_status(
     shards: list[ResearchShard],
     servers: list[ResearchServer],
     next_actions: list[dict[str, Any]],
+    resource_bindings: list[ProjectServerBinding] | None = None,
     analysis_memory: list[dict[str, Any]] | None = None,
     pending_actions: list[ResearchAction] | None = None,
 ) -> dict[str, Any]:
     enabled_servers = [server for server in servers if server.enabled]
+    enabled_server_ids = {server.id for server in enabled_servers}
+    existing_code_bindings = [
+        binding
+        for binding in resource_bindings or []
+        if binding.server_id in enabled_server_ids
+        and binding.status == "accepted"
+        and binding.code_mode == "reuse_existing"
+        and bool(binding.code_path)
+    ]
+    existing_server_code = bool(existing_code_bindings)
     ready_servers = [row for row in readiness if row.status == "ready"]
     active_shards = [shard for shard in shards if shard.status in ACTIVE_SHARD_STATUSES]
     finished_uncollected = [
         shard
         for shard in shards
         if shard.status in {"completed", "failed"} and shard.artifact_status in {"not_collected", "failed", "partial"}
+    ]
+    blocking_uncollected = [
+        shard
+        for shard in shards
+        if shard.status in {"completed", "failed"} and shard.artifact_status in {"not_collected", "partial"}
     ]
     analyzed_shard_ids = {
         str(row.get("shard_id"))
@@ -2049,6 +2370,8 @@ def build_research_loop_status(
         "workspace_bound": workspace is not None,
         "workspace_error": workspace.inspection_error if workspace else None,
         "code_snapshot_id": code_snapshot.id if code_snapshot else None,
+        "code_source": "existing_server_binding" if existing_server_code else "code_snapshot" if code_snapshot else None,
+        "existing_code_bindings": len(existing_code_bindings),
         "dataset_plans": len(dataset_plans),
         "enabled_servers": len(enabled_servers),
         "ready_servers": len(ready_servers),
@@ -2130,7 +2453,7 @@ def build_research_loop_status(
             ["workspace"],
             [_loop_recommendation("inspect_workspace", "Inspect local workspace", "bind or inspect the local project root for this research project")],
         )
-    if workspace.inspection_error or not workspace.git_remote or not workspace.git_commit:
+    if (workspace.inspection_error or not workspace.git_remote or not workspace.git_commit) and not existing_server_code:
         reason = workspace.inspection_error or "workspace is missing git remote or commit information"
         return response(
             "workspace_setup",
@@ -2138,7 +2461,7 @@ def build_research_loop_status(
             ["workspace"],
             [_loop_recommendation("inspect_workspace", "Inspect local workspace", reason)],
         )
-    if code_snapshot is None:
+    if code_snapshot is None and not existing_server_code:
         return response(
             "code_snapshot",
             "Create a code snapshot so remote workers know the exact reproduction state.",
@@ -2163,9 +2486,9 @@ def build_research_loop_status(
             [],
             recommendations,
         )
-    if finished_uncollected or first_matching_actions("collect_artifacts"):
+    if blocking_uncollected:
         recommendations = first_matching_actions("collect_artifacts") or [
-            _loop_recommendation("collect_artifacts", "Collect shard artifacts", f"{finished_uncollected[0].id} finished and needs artifact collection")
+            _loop_recommendation("collect_artifacts", "Collect shard artifacts", f"{blocking_uncollected[0].id} finished and needs artifact collection")
         ]
         return response(
             "collect_results",
@@ -2183,8 +2506,21 @@ def build_research_loop_status(
             [],
             recommendations,
         )
-    if (analysis_memory or first_matching_actions("plan_followups")) and shards:
-        recommendations = first_matching_actions("plan_followups") or [
+    followup_actions = first_matching_actions("plan_followups")
+    followup_source_ids = {
+        action["shard_id"]
+        for action in followup_actions
+        if isinstance(action.get("shard_id"), str) and action.get("shard_id")
+    }
+    latest_analysis_shard_id = _optional_text(_latest_analysis_memory_row(analysis_memory or []).get("shard_id"))
+    if latest_analysis_shard_id:
+        followup_source_ids.add(latest_analysis_shard_id)
+    followups_already_planned = bool(
+        followup_source_ids
+        and any(followup_source_ids.intersection(shard.depends_on) for shard in shards)
+    )
+    if (analysis_memory or followup_actions) and shards and not followups_already_planned:
+        recommendations = followup_actions or [
             _loop_recommendation("plan_followups", "Plan follow-up experiments", "analysis memory is ready for the next research iteration")
         ]
         return response(
@@ -2216,6 +2552,16 @@ def build_research_loop_status(
             "Schedulable shards are waiting for dispatch review and permission confirmation.",
             [],
             dispatch_actions,
+        )
+    if finished_uncollected or first_matching_actions("collect_artifacts"):
+        recommendations = first_matching_actions("collect_artifacts") or [
+            _loop_recommendation("collect_artifacts", "Collect shard artifacts", f"{finished_uncollected[0].id} artifact collection can be retried")
+        ]
+        return response(
+            "collect_results",
+            "Artifact collection failed previously and can be retried before further planning.",
+            ["artifacts"],
+            recommendations,
         )
     if not shards:
         return response(
@@ -2292,6 +2638,11 @@ def build_research_next_actions(
         for row in analysis_memory or []
         if isinstance(row, dict) and row.get("shard_id")
     }
+    planned_followup_source_ids = {
+        dependency_id
+        for shard in shards
+        for dependency_id in shard.depends_on
+    }
     actions: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
 
@@ -2350,7 +2701,7 @@ def build_research_next_actions(
                 priority=20,
                 title="Monitor running shard",
             )
-        if shard.status in {"completed", "failed"} and shard.artifact_status in {"not_collected", "failed", "partial"}:
+        if shard.status in {"completed", "failed"} and shard.artifact_status in {"not_collected", "partial"}:
             add_action(
                 "collect_artifacts",
                 shard_id=shard.id,
@@ -2359,7 +2710,12 @@ def build_research_next_actions(
                 priority=25,
                 title="Collect shard artifacts",
             )
-        if shard.artifact_status == "collected" and shard.status in {"completed", "collected"} and shard.id in analyzed_shard_ids:
+        if (
+            shard.artifact_status == "collected"
+            and shard.status in {"completed", "collected"}
+            and shard.id in analyzed_shard_ids
+            and shard.id not in planned_followup_source_ids
+        ):
             add_action(
                 "plan_followups",
                 shard_id=shard.id,
@@ -2368,7 +2724,11 @@ def build_research_next_actions(
                 priority=34,
                 title="Plan follow-up experiments",
             )
-        elif shard.artifact_status == "collected" and shard.status in {"completed", "collected"}:
+        elif (
+            shard.artifact_status == "collected"
+            and shard.status in {"completed", "collected"}
+            and shard.id not in analyzed_shard_ids
+        ):
             add_action(
                 "analyze_results",
                 shard_id=shard.id,
@@ -2395,7 +2755,6 @@ def build_research_next_actions(
             target_server_id = decision.server_id or (shard.server_id if shard else None) or _first_enabled_server_id(enabled_servers)
             add_action(
                 "probe_resources",
-                shard_id=decision.shard_id,
                 server_id=target_server_id,
                 reason=reason_text,
                 priority=50,
@@ -2530,14 +2889,27 @@ def _gpu_summary(snapshot: ResearchResourceSnapshot | None) -> str:
     return ", ".join(parts)
 
 
-def append_research_message(run_id: str, role: str, text: str, runs_dir: Path | None = None) -> dict[str, Any]:
+def append_research_message(
+    run_id: str,
+    role: str,
+    text: str,
+    runs_dir: Path | None = None,
+    *,
+    message_id: str | None = None,
+) -> dict[str, Any]:
     if role not in {"user", "assistant", "system"}:
         raise ValueError("role must be user, assistant, or system")
     if not isinstance(text, str) or not text.strip():
         raise ValueError("text must be a non-empty string")
-    row = {"created_at": now_iso(), "role": role, "text": text}
     path = _conversation_path(run_id, runs_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(message_id, str) and message_id:
+        for existing in load_research_messages(run_id, runs_dir):
+            if existing.get("id") == message_id:
+                return existing
+    row = {"created_at": now_iso(), "role": role, "text": text}
+    if isinstance(message_id, str) and message_id:
+        row["id"] = message_id
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(row, sort_keys=True) + "\n")
     return row
@@ -2591,6 +2963,10 @@ def code_snapshot_id(project_id: str) -> str:
 
 def code_snapshot_patch_relative_dir(project_id: str) -> Path:
     return Path("projects") / slugify(_required_text(project_id, "project_id"), "project") / "patches"
+
+
+def code_snapshot_managed_relative_dir(project_id: str) -> Path:
+    return Path("projects") / slugify(_required_text(project_id, "project_id"), "project") / "snapshots"
 
 
 def dataset_plan_id(project_id: str, label: str) -> str:
@@ -2726,6 +3102,168 @@ def create_code_snapshot(
     )
 
 
+MANAGED_SNAPSHOT_EXCLUDED_DIRS = {
+    ".cache",
+    ".git",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".tox",
+    ".venv",
+    "__pycache__",
+    "checkpoints",
+    "data",
+    "datasets",
+    "env",
+    "node_modules",
+    "outputs",
+    "runs",
+    "venv",
+    "wandb",
+}
+
+
+def _git_managed_snapshot_paths(root: Path) -> list[Path] | None:
+    try:
+        git_root = Path(_run_git(root, ["rev-parse", "--show-toplevel"])).resolve()
+        if git_root != root.resolve():
+            return None
+        output = _run_git_bytes(
+            root,
+            ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError, ValueError):
+        return None
+
+    paths = []
+    for raw_path in output.split(b"\0"):
+        if not raw_path:
+            continue
+        relative = Path(raw_path.decode("utf-8"))
+        if relative.is_absolute() or ".." in relative.parts:
+            continue
+        paths.append(relative)
+    return sorted(set(paths), key=lambda path: path.as_posix())
+
+
+def create_managed_code_snapshot(
+    project_id: str,
+    workspace: LocalWorkspace,
+    snapshots_dir: Path,
+    *,
+    max_file_bytes: int = 64 * 1024 * 1024,
+    max_total_bytes: int = 1024 * 1024 * 1024,
+    created_by_event_id: str | None = None,
+) -> CodeSnapshot:
+    normalized_project_id = _required_text(project_id, "project_id")
+    if workspace.project_id != normalized_project_id:
+        raise ValueError("workspace belongs to a different project")
+    root = Path(workspace.local_root).expanduser()
+    if not root.exists() or not root.is_dir():
+        raise ValueError(f"local_root is not a directory: {root}")
+    if max_file_bytes < 1 or max_total_bytes < 1:
+        raise ValueError("managed snapshot size limits must be positive")
+
+    included: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+    total_bytes = 0
+
+    def include_file(path: Path, relative: str) -> None:
+        nonlocal total_bytes
+        if path.is_symlink():
+            excluded.append({"path": relative, "reason": "symlink"})
+            return
+        if not path.is_file():
+            excluded.append({"path": relative, "reason": "not_regular_file"})
+            return
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            excluded.append({"path": relative, "reason": f"unreadable: {exc}"})
+            return
+        if size > max_file_bytes:
+            excluded.append({"path": relative, "reason": "file_too_large", "size": size})
+            return
+        total_bytes += size
+        if total_bytes > max_total_bytes:
+            raise ValueError(f"managed snapshot exceeds total size limit of {max_total_bytes} bytes")
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        included.append({"path": relative, "size": size, "sha256": digest.hexdigest()})
+
+    git_paths = _git_managed_snapshot_paths(root)
+    if git_paths is not None:
+        for relative_path in git_paths:
+            relative = relative_path.as_posix()
+            excluded_parent = next(
+                (part for part in relative_path.parts[:-1] if part in MANAGED_SNAPSHOT_EXCLUDED_DIRS),
+                None,
+            )
+            if excluded_parent is not None:
+                excluded.append({"path": relative, "reason": "excluded_directory"})
+                continue
+            include_file(root / relative_path, relative)
+    else:
+        for current_root, directory_names, file_names in os.walk(root, topdown=True, followlinks=False):
+            current = Path(current_root)
+            kept_directories = []
+            for name in sorted(directory_names):
+                path = current / name
+                relative = path.relative_to(root).as_posix()
+                if name in MANAGED_SNAPSHOT_EXCLUDED_DIRS:
+                    excluded.append({"path": relative, "reason": "excluded_directory"})
+                elif path.is_symlink():
+                    excluded.append({"path": relative, "reason": "symlink"})
+                else:
+                    kept_directories.append(name)
+            directory_names[:] = kept_directories
+            for name in sorted(file_names):
+                path = current / name
+                include_file(path, path.relative_to(root).as_posix())
+
+    included.sort(key=lambda row: row["path"])
+    excluded.sort(key=lambda row: row["path"])
+    content_bytes = json.dumps(included, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    content_sha256 = hashlib.sha256(content_bytes).hexdigest()
+    snapshot_id = code_snapshot_id(normalized_project_id)
+    target_dir = snapshots_dir / snapshot_id
+    target_dir.mkdir(parents=True, exist_ok=False)
+    archive_file = target_dir / "workspace.tar.gz"
+    with tarfile.open(archive_file, "w:gz") as archive:
+        for row in included:
+            archive.add(root / row["path"], arcname=row["path"], recursive=False)
+    archive_sha256 = hashlib.sha256(archive_file.read_bytes()).hexdigest()
+    relative_dir = code_snapshot_managed_relative_dir(normalized_project_id) / snapshot_id
+    manifest = {
+        "version": 1,
+        "snapshot_id": snapshot_id,
+        "project_id": normalized_project_id,
+        "content_sha256": content_sha256,
+        "archive_sha256": archive_sha256,
+        "included_bytes": total_bytes,
+        "included": included,
+        "excluded": excluded,
+        "created_at": now_iso(),
+    }
+    (target_dir / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    return CodeSnapshot(
+        id=snapshot_id,
+        project_id=normalized_project_id,
+        workspace_id=workspace.id,
+        source_kind="managed_archive",
+        sync_policy="managed_archive",
+        manifest_path=(relative_dir / "manifest.json").as_posix(),
+        archive_path=(relative_dir / "workspace.tar.gz").as_posix(),
+        archive_sha256=archive_sha256,
+        content_sha256=content_sha256,
+        created_by_event_id=created_by_event_id,
+    )
+
+
 def load_research_projects(path: Path | None = None) -> list[ResearchProject]:
     rows = load_research_state(path).get("projects")
     return [ResearchProject.from_dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
@@ -2733,9 +3271,10 @@ def load_research_projects(path: Path | None = None) -> list[ResearchProject]:
 
 def save_research_project(project: ResearchProject, path: Path | None = None) -> ResearchProject:
     target = path or STATE_FILE
+    normalized = ResearchProject.from_dict(project.to_dict())
     state = load_research_state(target)
-    rows = [row for row in load_research_projects(target) if row.id != project.id]
-    saved = replace(project, updated_at=now_iso())
+    rows = [row for row in load_research_projects(target) if row.id != normalized.id]
+    saved = replace(normalized, updated_at=now_iso())
     rows.append(saved)
     rows.sort(key=lambda row: row.created_at)
     state["projects"] = [row.to_dict() for row in rows]
@@ -2748,6 +3287,39 @@ def save_research_project(project: ResearchProject, path: Path | None = None) ->
     state.setdefault("dataset_plans", [plan.to_dict() for plan in load_dataset_plans(None, target)])
     state.setdefault("readiness", [row.to_dict() for row in load_server_readiness(None, target)])
     state.setdefault("actions", {})
+    write_research_state(state, target)
+    return saved
+
+
+def load_overnight_policy(path: Path | None = None) -> OvernightPolicy:
+    row = load_research_state(path).get("overnight_policy")
+    return OvernightPolicy.from_dict(row if isinstance(row, dict) else None)
+
+
+def save_overnight_policy(policy: OvernightPolicy, path: Path | None = None) -> OvernightPolicy:
+    target = path or STATE_FILE
+    state = load_research_state(target)
+    saved = OvernightPolicy.from_dict(policy.to_dict())
+    state["overnight_policy"] = saved.to_dict()
+    write_research_state(state, target)
+    return saved
+
+
+def load_overnight_sessions(path: Path | None = None) -> list[OvernightSession]:
+    rows = load_research_state(path).get("overnight_sessions")
+    sessions = [OvernightSession.from_dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    return sorted(sessions, key=lambda session: session.created_at)
+
+
+def save_overnight_session(session: OvernightSession, path: Path | None = None) -> OvernightSession:
+    target = path or STATE_FILE
+    state = load_research_state(target)
+    rows = [row for row in load_overnight_sessions(target) if row.id != session.id]
+    saved = OvernightSession.from_dict({**session.to_dict(), "updated_at": now_iso()})
+    rows.append(saved)
+    rows.sort(key=lambda row: row.created_at)
+    state["overnight_sessions"] = [row.to_dict() for row in rows]
+    state.setdefault("overnight_policy", load_overnight_policy(target).to_dict())
     write_research_state(state, target)
     return saved
 
@@ -2955,6 +3527,10 @@ def orchestration_mode_from_payload(value: Any, fallback: str = "suggest_next") 
     return _choice(_text(value, fallback), ORCHESTRATION_MODES, "orchestration_mode")
 
 
+def permission_profile_from_payload(value: Any, fallback: str = "ask_before_dispatch") -> str:
+    return _permission_profile(_text(value, fallback), "permission_profile")
+
+
 def infer_chat_action_intents(message: str) -> list[dict[str, Any]]:
     lowered = message.lower()
     specs = [
@@ -3027,8 +3603,10 @@ def infer_chat_action_intents(message: str) -> list[dict[str, Any]]:
                 "job status",
                 "watch jobs",
                 "看看跑到哪",
+                "任务跑到哪",
+                "实验跑到哪",
                 "监控",
-                "进度",
+                "运行进度",
             ),
             "intent": {
                 "action": "monitor",
@@ -3235,6 +3813,79 @@ def save_resource_snapshot(snapshot: ResearchResourceSnapshot, path: Path | None
     return saved
 
 
+def load_server_inventories(path: Path | None = None) -> list[ServerInventorySnapshot]:
+    rows = load_research_state(path).get("server_inventories")
+    return [ServerInventorySnapshot.from_dict(row) for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def save_server_inventory(
+    inventory: ServerInventorySnapshot,
+    path: Path | None = None,
+) -> ServerInventorySnapshot:
+    target = path or STATE_FILE
+    state = load_research_state(target)
+    rows = [row for row in load_server_inventories(target) if row.server_id != inventory.server_id]
+    saved = ServerInventorySnapshot.from_dict(inventory.to_dict())
+    rows.append(saved)
+    rows.sort(key=lambda row: row.server_id)
+    state["server_inventories"] = [row.to_dict() for row in rows]
+    state.setdefault("projects", [project.to_dict() for project in load_research_projects(target)])
+    state.setdefault("runs", [run.to_dict() for run in load_research_runs(target)])
+    state.setdefault("shards", {})
+    state.setdefault("events", {})
+    state.setdefault("patches", {})
+    state.setdefault("workspaces", [workspace.to_dict() for workspace in load_local_workspaces(target)])
+    state.setdefault("code_snapshots", [snapshot.to_dict() for snapshot in load_code_snapshots(None, target)])
+    state.setdefault("dataset_plans", [plan.to_dict() for plan in load_dataset_plans(None, target)])
+    state.setdefault("readiness", [row.to_dict() for row in load_server_readiness(None, target)])
+    state.setdefault("actions", {})
+    write_research_state(state, target)
+    return saved
+
+
+def load_project_server_bindings(
+    project_id: str | None = None,
+    path: Path | None = None,
+) -> list[ProjectServerBinding]:
+    rows = load_research_state(path).get("resource_bindings")
+    bindings = (
+        [ProjectServerBinding.from_dict(row) for row in rows if isinstance(row, dict)]
+        if isinstance(rows, list)
+        else []
+    )
+    if project_id is None:
+        return bindings
+    return [binding for binding in bindings if binding.project_id == project_id]
+
+
+def save_project_server_binding(
+    binding: ProjectServerBinding,
+    path: Path | None = None,
+) -> ProjectServerBinding:
+    target = path or STATE_FILE
+    state = load_research_state(target)
+    existing = next(
+        (
+            row
+            for row in load_project_server_bindings(None, target)
+            if row.project_id == binding.project_id and row.server_id == binding.server_id
+        ),
+        None,
+    )
+    version = max(binding.version, (existing.version + 1) if existing else 1)
+    saved = ProjectServerBinding.from_dict({**binding.to_dict(), "version": version, "updated_at": now_iso()})
+    rows = [
+        row
+        for row in load_project_server_bindings(None, target)
+        if not (row.project_id == saved.project_id and row.server_id == saved.server_id)
+    ]
+    rows.append(saved)
+    rows.sort(key=lambda row: (row.project_id, row.server_id))
+    state["resource_bindings"] = [row.to_dict() for row in rows]
+    write_research_state(state, target)
+    return saved
+
+
 def latest_resource_snapshots(path: Path | None = None, ttl_seconds: int = 120) -> list[ResearchResourceSnapshot]:
     snapshots = load_resource_snapshots(path)
     if ttl_seconds <= 0:
@@ -3301,11 +3952,64 @@ def delete_research_server(server_id: str, path: Path | None = None) -> list[Res
 
 def load_research_state(path: Path | None = None) -> dict[str, Any]:
     data = _read_json(path or STATE_FILE, default={}, allow_missing=True)
-    return data if isinstance(data, dict) else {}
+    return migrate_research_state(data) if isinstance(data, dict) else migrate_research_state({})
 
 
 def write_research_state(data: dict[str, Any], path: Path | None = None) -> None:
-    _write_json(path or STATE_FILE, data)
+    _write_json(path or STATE_FILE, migrate_research_state(data))
+
+
+def migrate_research_state(data: dict[str, Any]) -> dict[str, Any]:
+    migrated = dict(data)
+    projects = data.get("projects")
+    if isinstance(projects, list):
+        migrated_projects: list[Any] = []
+        events = data.get("events")
+        migrated_events = dict(events) if isinstance(events, dict) else {}
+        for project in projects:
+            if not isinstance(project, dict):
+                migrated_projects.append(project)
+                continue
+            row = dict(project)
+            missing_permissions = (
+                "aris_manager_access_mode" not in row
+                or "aris_manager_approval_policy" not in row
+            )
+            if missing_permissions:
+                row["aris_manager_access_mode"] = "read_only"
+                row["aris_manager_approval_policy"] = "on_request"
+                project_id = row.get("id")
+                if isinstance(project_id, str) and project_id.strip():
+                    event_id = f"controller-permission-migrated-{project_id.strip()}"
+                    rows = migrated_events.get(project_id)
+                    event_rows = list(rows) if isinstance(rows, list) else []
+                    if not any(isinstance(event, dict) and event.get("id") == event_id for event in event_rows):
+                        event_rows.append(
+                            ProjectEvent(
+                                id=event_id,
+                                project_id=project_id.strip(),
+                                run_id=None,
+                                type="controller_permission_migrated",
+                                source="state_migration",
+                                subject_id=project_id.strip(),
+                                payload={
+                                    "aris_manager_access_mode": "read_only",
+                                    "aris_manager_approval_policy": "on_request",
+                                    "schema_version": RESEARCH_STATE_SCHEMA_VERSION,
+                                },
+                                created_at=_text(
+                                    row.get("updated_at", row.get("created_at")),
+                                    "1970-01-01T00:00:00Z",
+                                ),
+                            ).to_dict()
+                        )
+                    migrated_events[project_id] = event_rows
+            migrated_projects.append(row)
+        migrated["projects"] = migrated_projects
+        if migrated_events:
+            migrated["events"] = migrated_events
+    migrated["schema_version"] = RESEARCH_STATE_SCHEMA_VERSION
+    return migrated
 
 
 def load_research_runs(path: Path | None = None) -> list[ResearchRun]:
@@ -3359,6 +4063,7 @@ def research_server_from_payload(payload: dict[str, Any], existing: ResearchServ
         "codex_command": payload.get("codex_command", "codex"),
         "allow_full_access_codex": payload.get("allow_full_access_codex", False),
         "permission_ceiling": payload.get("permission_ceiling", "auto_safe_tasks"),
+        "permission_inherits_project": payload.get("permission_inherits_project", False),
         "max_concurrent_shards": payload.get("max_concurrent_shards", 1),
         "tags": payload.get("tags", []),
         "enabled": payload.get("enabled", True),
@@ -3441,6 +4146,7 @@ def import_research_server_from_host(host: HostConfig, payload: dict[str, Any] |
             "remote_cwd": overrides.get("remote_cwd", host.root or "~"),
             "tags": overrides.get("tags", []),
             "permission_ceiling": overrides.get("permission_ceiling", "auto_safe_tasks"),
+            "permission_inherits_project": overrides.get("permission_inherits_project", False),
             "max_concurrent_shards": overrides.get("max_concurrent_shards", 1),
             "enabled": overrides.get("enabled", True),
             "imported_from_host_id": host.id,
@@ -3463,17 +4169,48 @@ def research_server_to_host_config(server: ResearchServer) -> HostConfig:
 
 
 def _read_json(path: Path, default: Any, allow_missing: bool = False) -> Any:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        if allow_missing:
-            return default
-        raise
+    for attempt in range(5):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+        except FileNotFoundError:
+            if allow_missing:
+                return default
+            raise
+    return default
 
 
 def _write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary_path = Path(handle.name)
+            handle.write(json.dumps(data, indent=2, sort_keys=True))
+            handle.flush()
+            os.fsync(handle.fileno())
+        for attempt in range(5):
+            try:
+                os.replace(temporary_path, path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    except Exception:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+        raise
 
 
 def _safe_relative_artifact_path(value: str) -> Path:

@@ -3,8 +3,10 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import posixpath
 import re
 import subprocess
+from pathlib import Path
 from typing import Any
 
 from agent_console.models import CollectorError, HostSession, HostSnapshot, now_ms
@@ -896,11 +898,91 @@ main()
 """
 
 
+REMOTE_SKILL_MANIFEST_PROBE = r"""
+import hashlib
+import json
+import os
+import re
+
+skills = __SKILLS_JSON__
+
+
+def main():
+    root = os.path.realpath(os.path.expanduser(os.path.join(os.environ.get("CODEX_HOME", "~/.codex"), "skills")))
+    requested = []
+    available = []
+    missing = []
+    for raw_name in skills if isinstance(skills, list) else []:
+        name = str(raw_name or "").strip()
+        if not name or name in requested:
+            continue
+        requested.append(name)
+        if re.fullmatch(r"[A-Za-z0-9_.-]+", name) is None:
+            missing.append(name)
+            continue
+        path = os.path.realpath(os.path.join(root, name, "SKILL.md"))
+        try:
+            inside_root = os.path.commonpath([root, path]) == root
+        except ValueError:
+            inside_root = False
+        if not inside_root or not os.path.isfile(path):
+            missing.append(name)
+            continue
+        digest = hashlib.sha256()
+        try:
+            with open(path, "rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+        except OSError:
+            missing.append(name)
+            continue
+        available.append({"name": name, "path": path, "sha256": digest.hexdigest()})
+    print(json.dumps({
+        "requested": requested,
+        "available": available,
+        "missing": missing,
+        "error": None,
+    }))
+
+
+main()
+"""
+
+
+REMOTE_WORKER_LIFECYCLE_PROBE = r"""
+import json
+import os
+
+lifecycle_path = __LIFECYCLE_PATH_JSON__
+
+
+def main():
+    path = os.path.realpath(os.path.expanduser(lifecycle_path or ""))
+    if not path or not os.path.isfile(path):
+        print(json.dumps({"exists": False, "lifecycle": None, "error": None}))
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            lifecycle = json.load(handle)
+    except Exception as exc:
+        print(json.dumps({"exists": True, "lifecycle": None, "error": str(exc)}))
+        return
+    if not isinstance(lifecycle, dict):
+        print(json.dumps({"exists": True, "lifecycle": None, "error": "worker lifecycle is not an object"}))
+        return
+    print(json.dumps({"exists": True, "lifecycle": lifecycle, "error": None}))
+
+
+main()
+"""
+
+
 REMOTE_START_SCREEN_PROBE = r"""
 import base64
 import json
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 import time
@@ -908,6 +990,9 @@ import time
 cwd = __CWD_JSON__
 screen_name = __SCREEN_NAME_JSON__
 command = __COMMAND_JSON__
+worker_mode = __WORKER_MODE_JSON__
+worker_timeout_seconds = __WORKER_TIMEOUT_SECONDS_JSON__
+worker_full_access = __WORKER_FULL_ACCESS_JSON__
 initial_prompt_b64 = __INITIAL_PROMPT_B64_JSON__
 initial_prompt = (
     base64.b64decode(initial_prompt_b64).decode("utf-8", errors="replace")
@@ -966,6 +1051,149 @@ def send_text(session, value):
         except OSError:
             pass
 
+def write_text(path, value):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = path + ".tmp-" + str(os.getpid())
+    with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(value)
+    os.replace(temporary, path)
+
+def worker_source(config):
+    config_json = json.dumps(config)
+    return r'''import datetime
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+
+config = json.loads(__CONFIG_JSON__)
+
+
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def write_lifecycle(status, started_at, ended_at=None, exit_code=None, error=None, final_message=None):
+    payload = {
+        "status": status,
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "exit_code": exit_code,
+        "error": error,
+        "final_message": final_message,
+        "log_path": config["log_path"],
+        "screen_session": config["screen_session"],
+        "cwd": config["cwd"],
+    }
+    path = config["lifecycle_path"]
+    temporary = path + ".tmp-" + str(os.getpid())
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, sort_keys=True)
+    os.replace(temporary, path)
+
+
+def read_final_message():
+    try:
+        with open(config["last_message_path"], "r", encoding="utf-8", errors="replace") as handle:
+            return handle.read()[-4000:].strip() or None
+    except OSError:
+        return None
+
+
+def read_log_tail():
+    try:
+        with open(config["log_path"], "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - 8000))
+            return handle.read().decode("utf-8", errors="replace").strip() or None
+    except OSError:
+        return None
+
+
+def pump_output(stream, log_handle):
+    while True:
+        chunk = stream.read(4096)
+        if not chunk:
+            break
+        log_handle.write(chunk)
+        log_handle.flush()
+        try:
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+        except Exception:
+            pass
+
+
+started_at = now_iso()
+write_lifecycle("running", started_at)
+command_parts = shlex.split(config["command"])
+args = [command_parts[0], "exec"] + command_parts[1:]
+args.extend([
+    "--skip-git-repo-check",
+    "--output-last-message",
+    config["last_message_path"],
+])
+if not config["full_access"]:
+    args.extend(["--sandbox", "workspace-write"])
+args.append("-")
+exit_code = None
+status = "failed"
+error = None
+process = None
+output_thread = None
+try:
+    with open(config["prompt_path"], "rb") as prompt_handle, open(config["log_path"], "ab", buffering=0) as log_handle:
+        process = subprocess.Popen(
+            args,
+            cwd=config["cwd"],
+            stdin=prompt_handle,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        output_thread = threading.Thread(target=pump_output, args=(process.stdout, log_handle), daemon=True)
+        output_thread.start()
+        try:
+            exit_code = process.wait(timeout=config["timeout_seconds"])
+        except subprocess.TimeoutExpired:
+            status = "timed_out"
+            error = "research worker exceeded timeout of %s seconds" % config["timeout_seconds"]
+            process.send_signal(signal.SIGINT)
+            try:
+                exit_code = process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                exit_code = process.wait()
+        else:
+            status = "completed" if exit_code == 0 else "failed"
+        output_thread.join(timeout=5)
+except KeyboardInterrupt:
+    status = "interrupted"
+    error = "research worker was interrupted"
+    if process is not None and process.poll() is None:
+        process.send_signal(signal.SIGINT)
+        try:
+            exit_code = process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            exit_code = process.wait()
+except Exception as exc:
+    error = str(exc)
+    exit_code = 1
+
+final_message = read_final_message()
+log_tail = read_log_tail()
+if status == "failed" and not error:
+    error = final_message or log_tail or "codex exited with code %s" % exit_code
+write_lifecycle(status, started_at, now_iso(), exit_code, error, final_message)
+if exit_code is None:
+    exit_code = 1
+raise SystemExit(0 if status == "completed" else exit_code or 1)
+'''.replace("__CONFIG_JSON__", json.dumps(config_json))
+
 def main():
     name = slug(screen_name)
     if not name.startswith("codex") and screen_name is None:
@@ -974,7 +1202,39 @@ def main():
     if not os.path.isdir(target_cwd):
         print(json.dumps({"started": False, "error": "cwd does not exist: " + target_cwd}))
         return
-    shell_command = "cd " + json.dumps(target_cwd) + " && exec " + command
+    worker_lifecycle_path = None
+    if worker_mode:
+        if not isinstance(initial_prompt, str) or not initial_prompt.strip():
+            print(json.dumps({"started": False, "error": "worker mode requires an initial prompt"}))
+            return
+        control_root = os.path.join(target_cwd, ".clideck")
+        workers_root = os.path.join(control_root, "workers")
+        lifecycle_root = os.path.join(control_root, "lifecycle")
+        os.makedirs(workers_root, exist_ok=True)
+        os.makedirs(lifecycle_root, exist_ok=True)
+        prompt_path = os.path.join(workers_root, name + ".prompt.txt")
+        worker_path = os.path.join(workers_root, name + ".py")
+        last_message_path = os.path.join(workers_root, name + ".last-message.txt")
+        log_path = os.path.join(workers_root, name + ".log")
+        worker_lifecycle_path = os.path.join(lifecycle_root, name + ".json")
+        write_text(prompt_path, initial_prompt)
+        write_text(
+            worker_path,
+            worker_source({
+                "command": command,
+                "cwd": target_cwd,
+                "screen_session": name,
+                "prompt_path": prompt_path,
+                "last_message_path": last_message_path,
+                "log_path": log_path,
+                "lifecycle_path": worker_lifecycle_path,
+                "full_access": bool(worker_full_access),
+                "timeout_seconds": max(60, int(worker_timeout_seconds or 3600)),
+            }),
+        )
+        shell_command = "cd " + shlex.quote(target_cwd) + " && exec python3 " + shlex.quote(worker_path)
+    else:
+        shell_command = "cd " + shlex.quote(target_cwd) + " && exec " + command
     result = subprocess.run(
         ["screen", "-dmS", name, "bash", "-lc", shell_command],
         capture_output=True,
@@ -991,8 +1251,8 @@ def main():
             "error": "screen session exited before it was ready; command may have failed: " + shell_command,
         }))
         return
-    initial_prompt_sent = False
-    if isinstance(initial_prompt, str) and initial_prompt.strip():
+    initial_prompt_sent = bool(worker_mode)
+    if not worker_mode and isinstance(initial_prompt, str) and initial_prompt.strip():
         time.sleep(2.0)
         if not screen_exists(name):
             print(json.dumps({"started": False, "error": "screen session disappeared before initial prompt"}))
@@ -1023,6 +1283,8 @@ def main():
         "command": command,
         "initial_prompt": initial_prompt if initial_prompt_sent else None,
         "initial_prompt_sent": initial_prompt_sent,
+        "worker_mode": bool(worker_mode),
+        "worker_lifecycle_path": worker_lifecycle_path,
     }))
 
 main()
@@ -1121,15 +1383,261 @@ main()
 """
 
 
+REMOTE_RESEARCH_INVENTORY_PROBE = r"""
+import json
+import os
+import shutil
+import subprocess
+import time
+
+ROOTS = json.loads(__ROOTS_JSON__)
+MAX_DEPTH = 4
+MAX_RESULTS = 80
+MAX_SECONDS = 8
+CODE_MARKERS = {
+    "pyproject.toml", "setup.py", "requirements.txt", "environment.yml",
+    "package.json", "Cargo.toml", "CMakeLists.txt", "train.py", "main.py",
+}
+DATA_NAMES = {"data", "dataset", "datasets", "corpus", "corpora", "imagenet", "coco"}
+SKIP_NAMES = {
+    ".cache", ".code-server", ".conda", ".cursor-server", ".git", ".local",
+    ".npm", ".venv", ".vscode-server", "__pycache__", "anaconda3", "dev",
+    "mambaforge", "miniconda3", "miniforge3", "node_modules", "proc", "sys",
+    "tmp", "venv", "wandb",
+}
+
+
+def run(argv, timeout=3):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except Exception as exc:
+        class Result:
+            returncode = 999
+            stdout = ""
+            stderr = str(exc)
+        return Result()
+
+
+def bounded_size(path, max_files=2000):
+    total = 0
+    count = 0
+    truncated = False
+    for current, directories, files in os.walk(path, topdown=True, followlinks=False):
+        directories[:] = sorted(name for name in directories if name not in SKIP_NAMES)[:100]
+        for name in sorted(files):
+            count += 1
+            if count > max_files:
+                truncated = True
+                return total, count - 1, truncated
+            try:
+                total += os.path.getsize(os.path.join(current, name))
+            except OSError:
+                pass
+    return total, count, truncated
+
+
+def environments():
+    rows = []
+    python = shutil.which("python3") or shutil.which("python")
+    if python:
+        version = run([python, "--version"]).stdout.strip() or run([python, "--version"]).stderr.strip()
+        rows.append({"kind": "python", "path": python, "version": version})
+    conda_candidates = [
+        shutil.which("conda"),
+        os.path.expanduser("~/miniconda3/bin/conda"),
+        os.path.expanduser("~/anaconda3/bin/conda"),
+        os.path.expanduser("~/miniforge3/bin/conda"),
+        os.path.expanduser("~/mambaforge/bin/conda"),
+        "/opt/conda/bin/conda",
+    ]
+    conda = next((path for path in conda_candidates if path and os.path.isfile(path)), None)
+    if conda:
+        result = run([conda, "env", "list", "--json"], timeout=4)
+        try:
+            for path in json.loads(result.stdout).get("envs", [])[:20]:
+                rows.append({"kind": "conda", "path": path, "version": None})
+        except Exception:
+            pass
+    nvidia = shutil.which("nvidia-smi")
+    if nvidia:
+        result = run([nvidia, "--query-gpu=name,driver_version", "--format=csv,noheader"], timeout=4)
+        rows.append({"kind": "cuda", "path": nvidia, "version": result.stdout.strip() or None})
+    return rows
+
+
+def main():
+    started = time.monotonic()
+    warnings = []
+    roots = []
+    for raw in ROOTS if isinstance(ROOTS, list) else []:
+        if not isinstance(raw, str):
+            continue
+        path = os.path.realpath(os.path.expanduser(raw))
+        if os.path.isdir(path) and path not in roots:
+            roots.append(path)
+    code = []
+    datasets = []
+    seen_code = set()
+    seen_data = set()
+    for root in roots:
+        for current, directories, files in os.walk(root, topdown=True, followlinks=False):
+            if time.monotonic() - started > MAX_SECONDS:
+                warnings.append("inventory time limit reached")
+                break
+            relative = os.path.relpath(current, root)
+            depth = 0 if relative == "." else relative.count(os.sep) + 1
+            directories[:] = sorted(
+                name for name in directories
+                if name not in SKIP_NAMES and not os.path.islink(os.path.join(current, name))
+            )[:100]
+            if depth >= MAX_DEPTH:
+                directories[:] = []
+            marker_names = sorted(CODE_MARKERS.intersection(files))
+            if marker_names and current not in seen_code and len(code) < MAX_RESULTS:
+                seen_code.add(current)
+                code.append({
+                    "path": current,
+                    "markers": marker_names,
+                    "git": os.path.isdir(os.path.join(current, ".git")),
+                    "modified_at": int(os.path.getmtime(current)),
+                })
+            for name in list(directories):
+                candidate = os.path.join(current, name)
+                if name.lower() in DATA_NAMES and candidate not in seen_data and len(datasets) < MAX_RESULTS:
+                    seen_data.add(candidate)
+                    size, file_count, truncated = bounded_size(candidate)
+                    datasets.append({
+                        "path": candidate,
+                        "size_bytes": size,
+                        "file_count": file_count,
+                        "truncated": truncated,
+                        "modified_at": int(os.path.getmtime(candidate)),
+                    })
+            if len(code) >= MAX_RESULTS or len(datasets) >= MAX_RESULTS:
+                warnings.append("inventory result limit reached")
+                break
+    status = "partial" if warnings else "ok"
+    print(json.dumps({
+        "roots": roots,
+        "code_candidates": code,
+        "dataset_candidates": datasets,
+        "environments": environments(),
+        "warnings": sorted(set(warnings)),
+        "probe_status": status,
+        "error": None,
+    }))
+
+
+main()
+"""
+
+
+REMOTE_MANAGED_SNAPSHOT_DEPLOY_PROBE = r"""
+import hashlib
+import json
+import os
+import shutil
+import tarfile
+
+ARCHIVE_PATH = json.loads(__ARCHIVE_PATH_JSON__)
+MANIFEST_PATH = json.loads(__MANIFEST_PATH_JSON__)
+REMOTE_ROOT = json.loads(__REMOTE_ROOT_JSON__)
+PROJECT_ID = json.loads(__PROJECT_ID_JSON__)
+SNAPSHOT_ID = json.loads(__SNAPSHOT_ID_JSON__)
+EXPECTED_SHA256 = json.loads(__EXPECTED_SHA256_JSON__)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def main():
+    root = os.path.realpath(os.path.expanduser(REMOTE_ROOT))
+    managed_root = os.path.join(root, ".clideck-workspaces")
+    project_root = os.path.realpath(os.path.join(managed_root, PROJECT_ID))
+    snapshots_root = os.path.join(project_root, "snapshots")
+    target = os.path.realpath(os.path.join(snapshots_root, SNAPSHOT_ID))
+    if os.path.commonpath([managed_root, target]) != managed_root:
+        raise ValueError("managed workspace escaped its root")
+    actual_sha256 = sha256_file(ARCHIVE_PATH)
+    if actual_sha256 != EXPECTED_SHA256:
+        raise ValueError("managed archive checksum mismatch")
+
+    project_owner_path = os.path.join(project_root, ".clideck-project.json")
+    if os.path.exists(project_root):
+        try:
+            with open(project_owner_path, "r", encoding="utf-8") as handle:
+                project_owner = json.load(handle)
+        except Exception as exc:
+            raise ValueError("managed workspace collision: project directory is not owned by CliDeck") from exc
+        if project_owner.get("project_id") != PROJECT_ID:
+            raise ValueError("managed workspace collision: project ownership does not match")
+    else:
+        os.makedirs(project_root, exist_ok=False)
+        with open(project_owner_path, "w", encoding="utf-8") as handle:
+            json.dump({"project_id": PROJECT_ID, "owner": "clideck"}, handle, sort_keys=True)
+    os.makedirs(snapshots_root, exist_ok=True)
+
+    ownership_path = os.path.join(target, ".clideck-snapshot.json")
+    if os.path.exists(target):
+        try:
+            with open(ownership_path, "r", encoding="utf-8") as handle:
+                ownership = json.load(handle)
+        except Exception as exc:
+            raise ValueError("managed workspace collision: snapshot target is not owned by CliDeck") from exc
+        if ownership.get("snapshot_id") != SNAPSHOT_ID or ownership.get("archive_sha256") != actual_sha256:
+            raise ValueError("managed workspace collision: snapshot identity does not match")
+        print(json.dumps({
+            "deployed": True,
+            "reused": True,
+            "remote_workspace": target,
+            "snapshot_id": SNAPSHOT_ID,
+            "archive_sha256": actual_sha256,
+        }))
+        return
+
+    temporary = os.path.join(snapshots_root, ".tmp-" + SNAPSHOT_ID)
+    if os.path.exists(temporary):
+        raise ValueError("managed workspace collision: staging directory already exists")
+    os.makedirs(temporary, exist_ok=False)
+    with tarfile.open(ARCHIVE_PATH, "r:gz") as archive:
+        for member in archive.getmembers():
+            normalized = os.path.normpath(member.name)
+            if os.path.isabs(member.name) or normalized == ".." or normalized.startswith(".." + os.sep):
+                raise ValueError("managed archive contains unsafe path")
+            if member.issym() or member.islnk():
+                raise ValueError("managed archive contains links")
+        archive.extractall(temporary)
+    shutil.copy2(MANIFEST_PATH, os.path.join(temporary, ".clideck-manifest.json"))
+    with open(os.path.join(temporary, ".clideck-snapshot.json"), "w", encoding="utf-8") as handle:
+        json.dump({"snapshot_id": SNAPSHOT_ID, "archive_sha256": actual_sha256}, handle, sort_keys=True)
+    os.rename(temporary, target)
+    print(json.dumps({
+        "deployed": True,
+        "reused": False,
+        "remote_workspace": target,
+        "snapshot_id": SNAPSHOT_ID,
+        "archive_sha256": actual_sha256,
+    }))
+
+
+main()
+"""
+
+
 REMOTE_PROJECT_INSPECTION_PROBE = r"""
 import json
 import os
 import shlex
 import subprocess
 
-REMOTE_WORKSPACE = __REMOTE_WORKSPACE_JSON__
-DATASETS = __DATASETS_JSON__
-EXPECTED_COMMIT = __EXPECTED_COMMIT_JSON__
+REMOTE_WORKSPACE = json.loads(__REMOTE_WORKSPACE_JSON__)
+DATASETS = json.loads(__DATASETS_JSON__)
+EXPECTED_COMMIT = json.loads(__EXPECTED_COMMIT_JSON__)
 
 
 def run(argv, cwd=None, timeout=8):
@@ -1322,6 +1830,29 @@ def probe_ssh_research_resources(
     return payload, None
 
 
+def discover_ssh_research_inventory(
+    ssh_target: str,
+    roots: list[str],
+    password: str | None = None,
+    timeout_seconds: int = 15,
+) -> tuple[dict[str, Any], str | None]:
+    probe = REMOTE_RESEARCH_INVENTORY_PROBE.replace("__ROOTS_JSON__", json.dumps(json.dumps(roots)))
+    try:
+        result = _run_probe(ssh_target, probe, password, timeout_seconds)
+    except Exception as exc:
+        return {}, str(exc)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        return {}, detail or f"ssh exited with code {result.returncode}"
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        return {}, f"invalid research inventory JSON: {exc}"
+    if not isinstance(payload, dict):
+        return {}, "research inventory returned non-object JSON"
+    return payload, None
+
+
 def inspect_ssh_research_project(
     ssh_target: str,
     remote_workspace: str,
@@ -1331,9 +1862,11 @@ def inspect_ssh_research_project(
     timeout_seconds: int = 15,
 ) -> tuple[dict[str, Any], str | None]:
     probe = (
-        REMOTE_PROJECT_INSPECTION_PROBE.replace("__REMOTE_WORKSPACE_JSON__", json.dumps(remote_workspace or "~"))
-        .replace("__DATASETS_JSON__", json.dumps(datasets or []))
-        .replace("__EXPECTED_COMMIT_JSON__", json.dumps(expected_commit))
+        REMOTE_PROJECT_INSPECTION_PROBE.replace(
+            "__REMOTE_WORKSPACE_JSON__", json.dumps(json.dumps(remote_workspace or "~"))
+        )
+        .replace("__DATASETS_JSON__", json.dumps(json.dumps(datasets or [])))
+        .replace("__EXPECTED_COMMIT_JSON__", json.dumps(json.dumps(expected_commit)))
     )
     try:
         result = _run_probe(ssh_target, probe, password, timeout_seconds)
@@ -1438,6 +1971,67 @@ def send_ssh_screen_input(
     return None
 
 
+def probe_ssh_skill_manifest(
+    ssh_target: str,
+    skills: list[str],
+    *,
+    password: str | None = None,
+    timeout_seconds: int = 15,
+) -> tuple[dict[str, Any], str | None]:
+    requested = []
+    for raw_name in skills:
+        name = str(raw_name or "").strip()
+        if name and name not in requested:
+            requested.append(name)
+    if not requested:
+        return {"requested": [], "available": [], "missing": [], "error": None}, None
+    probe = REMOTE_SKILL_MANIFEST_PROBE.replace("__SKILLS_JSON__", json.dumps(requested))
+    try:
+        result = _run_probe(ssh_target, probe, password, timeout_seconds)
+    except Exception as exc:
+        return {}, str(exc)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        return {}, detail or f"ssh exited with code {result.returncode}"
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        return {}, f"invalid skill manifest JSON: {exc}"
+    if not isinstance(payload, dict):
+        return {}, "remote skill manifest returned non-object JSON"
+    return payload, _text(payload.get("error"), None)
+
+
+def read_ssh_worker_lifecycle(
+    ssh_target: str,
+    lifecycle_path: str,
+    *,
+    password: str | None = None,
+    timeout_seconds: int = 15,
+) -> tuple[dict[str, Any] | None, str | None]:
+    probe = REMOTE_WORKER_LIFECYCLE_PROBE.replace("__LIFECYCLE_PATH_JSON__", json.dumps(lifecycle_path))
+    try:
+        result = _run_probe(ssh_target, probe, password, timeout_seconds)
+    except Exception as exc:
+        return None, str(exc)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        return None, detail or f"ssh exited with code {result.returncode}"
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        return None, f"invalid worker lifecycle JSON: {exc}"
+    if not isinstance(payload, dict):
+        return None, "remote worker lifecycle returned non-object JSON"
+    error = _text(payload.get("error"), None)
+    lifecycle = payload.get("lifecycle")
+    if lifecycle is None:
+        return None, error
+    if not isinstance(lifecycle, dict):
+        return None, error or "remote worker lifecycle returned non-object state"
+    return lifecycle, error
+
+
 def start_ssh_screen_session(
     ssh_target: str,
     cwd: str | None = None,
@@ -1447,16 +2041,41 @@ def start_ssh_screen_session(
     password: str | None = None,
     timeout_seconds: int = 15,
     full_access: bool = True,
+    required_skills: list[str] | None = None,
+    worker_mode: bool = False,
+    worker_timeout_seconds: int | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     if command not in {"codex"}:
         return None, "unsupported command"
     remote_command = CODEX_FULL_ACCESS_COMMAND if full_access else command
     if screen_name and not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", screen_name):
         return None, "screen name may only contain letters, numbers, dot, underscore, and dash"
+    skill_manifest, preflight_error = probe_ssh_skill_manifest(
+        ssh_target,
+        required_skills or [],
+        password=password,
+        timeout_seconds=timeout_seconds,
+    )
+    if preflight_error:
+        return {
+            "started": False,
+            "preflight_failed": True,
+            "skill_manifest": skill_manifest,
+        }, preflight_error
+    missing_skills = [str(name) for name in skill_manifest.get("missing", []) if str(name).strip()]
+    if missing_skills:
+        return {
+            "started": False,
+            "preflight_failed": True,
+            "skill_manifest": skill_manifest,
+        }, "missing required remote ARIS skills: " + ", ".join(missing_skills)
     probe = (
         REMOTE_START_SCREEN_PROBE.replace("__CWD_JSON__", json.dumps(cwd or "~"))
         .replace("__SCREEN_NAME_JSON__", json.dumps(screen_name))
         .replace("__COMMAND_JSON__", json.dumps(remote_command))
+        .replace("__WORKER_MODE_JSON__", repr(bool(worker_mode)))
+        .replace("__WORKER_TIMEOUT_SECONDS_JSON__", str(max(60, int(worker_timeout_seconds or 3600))))
+        .replace("__WORKER_FULL_ACCESS_JSON__", repr(bool(full_access)))
         .replace("__INITIAL_PROMPT_B64_JSON__", json.dumps(_text_to_utf8_b64(initial_prompt)))
     )
     try:
@@ -1473,6 +2092,7 @@ def start_ssh_screen_session(
         return None, "remote start screen returned non-object JSON"
     if payload.get("started") is not True:
         return None, _text(payload.get("error"), "remote screen did not start")
+    payload["skill_manifest"] = skill_manifest
     return payload, None
 
 
@@ -1522,6 +2142,76 @@ def collect_ssh_artifacts(
     return files, skipped, _text(payload.get("error"), None)
 
 
+def deploy_ssh_managed_snapshot(
+    ssh_target: str,
+    archive_path: Path,
+    manifest_path: Path,
+    *,
+    remote_root: str,
+    project_id: str,
+    snapshot_id: str,
+    archive_sha256: str,
+    password: str | None = None,
+    timeout_seconds: int = 30,
+) -> tuple[dict[str, Any], str | None]:
+    if not archive_path.is_file() or not manifest_path.is_file():
+        return {}, "managed snapshot files are missing"
+    if not remote_root.startswith("/"):
+        return {}, "managed snapshot remote root must be an absolute Linux path"
+    safe_project = re.sub(r"[^A-Za-z0-9_.-]+", "-", project_id).strip(".-") or "project"
+    safe_snapshot = re.sub(r"[^A-Za-z0-9_.-]+", "-", snapshot_id).strip(".-") or "snapshot"
+    upload_dir = posixpath.join(remote_root.rstrip("/") or "/", ".clideck-uploads", safe_snapshot)
+    remote_archive = posixpath.join(upload_dir, "workspace.tar.gz")
+    remote_manifest = posixpath.join(upload_dir, "manifest.json")
+    client = None
+    sftp = None
+    try:
+        client = _open_paramiko_client(ssh_target, password, timeout_seconds)
+        sftp = client.open_sftp()
+        _sftp_mkdir_p(sftp, upload_dir)
+        sftp.put(str(archive_path), remote_archive)
+        sftp.put(str(manifest_path), remote_manifest)
+        probe = (
+            REMOTE_MANAGED_SNAPSHOT_DEPLOY_PROBE.replace("__ARCHIVE_PATH_JSON__", json.dumps(json.dumps(remote_archive)))
+            .replace("__MANIFEST_PATH_JSON__", json.dumps(json.dumps(remote_manifest)))
+            .replace("__REMOTE_ROOT_JSON__", json.dumps(json.dumps(remote_root)))
+            .replace("__PROJECT_ID_JSON__", json.dumps(json.dumps(safe_project)))
+            .replace("__SNAPSHOT_ID_JSON__", json.dumps(json.dumps(safe_snapshot)))
+            .replace("__EXPECTED_SHA256_JSON__", json.dumps(json.dumps(archive_sha256)))
+        )
+        stdin, stdout, stderr = client.exec_command("python3 -", timeout=timeout_seconds)
+        stdin.write(probe)
+        stdin.channel.shutdown_write()
+        output = stdout.read().decode("utf-8", errors="replace")
+        error_output = stderr.read().decode("utf-8", errors="replace").strip()
+        if error_output and not output.strip():
+            return {}, error_output
+        try:
+            payload = json.loads(output)
+        except json.JSONDecodeError as exc:
+            return {}, error_output or f"invalid managed deployment JSON: {exc}"
+        if not isinstance(payload, dict) or payload.get("deployed") is not True:
+            return {}, _text(payload.get("error") if isinstance(payload, dict) else None, "managed deployment failed")
+        return payload, None
+    except Exception as exc:
+        return {}, str(exc)
+    finally:
+        if sftp is not None:
+            sftp.close()
+        if client is not None:
+            client.close()
+
+
+def _sftp_mkdir_p(sftp, remote_path: str) -> None:
+    current = "/" if remote_path.startswith("/") else ""
+    for part in [item for item in remote_path.split("/") if item]:
+        current = posixpath.join(current, part)
+        try:
+            sftp.stat(current)
+        except OSError:
+            sftp.mkdir(current)
+
+
 def _run_probe(ssh_target: str, probe: str, password: str | None, timeout_seconds: int):
     if password:
         return _run_probe_paramiko(ssh_target, probe, password, timeout_seconds)
@@ -1535,28 +2225,8 @@ def _run_probe(ssh_target: str, probe: str, password: str | None, timeout_second
 
 
 def _run_probe_paramiko(ssh_target: str, probe: str, password: str, timeout_seconds: int):
+    client = _open_paramiko_client(ssh_target, password, timeout_seconds)
     try:
-        import paramiko
-    except ModuleNotFoundError as exc:  # pragma: no cover - dependency is declared
-        raise RuntimeError("password SSH requires paramiko to be installed") from exc
-
-    logging.getLogger("paramiko.transport").setLevel(logging.CRITICAL)
-    username, hostname, port = _parse_ssh_target(ssh_target)
-    client = paramiko.SSHClient()
-    client.load_system_host_keys()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    try:
-        client.connect(
-            hostname=hostname,
-            port=port,
-            username=username,
-            password=password,
-            timeout=timeout_seconds,
-            banner_timeout=timeout_seconds,
-            auth_timeout=timeout_seconds,
-            look_for_keys=False,
-            allow_agent=False,
-        )
         stdin, stdout, stderr = client.exec_command("python3 -", timeout=timeout_seconds)
         stdin.write(probe)
         stdin.channel.shutdown_write()
@@ -1566,6 +2236,31 @@ def _run_probe_paramiko(ssh_target: str, probe: str, password: str, timeout_seco
         return _ProbeResult(returncode=code, stdout=out, stderr=err)
     finally:
         client.close()
+
+
+def _open_paramiko_client(ssh_target: str, password: str | None, timeout_seconds: int):
+    try:
+        import paramiko
+    except ModuleNotFoundError as exc:  # pragma: no cover - dependency is declared
+        raise RuntimeError("managed SSH transfers require paramiko to be installed") from exc
+
+    logging.getLogger("paramiko.transport").setLevel(logging.CRITICAL)
+    username, hostname, port = _parse_ssh_target(ssh_target)
+    client = paramiko.SSHClient()
+    client.load_system_host_keys()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    client.connect(
+        hostname=hostname,
+        port=port,
+        username=username,
+        password=password,
+        timeout=timeout_seconds,
+        banner_timeout=timeout_seconds,
+        auth_timeout=timeout_seconds,
+        look_for_keys=password is None,
+        allow_agent=password is None,
+    )
+    return client
 
 
 class _ProbeResult:

@@ -8,7 +8,9 @@ from fastapi.responses import RedirectResponse
 from agent_console.server import (
     create_app as create_agent_console_app,
     start_notification_monitor,
+    start_research_overnight_monitor,
     stop_notification_monitor,
+    stop_research_overnight_monitor,
 )
 
 
@@ -18,9 +20,11 @@ agent_console_app = create_agent_console_app()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     start_notification_monitor(agent_console_app)
+    start_research_overnight_monitor(agent_console_app)
     try:
         yield
     finally:
+        await stop_research_overnight_monitor(agent_console_app)
         await stop_notification_monitor(agent_console_app)
 
 

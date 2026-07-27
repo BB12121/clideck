@@ -2,16 +2,21 @@ import json
 import hashlib
 import os
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from agent_console.config import HostConfig
+from agent_console.resource_binding import ProjectServerBinding
 from agent_console.research import (
     CodeSnapshot,
     DatasetPlan,
     LocalWorkspace,
+    OvernightPolicy,
+    OvernightSession,
     PlanPatch,
     ProjectEvent,
     ResourceRequest,
@@ -23,6 +28,7 @@ from agent_console.research import (
     ResearchResourceSnapshot,
     ResearchRun,
     ResearchServer,
+    ServerInventorySnapshot,
     ServerReadiness,
     ResearchShard,
     active_code_snapshot_for_project,
@@ -35,6 +41,7 @@ from agent_console.research import (
     build_research_next_actions,
     code_snapshot_id,
     create_code_snapshot,
+    create_managed_code_snapshot,
     dataset_plan_from_payload,
     dataset_plan_id,
     delete_research_server,
@@ -47,12 +54,16 @@ from agent_console.research import (
     load_code_snapshots,
     load_dataset_plans,
     load_local_workspaces,
+    load_overnight_policy,
+    load_overnight_sessions,
     load_or_create_research_project,
     load_plan_patches,
     load_project_events,
     load_project_actions,
     load_research_projects,
+    load_research_state,
     load_resource_snapshots,
+    load_server_inventories,
     load_research_runs,
     load_research_servers,
     load_research_shards,
@@ -65,14 +76,18 @@ from agent_console.research import (
     save_code_snapshot,
     save_dataset_plan,
     save_local_workspace,
+    save_overnight_policy,
+    save_overnight_session,
     save_plan_patch,
     save_research_project,
     save_project_action,
     save_resource_snapshot,
+    save_server_inventory,
     save_server_readiness,
     save_research_run,
     save_research_server,
     save_research_shards,
+    write_research_state,
     create_setup_shard,
     validate_plan_patch,
     workspace_id,
@@ -90,6 +105,50 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         (root / "README.md").write_text("hello\n", encoding="utf-8")
         subprocess.run(["git", "add", "README.md"], cwd=root, check=True)
         subprocess.run(["git", "commit", "-m", "initial"], cwd=root, check=True, capture_output=True, text=True)
+
+    def test_overnight_policy_and_session_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            defaults = OvernightPolicy()
+            saved_policy = save_overnight_policy(
+                replace(defaults, duration_hours=10.0, max_iterations=32, auto_full_access=True),
+                state_path,
+            )
+            session = save_overnight_session(
+                OvernightSession(
+                    id="night-current-1",
+                    project_id="current",
+                    status="running",
+                    policy=saved_policy,
+                    started_at="2026-07-10T14:00:00Z",
+                    ends_at="2026-07-11T00:00:00Z",
+                    iteration=3,
+                    last_action="monitor",
+                ),
+                state_path,
+            )
+
+            loaded_policy = load_overnight_policy(state_path)
+            loaded_sessions = load_overnight_sessions(state_path)
+
+        self.assertEqual(defaults.duration_hours, 8.0)
+        self.assertEqual(defaults.max_iterations, 24)
+        self.assertTrue(defaults.auto_full_access)
+        self.assertEqual(loaded_policy.duration_hours, 10.0)
+        self.assertEqual(loaded_policy.max_iterations, 32)
+        self.assertEqual(loaded_sessions, [session])
+        self.assertEqual(loaded_sessions[0].iteration, 3)
+        self.assertEqual(loaded_sessions[0].last_action, "monitor")
+
+    def test_overnight_policy_rejects_unbounded_or_invalid_limits(self):
+        with self.assertRaisesRegex(ValueError, "duration_hours"):
+            OvernightPolicy.from_dict({"duration_hours": 0})
+        with self.assertRaisesRegex(ValueError, "max_iterations"):
+            OvernightPolicy.from_dict({"max_iterations": 0})
+        with self.assertRaisesRegex(ValueError, "poll_interval_seconds"):
+            OvernightPolicy.from_dict({"poll_interval_seconds": 1})
+        self.assertNotIn("max_gpu_hours", OvernightPolicy().to_dict())
+        self.assertNotIn("minimum_disk_free_gb", OvernightPolicy().to_dict())
 
     def test_inspect_workspace_path_reads_git_state(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -211,6 +270,136 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertIsNone(workspace.git_commit)
         self.assertFalse(workspace.dirty)
         self.assertIn("git", workspace.inspection_error or "")
+
+    def test_managed_snapshot_archives_non_git_source_and_excludes_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "project"
+            snapshots_dir = Path(tmp) / "managed"
+            (root / "src").mkdir(parents=True)
+            (root / "src" / "train.py").write_text("print('ok')\n", encoding="utf-8")
+            (root / "README.md").write_text("demo\n", encoding="utf-8")
+            (root / "data").mkdir()
+            (root / "data" / "records.json").write_text("secret dataset\n", encoding="utf-8")
+            (root / "checkpoints").mkdir()
+            (root / "checkpoints" / "model.pt").write_bytes(b"weights")
+            (root / ".venv").mkdir()
+            (root / ".venv" / "python.exe").write_bytes(b"binary")
+            workspace = LocalWorkspace(
+                id="ws-current",
+                project_id="current",
+                local_root=str(root),
+                platform="windows",
+                inspection_error="git inspection failed: not a repository",
+            )
+
+            snapshot = create_managed_code_snapshot(
+                "current",
+                workspace,
+                snapshots_dir=snapshots_dir,
+            )
+            manifest_file = snapshots_dir / snapshot.id / "manifest.json"
+            archive_file = snapshots_dir / snapshot.id / "workspace.tar.gz"
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+            with tarfile.open(archive_file, "r:gz") as archive:
+                archived_paths = sorted(archive.getnames())
+
+        self.assertEqual(snapshot.source_kind, "managed_archive")
+        self.assertIsNone(snapshot.git_remote)
+        self.assertIsNone(snapshot.commit)
+        self.assertRegex(snapshot.archive_sha256 or "", r"^[0-9a-f]{64}$")
+        self.assertEqual(archived_paths, ["README.md", "src/train.py"])
+        self.assertEqual([row["path"] for row in manifest["included"]], archived_paths)
+        excluded = {row["path"]: row["reason"] for row in manifest["excluded"]}
+        self.assertEqual(excluded["data"], "excluded_directory")
+        self.assertEqual(excluded["checkpoints"], "excluded_directory")
+        self.assertEqual(excluded[".venv"], "excluded_directory")
+        self.assertFalse((root / ".git").exists())
+
+    def test_managed_snapshot_respects_gitignore_without_remote(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "project"
+            root.mkdir()
+            subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True, text=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=root, check=True)
+            (root / ".gitignore").write_text("experiments/**/results/\n", encoding="utf-8")
+            (root / "train.py").write_text("print('train')\n", encoding="utf-8")
+            ignored = root / "experiments" / "trial" / "results" / "large.bin"
+            ignored.parent.mkdir(parents=True)
+            ignored.write_bytes(b"x" * 2048)
+            subprocess.run(["git", "add", ".gitignore", "train.py"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-m", "initial"], cwd=root, check=True, capture_output=True, text=True)
+            workspace = inspect_workspace_path("demo", str(root))
+
+            snapshot = create_managed_code_snapshot(
+                "demo",
+                workspace,
+                snapshots_dir=Path(tmp) / "managed",
+                max_total_bytes=1024,
+            )
+            archive_file = Path(tmp) / "managed" / snapshot.id / "workspace.tar.gz"
+            with tarfile.open(archive_file, "r:gz") as archive:
+                archived_paths = sorted(archive.getnames())
+
+        self.assertEqual(archived_paths, [".gitignore", "train.py"])
+
+    def test_managed_snapshot_excludes_oversized_files_and_is_deterministic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "project"
+            root.mkdir()
+            (root / "small.txt").write_text("small\n", encoding="utf-8")
+            (root / "large.bin").write_bytes(b"x" * 65)
+            workspace = LocalWorkspace(id="ws-demo", project_id="demo", local_root=str(root))
+
+            first = create_managed_code_snapshot(
+                "demo",
+                workspace,
+                snapshots_dir=Path(tmp) / "first",
+                max_file_bytes=64,
+            )
+            second = create_managed_code_snapshot(
+                "demo",
+                workspace,
+                snapshots_dir=Path(tmp) / "second",
+                max_file_bytes=64,
+            )
+            first_manifest = json.loads(
+                ((Path(tmp) / "first" / first.id / "manifest.json")).read_text(encoding="utf-8")
+            )
+            second_manifest = json.loads(
+                ((Path(tmp) / "second" / second.id / "manifest.json")).read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(first.content_sha256, second.content_sha256)
+        self.assertEqual(first_manifest["content_sha256"], second_manifest["content_sha256"])
+        self.assertEqual(first_manifest["included"][0]["path"], "small.txt")
+        self.assertEqual(first_manifest["excluded"][0], {"path": "large.bin", "reason": "file_too_large", "size": 65})
+
+    def test_server_inventory_round_trip_keeps_non_git_code_and_separate_datasets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            saved = save_server_inventory(
+                ServerInventorySnapshot(
+                    server_id="gpu-a",
+                    server_label="GPU A",
+                    roots=["/workspace", "/data"],
+                    code_candidates=[
+                        {"path": "/workspace/plain-code", "markers": ["pyproject.toml"], "git": False}
+                    ],
+                    dataset_candidates=[{"path": "/data/corpus", "size_bytes": 1024}],
+                    environments=[{"kind": "python", "path": "/usr/bin/python3", "version": "3.11"}],
+                    warnings=["search result limit reached"],
+                    probe_status="partial",
+                ),
+                state_path,
+            )
+            loaded = load_server_inventories(state_path)
+
+        self.assertEqual(loaded, [saved])
+        self.assertFalse(loaded[0].code_candidates[0]["git"])
+        self.assertEqual(loaded[0].dataset_candidates[0]["path"], "/data/corpus")
+        self.assertEqual(loaded[0].environments[0]["kind"], "python")
+        self.assertEqual(loaded[0].probe_status, "partial")
 
     def test_server_round_trip_keeps_password_private_in_public_dict(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -364,6 +553,24 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(events[0].payload["message"], "Explore low-bit KV cache compression.")
         self.assertEqual(patch.status, "proposed")
         self.assertEqual(patches[0].operations[0]["op"], "update_intent")
+
+    def test_research_project_round_trips_aris_manager_model_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            save_research_project(
+                ResearchProject(
+                    id="current",
+                    title="Current",
+                    aris_manager_model="gpt-5.5",
+                    aris_manager_effort="high",
+                ),
+                path,
+            )
+
+            loaded = load_research_projects(path)[0]
+
+        self.assertEqual(loaded.aris_manager_model, "gpt-5.5")
+        self.assertEqual(loaded.aris_manager_effort, "high")
 
     def test_local_workspace_and_code_snapshot_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -613,6 +820,7 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         )
 
         self.assertEqual(shard.phase, "setup")
+        self.assertEqual(shard.required_skills, ["run-experiment"])
         self.assertEqual(shard.server_id, "gpu-a")
         self.assertEqual(shard.remote_cwd, "/home/alice/research/current")
         self.assertEqual(shard.expected_artifacts, ["SETUP_REPORT.md", "DATA_REPORT.md", "ENV_REPORT.md", "SMOKE_TEST_REPORT.md", "setup/status.json"])
@@ -622,6 +830,7 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertIn("main-data", shard.prompt)
         self.assertIn("/data/datasets/main", shard.prompt)
         self.assertIn("setup/status.json", shard.prompt)
+        self.assertIn("$run-experiment", shard.prompt)
         self.assertIn("Do not use any Windows path", shard.prompt)
         self.assertNotIn(r"C:\Users\bihao", shard.prompt)
         self.assertEqual(readiness.status, "preparing")
@@ -732,6 +941,69 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(decisions[0].decision, "ask")
         self.assertEqual(decisions[0].server_id, "gpu-a")
         self.assertIn("requires approval before dispatch", decisions[0].reasons)
+
+    def test_scheduler_reserves_capacity_across_parallel_server_decisions(self):
+        run = ResearchRun(
+            id="rt-test",
+            title="Test",
+            objective="Explore",
+            permission_profile="full_auto_within_budget",
+        )
+        shards = [
+            ResearchShard(
+                id="analysis-a",
+                run_id=run.id,
+                title="Analysis A",
+                phase="analysis",
+                status="draft",
+                risk="low",
+                resource_request=ResourceRequest(kind="analysis", gpu="none", min_disk_free_gb=5),
+            ),
+            ResearchShard(
+                id="analysis-b",
+                run_id=run.id,
+                title="Analysis B",
+                phase="analysis",
+                status="draft",
+                risk="low",
+                resource_request=ResourceRequest(kind="analysis", gpu="none", min_disk_free_gb=5),
+            ),
+        ]
+        servers = [
+            ResearchServer(
+                id="server-a",
+                label="Server A",
+                ssh="a",
+                remote_cwd="/repo",
+                permission_ceiling="full_auto_within_budget",
+                max_concurrent_shards=1,
+            ),
+            ResearchServer(
+                id="server-b",
+                label="Server B",
+                ssh="b",
+                remote_cwd="/repo",
+                permission_ceiling="full_auto_within_budget",
+                max_concurrent_shards=1,
+            ),
+        ]
+        snapshots = [
+            ResearchResourceSnapshot(
+                server_id=server.id,
+                server_label=server.label,
+                online=True,
+                remote_cwd_ok=True,
+                disk_free_gb=100,
+                active_research_shards=0,
+                probe_status="ok",
+            )
+            for server in servers
+        ]
+
+        decisions = schedule_research_shards(run, shards, servers, snapshots)
+
+        self.assertEqual([decision.decision for decision in decisions], ["ready", "ready"])
+        self.assertEqual({decision.server_id for decision in decisions}, {"server-a", "server-b"})
 
     def test_scheduler_blocks_experiment_when_server_readiness_is_not_ready(self):
         run = ResearchRun(id="rt-test", title="Test", objective="Explore", permission_profile="full_auto_within_budget")
@@ -878,6 +1150,135 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(loaded.title, "Current workspace research")
         self.assertEqual(loaded.active_run_id, "rt-test")
 
+    def test_research_project_round_trips_controller_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            project = save_research_project(
+                ResearchProject(
+                    id="current",
+                    title="Current",
+                    aris_manager_access_mode="full_access",
+                    aris_manager_approval_policy="never",
+                ),
+                path,
+            )
+            loaded = load_research_projects(path)
+
+        self.assertEqual(project.aris_manager_access_mode, "full_access")
+        self.assertEqual(project.aris_manager_approval_policy, "never")
+        self.assertEqual(loaded, [project])
+
+    def test_load_research_state_migrates_legacy_controller_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "projects": [{"id": "current", "title": "Current"}],
+                        "unrelated_key": {"preserved": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            state = load_research_state(path)
+
+        self.assertEqual(state["schema_version"], 2)
+        self.assertEqual(state["projects"][0]["aris_manager_access_mode"], "read_only")
+        self.assertEqual(state["projects"][0]["aris_manager_approval_policy"], "on_request")
+        self.assertEqual(len(state["events"]["current"]), 1)
+        self.assertEqual(state["events"]["current"][0]["type"], "controller_permission_migrated")
+        self.assertEqual(state["unrelated_key"], {"preserved": True})
+
+    def test_load_research_state_conservatively_migrates_partial_controller_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "projects": [
+                            {
+                                "id": "access-only",
+                                "title": "Access only",
+                                "aris_manager_access_mode": "full_access",
+                            },
+                            {
+                                "id": "approval-only",
+                                "title": "Approval only",
+                                "aris_manager_approval_policy": "never",
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            state = load_research_state(path)
+
+        for project in state["projects"]:
+            self.assertEqual(project["aris_manager_access_mode"], "read_only")
+            self.assertEqual(project["aris_manager_approval_policy"], "on_request")
+            event = state["events"][project["id"]][0]
+            self.assertEqual(event["payload"]["aris_manager_access_mode"], project["aris_manager_access_mode"])
+            self.assertEqual(event["payload"]["aris_manager_approval_policy"], project["aris_manager_approval_policy"])
+
+    def test_load_research_state_controller_permission_migration_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            path.write_text(json.dumps({"projects": [{"id": "current", "title": "Current"}]}), encoding="utf-8")
+
+            migrated = load_research_state(path)
+            write_research_state(migrated, path)
+            reloaded = load_research_state(path)
+
+        self.assertEqual(len(reloaded["events"]["current"]), 1)
+        self.assertEqual(reloaded["events"]["current"], migrated["events"]["current"])
+
+    def test_research_project_rejects_invalid_controller_permissions(self):
+        with self.assertRaises(ValueError):
+            ResearchProject.from_dict(
+                {
+                    "id": "current",
+                    "title": "Current",
+                    "aris_manager_access_mode": "root",
+                    "aris_manager_approval_policy": "on_request",
+                }
+            )
+
+        with self.assertRaises(ValueError):
+            ResearchProject.from_dict(
+                {
+                    "id": "current",
+                    "title": "Current",
+                    "aris_manager_access_mode": "read_only",
+                    "aris_manager_approval_policy": "always",
+                }
+            )
+
+    def test_save_research_project_rejects_invalid_controller_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            with self.assertRaises(ValueError):
+                save_research_project(
+                    ResearchProject(
+                        id="invalid-access",
+                        title="Invalid access",
+                        aris_manager_access_mode="root",
+                    ),
+                    path,
+                )
+            with self.assertRaises(ValueError):
+                save_research_project(
+                    ResearchProject(
+                        id="invalid-approval",
+                        title="Invalid approval",
+                        aris_manager_approval_policy="always",
+                    ),
+                    path,
+                )
+
+        self.assertFalse(path.exists())
+
     def test_delete_research_server_removes_only_matching_id(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "servers.json"
@@ -895,6 +1296,79 @@ class ResearchModelPersistenceTests(unittest.TestCase):
 
             with self.assertRaises(json.JSONDecodeError):
                 load_research_runs(path)
+
+    def test_research_state_read_retries_transient_windows_permission_error(self):
+        from agent_console import research as research_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            path.write_text(json.dumps({"value": "ready"}), encoding="utf-8")
+            real_read_text = Path.read_text
+            attempts = 0
+
+            def flaky_read_text(candidate, *args, **kwargs):
+                nonlocal attempts
+                if candidate == path and attempts < 2:
+                    attempts += 1
+                    raise PermissionError("file is temporarily locked")
+                return real_read_text(candidate, *args, **kwargs)
+
+            with patch.object(Path, "read_text", new=flaky_read_text):
+                payload = research_module._read_json(path, default={})
+
+        self.assertEqual(payload, {"value": "ready"})
+        self.assertEqual(attempts, 2)
+
+    def test_research_state_write_atomically_replaces_complete_sibling_file(self):
+        from agent_console import research as research_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            path.write_text(json.dumps({"value": "old"}), encoding="utf-8")
+            replacements = []
+            real_replace = os.replace
+
+            def replace_after_inspection(source, destination):
+                source_path = Path(source)
+                destination_path = Path(destination)
+                replacements.append((source_path, destination_path))
+                self.assertEqual(source_path.parent, path.parent)
+                self.assertEqual(destination_path, path)
+                self.assertEqual(json.loads(source_path.read_text(encoding="utf-8")), {"value": "new"})
+                real_replace(source, destination)
+
+            with patch.object(research_module.os, "replace", side_effect=replace_after_inspection):
+                research_module._write_json(path, {"value": "new"})
+
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"value": "new"})
+            self.assertEqual(len(replacements), 1)
+            self.assertFalse(replacements[0][0].exists())
+
+    def test_research_state_write_retries_transient_windows_replace_denial(self):
+        from agent_console import research as research_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            path.write_text(json.dumps({"value": "old"}), encoding="utf-8")
+            real_replace = os.replace
+            attempts = []
+
+            def transient_replace(source, destination):
+                attempts.append((Path(source), Path(destination)))
+                if len(attempts) < 3:
+                    raise PermissionError(13, "temporary file sharing violation", str(destination))
+                real_replace(source, destination)
+
+            with (
+                patch.object(research_module.os, "replace", side_effect=transient_replace),
+                patch.object(research_module.time, "sleep") as sleep,
+            ):
+                research_module._write_json(path, {"value": "new"})
+
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"value": "new"})
+            self.assertEqual(len(attempts), 3)
+            self.assertEqual(sleep.call_count, 2)
+            self.assertFalse(attempts[-1][0].exists())
 
     def test_save_research_shards_rejects_mismatched_run_id(self):
         shard = ResearchShard(
@@ -950,6 +1424,27 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(decision.effective_profile, "ask_before_dispatch")
         self.assertTrue(decision.allowed_to_dispatch)
         self.assertTrue(decision.requires_approval)
+
+    def test_server_permission_can_inherit_current_run_profile(self):
+        from agent_console.research import effective_server_permission_ceiling
+
+        inherited = ResearchServer(
+            id="gpu-a",
+            label="GPU A",
+            ssh="alice@gpu-a",
+            permission_ceiling="plan_only",
+            permission_inherits_project=True,
+        )
+        overridden = ResearchServer(
+            id="gpu-b",
+            label="GPU B",
+            ssh="alice@gpu-b",
+            permission_ceiling="ask_before_dispatch",
+            permission_inherits_project=False,
+        )
+
+        self.assertEqual(effective_server_permission_ceiling("auto_safe_tasks", inherited), "auto_safe_tasks")
+        self.assertEqual(effective_server_permission_ceiling("auto_safe_tasks", overridden), "ask_before_dispatch")
 
     def test_manual_follow_up_allows_initial_dispatch_at_low_risk(self):
         from agent_console.research import effective_permission
@@ -1080,6 +1575,9 @@ class ResearchModelPersistenceTests(unittest.TestCase):
 
         self.assertIn("You are shard shard-idea for Research Run rt-test.", prompt)
         self.assertIn("Use ARIS as the main workflow system.", prompt)
+        self.assertIn("$idea-discovery", prompt)
+        self.assertIn("Invoke the required ARIS skills", prompt)
+        self.assertIn("Do not broaden the assignment", prompt)
         self.assertIn("Use the existing remote working directory.", prompt)
         self.assertIn("Do not rsync", prompt)
         self.assertNotIn("unless the assignment explicitly asks", prompt)
@@ -1095,6 +1593,21 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertIn("idea-stage/IDEA_REPORT.md", prompt)
         self.assertIn("must stay operational", prompt)
         self.assertIn("Do not claim final scientific acceptance", prompt)
+
+    def test_research_shard_round_trip_preserves_required_skills_and_worker_lifecycle(self):
+        shard = ResearchShard(
+            id="shard-exp",
+            run_id="rt-test",
+            title="Experiment",
+            phase="experiment_bridge",
+            required_skills=["experiment-bridge"],
+            worker_lifecycle_path="/repo/.clideck/lifecycle/rt-test-shard-exp.json",
+        )
+
+        restored = ResearchShard.from_dict(shard.to_dict())
+
+        self.assertEqual(restored.required_skills, ["experiment-bridge"])
+        self.assertEqual(restored.worker_lifecycle_path, "/repo/.clideck/lifecycle/rt-test-shard-exp.json")
 
     def test_research_conversation_jsonl_round_trip(self):
         from agent_console.research import append_research_message, load_research_messages
@@ -1574,6 +2087,85 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertEqual(followup_actions[0]["shard_id"], "shard-results")
         self.assertIn("analysis is ready", followup_actions[0]["reason"])
 
+    def test_build_research_next_actions_deduplicates_server_level_probe_actions(self):
+        project = ResearchProject(id="current", title="Current", active_run_id="rt-current")
+        run = ResearchRun(id="rt-current", title="Current", objective="Reproduce and explore")
+        server = ResearchServer(id="gpu-a", label="GPU A", ssh="gpu", remote_cwd="/repo")
+        shards = [
+            ResearchShard(id="shard-a", run_id=run.id, title="A", phase="analysis", server_id="gpu-a"),
+            ResearchShard(id="shard-b", run_id=run.id, title="B", phase="experiment_plan", server_id="gpu-a"),
+        ]
+
+        actions = build_research_next_actions(
+            project=project,
+            run=run,
+            shards=shards,
+            servers=[server],
+            resource_snapshots=[],
+            readiness=[],
+            dispatch_decisions=[
+                SchedulerDecision(shard_id="shard-a", decision="hold", server_id="gpu-a", blocking_reasons=["no fresh resource snapshot"]),
+                SchedulerDecision(shard_id="shard-b", decision="hold", server_id="gpu-a", blocking_reasons=["no fresh resource snapshot"]),
+            ],
+        )
+
+        probe_actions = [action for action in actions if action["action"] == "probe_resources"]
+        self.assertEqual(len(probe_actions), 1)
+        self.assertEqual(probe_actions[0]["server_id"], "gpu-a")
+        self.assertIsNone(probe_actions[0]["shard_id"])
+
+    def test_build_research_next_actions_omits_handled_failures_and_planned_followups(self):
+        project = ResearchProject(id="current", title="Current", active_run_id="rt-current")
+        run = ResearchRun(id="rt-current", title="Current", objective="Reproduce and explore")
+        server = ResearchServer(id="gpu-a", label="GPU A", ssh="gpu", remote_cwd="/repo")
+        failed_setup = ResearchShard(
+            id="setup-failed",
+            run_id=run.id,
+            title="Failed setup",
+            phase="setup",
+            status="failed",
+            server_id="gpu-a",
+            artifact_status="failed",
+        )
+        analyzed_smoke = ResearchShard(
+            id="smoke-collected",
+            run_id=run.id,
+            title="Collected smoke",
+            phase="experiment_bridge",
+            status="collected",
+            server_id="gpu-a",
+            artifact_status="collected",
+        )
+        planned_followup = ResearchShard(
+            id="followup-smoke-collected-claim",
+            run_id=run.id,
+            title="Evidence and claim review",
+            phase="analysis",
+            status="draft",
+            server_id="gpu-a",
+            depends_on=["smoke-collected"],
+        )
+
+        actions = build_research_next_actions(
+            project=project,
+            run=run,
+            shards=[failed_setup, analyzed_smoke, planned_followup],
+            servers=[server],
+            resource_snapshots=[],
+            readiness=[],
+            dispatch_decisions=[
+                SchedulerDecision(
+                    shard_id=planned_followup.id,
+                    decision="hold",
+                    server_id="gpu-a",
+                    blocking_reasons=["no fresh resource snapshot"],
+                )
+            ],
+            analysis_memory=[{"shard_id": analyzed_smoke.id, "summary": "smoke analyzed"}],
+        )
+
+        self.assertEqual([action["action"] for action in actions], ["probe_resources"])
+
     def test_build_research_loop_engine_routes_gate_to_standard_actions(self):
         project = ResearchProject(id="current", title="Current", active_run_id="rt-current")
         run = ResearchRun(id="rt-current", title="Current", objective="Reproduce and explore")
@@ -1785,6 +2377,207 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         )
         self.assertEqual(followup["stage"], "plan_followups")
         self.assertEqual(followup["recommended_actions"][0]["action"], "plan_followups")
+
+    def test_build_research_loop_status_accepts_existing_server_code_for_non_git_workspace(self):
+        project = ResearchProject(id="current", title="Current", active_run_id="rt-current")
+        run = ResearchRun(id="rt-current", title="Current", objective="Reproduce and explore")
+        server = ResearchServer(id="gpu-a", label="GPU A", ssh="gpu", remote_cwd="/root")
+        workspace = LocalWorkspace(
+            id="ws-current",
+            project_id="current",
+            local_root="D:/repo",
+            inspection_error="git inspection failed: HEAD is missing",
+        )
+        binding = ProjectServerBinding(
+            project_id="current",
+            server_id="gpu-a",
+            inventory_revision="inventory-1",
+            status="accepted",
+            code_mode="reuse_existing",
+            code_path="/root/ProAssist-ours",
+        )
+
+        status = build_research_loop_status(
+            project=project,
+            run=run,
+            workspace=workspace,
+            code_snapshot=None,
+            resource_bindings=[binding],
+            dataset_plans=[],
+            readiness=[
+                ServerReadiness(
+                    project_id="current",
+                    server_id="gpu-a",
+                    remote_workspace="/root/ProAssist-ours",
+                    status="ready",
+                )
+            ],
+            shards=[],
+            servers=[server],
+            next_actions=[],
+            analysis_memory=[],
+        )
+
+        self.assertEqual(status["stage"], "experiment_planning")
+        self.assertEqual(status["evidence"]["code_source"], "existing_server_binding")
+        self.assertNotIn("workspace", status["blocked_by"])
+        self.assertNotIn("code_snapshot", status["blocked_by"])
+
+    def test_research_loop_analyzes_collected_results_before_retrying_failed_collection(self):
+        project = ResearchProject(id="current", title="Current", active_run_id="rt-current")
+        run = ResearchRun(id="rt-current", title="Current", objective="Reproduce and explore")
+        server = ResearchServer(id="gpu-a", label="GPU A", ssh="gpu", remote_cwd="/repo")
+        workspace = LocalWorkspace(
+            id="ws-current",
+            project_id="current",
+            local_root="D:/repo",
+            git_remote="https://example/repo.git",
+            git_commit="abc123",
+        )
+        snapshot = CodeSnapshot(
+            id="snap-current",
+            project_id="current",
+            workspace_id="ws-current",
+            git_remote="https://example/repo.git",
+            branch="main",
+            commit="abc123",
+        )
+        readiness = ServerReadiness(
+            project_id="current",
+            server_id="gpu-a",
+            remote_workspace="/repo",
+            status="ready",
+        )
+        failed_collection = ResearchShard(
+            id="setup-failed",
+            run_id="rt-current",
+            title="Failed setup",
+            phase="setup",
+            status="failed",
+            server_id="gpu-a",
+            artifact_status="failed",
+        )
+        collected = ResearchShard(
+            id="smoke-collected",
+            run_id="rt-current",
+            title="Collected smoke",
+            phase="experiment_bridge",
+            status="collected",
+            server_id="gpu-a",
+            artifact_status="collected",
+        )
+        next_actions = [
+            {"action": "collect_artifacts", "shard_id": "setup-failed", "reason": "collection previously failed"},
+            {"action": "analyze_results", "shard_id": "smoke-collected", "reason": "collected artifacts are ready"},
+        ]
+
+        loop_status = build_research_loop_status(
+            project=project,
+            run=run,
+            workspace=workspace,
+            code_snapshot=snapshot,
+            dataset_plans=[],
+            readiness=[readiness],
+            shards=[failed_collection, collected],
+            servers=[server],
+            next_actions=next_actions,
+            analysis_memory=[],
+        )
+
+        self.assertEqual(loop_status["stage"], "analyze_results")
+        self.assertEqual(loop_status["recommended_actions"][0]["action"], "analyze_results")
+        self.assertEqual(loop_status["recommended_actions"][0]["shard_id"], "smoke-collected")
+
+        workflow = build_aris_workflow_state(
+            project=project,
+            run=run,
+            shards=[failed_collection, collected],
+            events=[],
+            analysis_memory=[],
+            loop_status=loop_status,
+        )
+
+        self.assertEqual(workflow["gate"], "create_analysis")
+        self.assertEqual(workflow["phase"], "analyze_results")
+
+        analysis_memory = [
+            {
+                "shard_id": "smoke-collected",
+                "summary": "orchestration smoke passed",
+                "result_to_claim": {"verdict": "inconclusive", "claim_supported": "partial"},
+                "iteration_policy": {"next_step": "clarify_evidence"},
+            }
+        ]
+        followup_status = build_research_loop_status(
+            project=project,
+            run=run,
+            workspace=workspace,
+            code_snapshot=snapshot,
+            dataset_plans=[],
+            readiness=[readiness],
+            shards=[failed_collection, collected],
+            servers=[server],
+            next_actions=[
+                {"action": "collect_artifacts", "shard_id": "setup-failed", "reason": "collection previously failed"},
+                {"action": "plan_followups", "shard_id": "smoke-collected", "reason": "analysis is ready"},
+            ],
+            analysis_memory=analysis_memory,
+        )
+
+        self.assertEqual(followup_status["stage"], "plan_followups")
+        self.assertEqual(followup_status["recommended_actions"][0]["action"], "plan_followups")
+
+        followup_workflow = build_aris_workflow_state(
+            project=project,
+            run=run,
+            shards=[failed_collection, collected],
+            events=[],
+            analysis_memory=analysis_memory,
+            loop_status=followup_status,
+        )
+
+        self.assertEqual(followup_workflow["gate"], "plan_next_round")
+        self.assertEqual(followup_workflow["phase"], "result_to_claim")
+
+        planned_followup = ResearchShard(
+            id="followup-smoke-collected-claim",
+            run_id="rt-current",
+            title="Evidence and claim review",
+            phase="analysis",
+            status="draft",
+            server_id="gpu-a",
+            depends_on=["smoke-collected"],
+        )
+        planned_status = build_research_loop_status(
+            project=project,
+            run=run,
+            workspace=workspace,
+            code_snapshot=snapshot,
+            dataset_plans=[],
+            readiness=[readiness],
+            shards=[failed_collection, collected, planned_followup],
+            servers=[server],
+            next_actions=[
+                {"action": "collect_artifacts", "shard_id": "setup-failed", "reason": "collection previously failed"},
+                {"action": "probe_resources", "shard_id": "followup-smoke-collected-claim", "reason": "no fresh resource snapshot"},
+            ],
+            analysis_memory=analysis_memory,
+        )
+
+        self.assertEqual(planned_status["stage"], "resource_probe")
+        self.assertEqual(planned_status["recommended_actions"][0]["action"], "probe_resources")
+
+        planned_workflow = build_aris_workflow_state(
+            project=project,
+            run=run,
+            shards=[failed_collection, collected, planned_followup],
+            events=[],
+            analysis_memory=analysis_memory,
+            loop_status=planned_status,
+        )
+
+        self.assertEqual(planned_workflow["gate"], "probe_resources")
+        self.assertEqual(planned_workflow["phase"], "resource_probe")
 
     def test_build_research_loop_status_links_pending_actions_for_confirmation(self):
         project = ResearchProject(id="current", title="Current", active_run_id="rt-current")
@@ -2026,6 +2819,16 @@ class ResearchModelPersistenceTests(unittest.TestCase):
         self.assertFalse(by_action["analyze_results"]["safe_auto"])
         self.assertFalse(by_action["plan_followups"]["safe_auto"])
         self.assertTrue(all(row["requires_confirmation"] for row in actions))
+
+    def test_infer_chat_action_intents_treats_research_progress_summary_as_read_only(self):
+        actions = infer_chat_action_intents("看一下我们目前实验推进方向和进度")
+
+        self.assertNotIn("monitor", {row["action"] for row in actions})
+
+    def test_infer_chat_action_intents_still_recognizes_explicit_runtime_monitoring(self):
+        actions = infer_chat_action_intents("监控一下实验的运行进度")
+
+        self.assertIn("monitor", {row["action"] for row in actions})
 
     def test_generate_plan_patch_updates_intent_and_creates_idempotent_shards(self):
         project = ResearchProject(
