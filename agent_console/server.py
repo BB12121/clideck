@@ -24,12 +24,13 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from uuid import UUID
 
-from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from agent_console.app_server import AppServerResult, CodexAppServerClient
+from agent_console.app_server import APP_SERVER_TIMEOUT_SECONDS, AppServerResult, CodexAppServerClient
+from agent_console.bilinote import BiliNoteBridge
 from agent_console.collectors.local import collect_local_snapshot
 from agent_console.collectors.ssh import (
     collect_ssh_artifacts,
@@ -41,10 +42,12 @@ from agent_console.collectors.ssh import (
     read_ssh_worker_lifecycle,
     read_ssh_screen_capture,
     read_ssh_timeline,
+    send_ssh_screen_approval,
     send_ssh_screen_input,
     start_ssh_screen_session,
 )
 from agent_console.config import HostConfig, delete_host, discover_ssh_hosts, load_hosts, save_host
+from agent_console.idea_scout import IdeaScoutBridge
 from agent_console.mobile import (
     MobileSettings,
     build_pairing_payload,
@@ -53,7 +56,7 @@ from agent_console.mobile import (
     qr_svg_data_uri,
     validate_mobile_token,
 )
-from agent_console.models import CollectorError, HostSnapshot, now_ms
+from agent_console.models import CollectorError, HostSnapshot, build_session_key, now_ms
 from agent_console.resource_binding import (
     ProjectServerBinding,
     build_resource_candidate_packet,
@@ -168,6 +171,7 @@ from agent_console.research import (
 HERE = Path(__file__).parent
 STATIC_DIR = HERE / "static"
 INDEX_FILE = STATIC_DIR / "index.html"
+APP_INDEX_FILE = STATIC_DIR / "app" / "index.html"
 MAX_TIMELINE_EVENTS = 500
 SCREEN_ASSIGNMENTS_FILE = Path("agent-console-state.json")
 NOTIFICATION_POLL_SECONDS = 15
@@ -324,7 +328,40 @@ def refresh_snapshots(app: FastAPI) -> list[HostSnapshot]:
     state = _state(app)
     state.snapshots = snapshots
     state.last_refresh_ms = now_ms()
-    return snapshots
+    return _snapshot_runtime_view(app, snapshots)
+
+
+def _snapshot_runtime_view(app: FastAPI, snapshots: list[HostSnapshot]) -> list[HostSnapshot]:
+    client = _state(app).codex_app_server
+    if client is None or not hasattr(client, "pending_approvals"):
+        return snapshots
+
+    waiting_keys: set[str] = set()
+    for host in snapshots:
+        if host.host_id != "local":
+            continue
+        for session in host.sessions:
+            if session.platform != "codex" or not session.session_id:
+                continue
+            try:
+                approvals = client.pending_approvals(session.session_id)
+            except Exception:
+                continue
+            if approvals:
+                waiting_keys.add(session.key)
+    if not waiting_keys:
+        return snapshots
+
+    runtime_snapshots = deepcopy(snapshots)
+    for host in runtime_snapshots:
+        for session in host.sessions:
+            if session.key not in waiting_keys:
+                continue
+            session.status = "waiting"
+            session.confidence = "high"
+            if "app_server_approval" not in session.evidence:
+                session.evidence.append("app_server_approval")
+    return runtime_snapshots
 
 
 def start_notification_monitor(app: FastAPI) -> None:
@@ -536,6 +573,8 @@ def create_app() -> FastAPI:
         allow_credentials=False,
     )
     app.state.agent_console = SnapshotState()
+    app.state.idea_scout = IdeaScoutBridge.from_environment()
+    app.state.bilinote = BiliNoteBridge.from_environment()
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="agent-console-static")
@@ -566,8 +605,7 @@ def create_app() -> FastAPI:
             return JSONResponse({"detail": detail}, status_code=status_code)
         return JSONResponse({"detail": "mobile auth is not enabled"}, status_code=403)
 
-    @app.get("/", response_class=HTMLResponse)
-    def index() -> HTMLResponse:
+    def classic_index() -> HTMLResponse:
         if INDEX_FILE.exists():
             return HTMLResponse(INDEX_FILE.read_text(encoding="utf-8"))
         return HTMLResponse(
@@ -575,9 +613,51 @@ def create_app() -> FastAPI:
             "<body><h1>CliDeck</h1></body></html>"
         )
 
+    def app_index(request: Request) -> HTMLResponse:
+        if not APP_INDEX_FILE.exists():
+            return classic_index()
+        root_path = str(request.scope.get("root_path", "")).rstrip("/")
+        html = APP_INDEX_FILE.read_text(encoding="utf-8").replace(
+            "/__CLIDECK_RUNTIME_BASE__",
+            root_path,
+        )
+        return HTMLResponse(html)
+
+    @app.get("/", response_class=HTMLResponse)
+    def index(request: Request) -> HTMLResponse:
+        return app_index(request)
+
+    @app.get("/classic", response_class=HTMLResponse)
+    def classic_page() -> HTMLResponse:
+        return classic_index()
+
+    @app.get("/infrastructure", response_class=HTMLResponse)
+    def infrastructure_page(request: Request) -> HTMLResponse:
+        return app_index(request)
+
+    @app.get("/research", response_class=HTMLResponse)
+    def research_page(request: Request) -> HTMLResponse:
+        return app_index(request)
+
+    @app.get("/research/{project_id:path}", response_class=HTMLResponse)
+    def research_project_page(request: Request, project_id: str) -> HTMLResponse:
+        return app_index(request)
+
+    @app.get("/idea-scout", response_class=HTMLResponse)
+    def idea_scout_page(request: Request) -> HTMLResponse:
+        return app_index(request)
+
+    @app.get("/idea-scout/{library_id:path}", response_class=HTMLResponse)
+    def idea_scout_library_page(request: Request, library_id: str) -> HTMLResponse:
+        return app_index(request)
+
+    @app.get("/video-notes", response_class=HTMLResponse)
+    def video_notes_page(request: Request) -> HTMLResponse:
+        return app_index(request)
+
     @app.get("/sessions/{key:path}", response_class=HTMLResponse)
-    def session_page(key: str) -> HTMLResponse:
-        return index()
+    def session_page(request: Request, key: str) -> HTMLResponse:
+        return app_index(request)
 
     @app.get("/pair", response_class=HTMLResponse)
     def pair_page(request: Request) -> HTMLResponse:
@@ -684,6 +764,284 @@ def create_app() -> FastAPI:
     @app.get("/api/settings")
     def api_settings() -> dict:
         return {"desktop_notifications_enabled": _load_desktop_notifications_enabled()}
+
+    @app.get("/api/video-notes/status")
+    def api_video_notes_status() -> dict:
+        return {"module": app.state.bilinote.status()}
+
+    @app.post("/api/video-notes/start")
+    def api_start_video_notes() -> dict:
+        try:
+            return {"module": app.state.bilinote.start()}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/api/idea-scout/workspace")
+    def api_idea_scout_workspace(
+        library_id: str = Query(""),
+        q: str = Query(""),
+        priority: str = Query(""),
+        sort: str = Query("rank_score"),
+        topic: str = Query(""),
+        limit: int = Query(60, ge=1, le=1000),
+    ) -> dict:
+        try:
+            return app.state.idea_scout.workspace(
+                library_id=library_id,
+                query=q,
+                priority=priority,
+                sort=sort,
+                topic=topic,
+                limit=limit,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/api/idea-scout/zotero/settings")
+    def api_idea_scout_zotero_settings() -> dict:
+        return {"settings": app.state.idea_scout.zotero_settings()}
+
+    @app.post("/api/idea-scout/zotero/settings")
+    def api_save_idea_scout_zotero_settings(payload: dict[str, Any] = Body(...)) -> dict:
+        try:
+            return {"settings": app.state.idea_scout.configure_zotero(payload)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.delete("/api/idea-scout/zotero/settings")
+    def api_clear_idea_scout_zotero_settings() -> dict:
+        try:
+            return {"settings": app.state.idea_scout.clear_zotero_settings()}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/api/idea-scout/zotero/local-pdf")
+    def api_idea_scout_zotero_local_pdf_status() -> dict:
+        return {"bridge": app.state.idea_scout.zotero_pdf_bridge_status()}
+
+    @app.post("/api/idea-scout/zotero/local-pdf/settings")
+    def api_configure_idea_scout_zotero_local_pdf(payload: dict[str, Any] = Body(...)) -> dict:
+        try:
+            return {"bridge": app.state.idea_scout.configure_zotero_pdf_bridge(payload)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/idea-scout/zotero/local-pdf/install")
+    def api_install_idea_scout_zotero_local_pdf() -> dict:
+        try:
+            return {"bridge": app.state.idea_scout.install_zotero_pdf_bridge()}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/api/idea-scout/zotero/local-pdf/plugin.xpi")
+    def api_download_idea_scout_zotero_local_pdf_plugin() -> FileResponse:
+        try:
+            package = app.state.idea_scout.zotero_pdf_bridge_plugin_package()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FileResponse(
+            package,
+            media_type="application/x-xpinstall",
+            filename="clideck-local-pdf-bridge.xpi",
+        )
+
+    @app.post("/api/idea-scout/jobs")
+    def api_start_idea_scout_job(payload: dict[str, Any] = Body(...)) -> dict:
+        try:
+            return {"job": app.state.idea_scout.start_job(payload)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/api/idea-scout/jobs/{job_id}")
+    def api_idea_scout_job(job_id: str) -> dict:
+        try:
+            return {"job": app.state.idea_scout.job(job_id)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="IdeaScout job not found") from exc
+
+    @app.get("/api/idea-scout/libraries/{library_id}/articles/{article_id}")
+    def api_idea_scout_article(library_id: str, article_id: int) -> dict:
+        try:
+            return {"paper": app.state.idea_scout.article(library_id, article_id)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="IdeaScout paper not found") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/api/idea-scout/libraries/{library_id}/articles/{article_id}/knowledge.md")
+    def api_export_idea_scout_article_knowledge(library_id: str, article_id: int) -> Response:
+        try:
+            exported = app.state.idea_scout.article_knowledge_export(library_id, article_id, "markdown")
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="IdeaScout paper not found") from exc
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return Response(
+            content=exported.content,
+            media_type=exported.media_type,
+            headers={"Content-Disposition": f'attachment; filename="{exported.filename}"'},
+        )
+
+    @app.post("/api/idea-scout/libraries/{library_id}/articles/{article_id}/analysis")
+    def api_analyze_idea_scout_article(
+        library_id: str,
+        article_id: int,
+        force: bool = Query(False),
+    ) -> dict:
+        try:
+            return {"job": app.state.idea_scout.analyze(library_id, article_id, force=force)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="IdeaScout paper not found") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/idea-scout/libraries/{library_id}/topic-map")
+    def api_idea_scout_topic_map(library_id: str, force: bool = Query(False)) -> dict:
+        try:
+            return app.state.idea_scout.topic_map(library_id, force=force)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="IdeaScout library not found") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/idea-scout/libraries/{library_id}/citation-map")
+    def api_idea_scout_citation_map(library_id: str, force: bool = Query(False)) -> dict:
+        try:
+            return app.state.idea_scout.citation_map(library_id, force=force)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="IdeaScout library not found") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/api/idea-scout/libraries/{library_id}/export.json")
+    def api_export_idea_scout_library(library_id: str) -> JSONResponse:
+        try:
+            payload = app.state.idea_scout.export_library(library_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="IdeaScout library not found") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return JSONResponse(
+            payload,
+            headers={"Content-Disposition": f'attachment; filename="{library_id}.json"'},
+        )
+
+    @app.get("/api/idea-scout/libraries/{library_id}/knowledge/export.zip")
+    def api_export_idea_scout_knowledge_bundle(library_id: str) -> Response:
+        return _idea_scout_knowledge_response(app, library_id, "bundle")
+
+    @app.get("/api/idea-scout/libraries/{library_id}/knowledge/zotero.bib")
+    def api_export_idea_scout_zotero_bibtex(library_id: str) -> Response:
+        return _idea_scout_knowledge_response(app, library_id, "bibtex")
+
+    @app.get("/api/idea-scout/libraries/{library_id}/knowledge/zotero-missing.bib")
+    def api_export_idea_scout_zotero_missing_bibtex(library_id: str) -> Response:
+        try:
+            exported = app.state.idea_scout.zotero_missing_export(library_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="IdeaScout library not found") from exc
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return Response(
+            content=exported.content,
+            media_type=exported.media_type,
+            headers={"Content-Disposition": f'attachment; filename="{exported.filename}"'},
+        )
+
+    @app.post("/api/idea-scout/libraries/{library_id}/knowledge/zotero-sync")
+    def api_sync_idea_scout_zotero_collection(
+        library_id: str,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict:
+        try:
+            report = app.state.idea_scout.sync_zotero_collection(
+                library_id,
+                collection_name=str(payload.get("collection_name") or ""),
+                dry_run=payload.get("confirm") is not True,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="IdeaScout library not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return {"sync": report}
+
+    @app.post("/api/idea-scout/libraries/{library_id}/knowledge/zotero-local-pdf")
+    def api_sync_idea_scout_zotero_local_pdfs(
+        library_id: str,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict:
+        try:
+            report = app.state.idea_scout.sync_zotero_local_pdfs(
+                library_id,
+                dry_run=payload.get("confirm") is not True,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="IdeaScout library not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return {"sync": report}
+
+    @app.post("/api/idea-scout/libraries/{library_id}/knowledge/codex-pdf-recovery")
+    def api_start_idea_scout_codex_pdf_recovery(
+        library_id: str,
+        payload: dict[str, Any] = Body(...),
+    ) -> dict:
+        confirmed = payload.get("confirm") is True
+        try:
+            task = app.state.idea_scout.prepare_zotero_pdf_recovery(
+                library_id,
+                dry_run=not confirmed,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="IdeaScout library not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        public_task = {key: value for key, value in task.items() if key != "prompt"}
+        public_task["launched"] = False
+        if not confirmed or int(task.get("recovery_count") or 0) <= 0:
+            return {"task": public_task}
+
+        working_directory = str(task.get("working_directory") or "").strip()
+        prompt = str(task.get("prompt") or "").strip()
+        if not working_directory or not prompt:
+            raise HTTPException(status_code=502, detail="Codex PDF recovery task is incomplete")
+
+        result, error = _start_local_codex_exec_task(
+            prompt,
+            cwd=working_directory,
+            process_registry=_state(app).local_codex_processes,
+        )
+        if error or result is None:
+            raise HTTPException(status_code=502, detail=error or "Unable to start Codex PDF recovery")
+
+        _state(app).snapshots = []
+        _state(app).last_refresh_ms = None
+        public_task.update(
+            {
+                "launched": True,
+                "thread_id": result.thread_id,
+                "turn_id": result.turn_id,
+                "session_key": build_session_key("local", "codex", session_id=result.thread_id),
+            }
+        )
+        return {"task": public_task}
+
+    @app.get("/api/idea-scout/libraries/{library_id}/knowledge/references.csl.json")
+    def api_export_idea_scout_csl_json(library_id: str) -> Response:
+        return _idea_scout_knowledge_response(app, library_id, "csl-json")
 
     @app.get("/api/mobile/ping")
     def api_mobile_ping() -> dict:
@@ -2307,18 +2665,63 @@ def create_app() -> FastAPI:
         if not session.screen_session:
             raise HTTPException(status_code=409, detail="session is not attached to a screen session")
         text = _screen_key_text(payload)
-        error = send_ssh_screen_input(
-            host_config.ssh,
-            session.screen_session,
-            text,
-            password=host_config.password,
-            timeout_seconds=host_config.command_timeout_seconds,
-            enter=False,
-        )
-        if error:
-            raise HTTPException(status_code=502, detail=error)
+        action = payload.get("action")
+        approval_action = action in {"accept", "acceptForSession", "decline", "cancel"}
+        pending_confirmation = False
+        confirmation_error = None
+        if approval_action:
+            approval_result, approval_error = send_ssh_screen_approval(
+                host_config.ssh,
+                session.screen_session,
+                text,
+                password=host_config.password,
+                timeout_seconds=host_config.command_timeout_seconds,
+            )
+            if approval_error or approval_result is None:
+                raise HTTPException(status_code=502, detail=approval_error or "远程 Screen 审批失败")
+            approval_state = approval_result.get("state")
+            if approval_state == "no_prompt":
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "检测到记录中的待处理调用，但当前 Screen 没有显示审批界面。"
+                        "会话可能已经离开该请求，或绑定到了其他 Screen；已停止发送按键以避免误输入。"
+                    ),
+                )
+            if approval_state == "unconfirmed":
+                # The key has already reached Screen. Treat this as accepted but
+                # still settling so the UI does not encourage a duplicate click.
+                if approval_result.get("sent") is not True:
+                    raise HTTPException(status_code=502, detail="远程 Screen 未能发送审批按键")
+                pending_confirmation = True
+                confirmation_error = approval_result.get("error")
+                confirmed = False
+            elif approval_state != "confirmed" or approval_result.get("confirmed") is not True:
+                detail = approval_result.get("error") or "远程 Screen 未能处理审批操作"
+                raise HTTPException(status_code=502, detail=detail)
+            else:
+                confirmed = True
+        else:
+            error = send_ssh_screen_input(
+                host_config.ssh,
+                session.screen_session,
+                text,
+                password=host_config.password,
+                timeout_seconds=host_config.command_timeout_seconds,
+                enter=False,
+            )
+            if error:
+                raise HTTPException(status_code=502, detail=error)
+            confirmed = True
+        # Force the next timeline request to re-read the transcript and current
+        # Screen footer. New Agent/tool output should retire the approval card.
+        _state(app).snapshots = []
+        _state(app).last_refresh_ms = None
         return {
             "sent": True,
+            "confirmed": confirmed,
+            "pending_confirmation": pending_confirmation,
+            "confirmation_error": confirmation_error,
             "session": session.to_dict(),
             "host": _snapshot_host_context(host),
             "screen_session": session.screen_session,
@@ -2524,12 +2927,53 @@ def create_app() -> FastAPI:
             "command": session.resume_command,
         }
 
+    @app.post("/api/sessions/{key}/remote-resume")
+    def api_remote_resume(key: str) -> dict:
+        session, host = _find_session_or_404(app, key)
+        host_config = _host_config_by_id(host.host_id)
+        if host_config is None or not host_config.enable_actions:
+            raise HTTPException(status_code=403, detail="session actions are disabled for this host")
+        if host_config.type != "ssh" or not host_config.ssh:
+            raise HTTPException(status_code=409, detail="remote resume is only available for SSH hosts")
+        if session.platform != "codex" or not session.session_id:
+            raise HTTPException(status_code=409, detail="session is not a resumable Codex session")
+        if session.screen_session:
+            raise HTTPException(status_code=409, detail="session is already attached to a Screen")
+        screen_name = f"codex-resume-{session.session_id[-5:]}-{now_ms()}"
+        result, error = start_ssh_screen_session(
+            host_config.ssh,
+            cwd=session.cwd or "~",
+            screen_name=screen_name,
+            command="codex",
+            initial_prompt=None,
+            password=host_config.password,
+            timeout_seconds=host_config.command_timeout_seconds,
+            full_access=False,
+            resume_session_id=session.session_id,
+        )
+        if error:
+            raise HTTPException(status_code=502, detail=error)
+        _state(app).snapshots = []
+        _state(app).last_refresh_ms = None
+        return {
+            "started": True,
+            "session": session.to_dict(),
+            "host": _snapshot_host_context(host),
+            "screen": result,
+        }
+
     @app.post("/api/sessions/{key}/screen-assignment")
     def api_screen_assignment(key: str, payload: dict[str, Any] = Body(...)) -> dict:
         session, host = _find_session_or_404(app, key)
         screen_session = _screen_assignment_value(payload)
         if screen_session and not _host_has_screen(host, screen_session):
             raise HTTPException(status_code=400, detail="screen_session is not available on this host")
+        owner = _screen_owner(host, screen_session, exclude_key=key) if screen_session else None
+        if owner is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"该 Screen 当前属于另一个会话：{owner.key}",
+            )
         _save_screen_assignment(key, screen_session)
         session.screen_session = screen_session
         return {
@@ -2539,6 +2983,22 @@ def create_app() -> FastAPI:
         }
 
     return app
+
+
+def _idea_scout_knowledge_response(app: FastAPI, library_id: str, export_format: str) -> Response:
+    try:
+        exported = app.state.idea_scout.knowledge_export(library_id, export_format)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="IdeaScout library not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return Response(
+        content=exported.content,
+        media_type=exported.media_type,
+        headers={"Content-Disposition": f'attachment; filename="{exported.filename}"'},
+    )
 
 
 def _state(app: FastAPI) -> SnapshotState:
@@ -2640,7 +3100,7 @@ def _snapshots(app: FastAPI, *, collect_if_empty: bool) -> list[HostSnapshot]:
     state = _state(app)
     if collect_if_empty and not state.snapshots:
         return refresh_snapshots(app)
-    return state.snapshots
+    return _snapshot_runtime_view(app, state.snapshots)
 
 
 def _host_metadata(host: HostConfig) -> dict[str, Any]:
@@ -2753,9 +3213,9 @@ def _screen_key_text(payload: dict[str, Any]) -> str:
         "left": "\x1b[D",
         "right": "\x1b[C",
         "ctrl_c": "\x03",
-        "accept": "\r",
-        "acceptForSession": "\x1b[B\r",
-        "decline": "\x1b[B\x1b[B\r",
+        "accept": "y",
+        "acceptForSession": "a",
+        "decline": "d",
         "cancel": "\x03",
     }
     if action not in mapping:
@@ -2867,6 +3327,128 @@ def _send_local_codex_app_server_prompt(
         return client.start_turn(session_id, text, **turn_options), None
     except Exception as exc:
         return None, str(exc)
+
+
+def _start_local_codex_exec_task(
+    text: str,
+    *,
+    cwd: str,
+    process_registry: dict[str, subprocess.Popen[bytes] | subprocess.Popen[str]],
+) -> tuple[AppServerResult | None, str | None]:
+    codex = shutil.which("codex.cmd") or shutil.which("codex.exe") or shutil.which("codex")
+    if not codex:
+        return None, "codex CLI was not found on PATH"
+    try:
+        working_directory = _resolved_local_codex_cwd(cwd, require_cwd=True)
+    except ValueError as exc:
+        return None, str(exc)
+
+    log_suffix = f"{int(time.time() * 1000)}-{os.getpid()}"
+    stdout_path = Path(working_directory) / f".clideck-codex-recovery-{log_suffix}.jsonl"
+    stderr_path = Path(working_directory) / f".clideck-codex-recovery-{log_suffix}.err.log"
+    command = [
+        codex,
+        "exec",
+        "--skip-git-repo-check",
+        "--sandbox",
+        "workspace-write",
+        "-c",
+        "sandbox_workspace_write.network_access=true",
+        "--json",
+        "-C",
+        working_directory,
+        "-",
+    ]
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=working_directory,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=creationflags,
+        )
+    except OSError as exc:
+        return None, str(exc)
+
+    started = threading.Event()
+    task_state: dict[str, str] = {}
+
+    def drain_stdout() -> None:
+        stream = process.stdout
+        if stream is None:
+            return
+        with stdout_path.open("w", encoding="utf-8") as log:
+            for line in stream:
+                log.write(line)
+                log.flush()
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                thread_id = event.get("thread_id") if event.get("type") == "thread.started" else None
+                if isinstance(thread_id, str) and thread_id:
+                    task_state["thread_id"] = thread_id
+                    started.set()
+
+    def drain_stderr() -> None:
+        stream = process.stderr
+        if stream is None:
+            return
+        with stderr_path.open("w", encoding="utf-8") as log:
+            for line in stream:
+                log.write(line)
+                log.flush()
+
+    stdout_reader = threading.Thread(target=drain_stdout, daemon=True, name="clideck-codex-exec-stdout")
+    stderr_reader = threading.Thread(target=drain_stderr, daemon=True, name="clideck-codex-exec-stderr")
+    stdout_reader.start()
+    stderr_reader.start()
+    try:
+        if process.stdin is None:
+            raise OSError("codex exec stdin is unavailable")
+        process.stdin.write(text)
+        process.stdin.close()
+    except OSError as exc:
+        process.terminate()
+        return None, f"Unable to send Codex recovery prompt: {exc}"
+
+    deadline = time.monotonic() + APP_SERVER_TIMEOUT_SECONDS
+    while not started.is_set() and process.poll() is None and time.monotonic() < deadline:
+        started.wait(timeout=0.05)
+    thread_id = task_state.get("thread_id")
+    if not thread_id:
+        if process.poll() is None:
+            process.terminate()
+        stderr_reader.join(timeout=1)
+        detail = ""
+        try:
+            detail = stderr_path.read_text(encoding="utf-8", errors="replace")[-2000:].strip()
+        except OSError:
+            pass
+        return None, detail or "Codex exec did not report a thread id"
+
+    process_registry[thread_id] = process
+
+    def release_process() -> None:
+        process.wait()
+        if process_registry.get(thread_id) is process:
+            process_registry.pop(thread_id, None)
+
+    threading.Thread(target=release_process, daemon=True, name="clideck-codex-exec-wait").start()
+    return (
+        AppServerResult(
+            mode="exec",
+            thread_id=thread_id,
+            response={"stdout_path": str(stdout_path), "stderr_path": str(stderr_path)},
+        ),
+        None,
+    )
 
 
 def _resolved_local_codex_cwd(cwd: str | None, *, require_cwd: bool) -> str | None:
@@ -5530,6 +6112,18 @@ def _host_has_screen(host: HostSnapshot, screen_session: str) -> bool:
     return any(row.get("screen_session") == screen_session for row in host.screen_sessions)
 
 
+def _screen_owner(host: HostSnapshot, screen_session: str, *, exclude_key: str | None = None):
+    for session in host.sessions:
+        if session.key == exclude_key:
+            continue
+        if session.screen_session != screen_session:
+            continue
+        if session.platform == "screen" and session.source == "screen":
+            continue
+        return session
+    return None
+
+
 def _load_console_state(path: Path | None = None) -> dict[str, Any]:
     state_path = SCREEN_ASSIGNMENTS_FILE if path is None else path
     try:
@@ -5578,11 +6172,18 @@ def _apply_screen_assignments(hosts: list[HostSnapshot]) -> None:
     assignments = _load_screen_assignments()
     for host in hosts:
         available = {row.get("screen_session") for row in host.screen_sessions}
+        occupied_by_screen = {
+            session.screen_session: session.key
+            for session in host.sessions
+            if session.screen_session and not (session.platform == "screen" and session.source == "screen")
+        }
         if assignments:
             for session in host.sessions:
                 assigned = assignments.get(session.key)
-                if assigned and assigned in available:
+                owner_key = occupied_by_screen.get(assigned) if assigned else None
+                if assigned and assigned in available and (owner_key is None or owner_key == session.key):
                     session.screen_session = assigned
+                    occupied_by_screen[assigned] = session.key
         occupied = {
             session.screen_session
             for session in host.sessions

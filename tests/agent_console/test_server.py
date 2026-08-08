@@ -67,6 +67,37 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(data["counts"]["total"], 1)
         self.assertEqual(data["counts"]["running"], 1)
 
+    def test_snapshot_marks_local_codex_with_pending_approval_as_waiting(self):
+        from agent_console import server
+
+        class FakeAppServer:
+            pending = True
+
+            def pending_approvals(self, thread_id):
+                if thread_id != "session-1" or not self.pending:
+                    return []
+                return [{"id": "approval-1", "thread_id": thread_id, "kind": "command"}]
+
+        snapshot = self.make_snapshot()
+        app = server.create_app()
+        app.state.agent_console.codex_app_server = FakeAppServer()
+
+        with patch.object(server, "collect_all_hosts_once", return_value=[snapshot]):
+            client = TestClient(app)
+            response = client.get("/api/snapshot")
+            app.state.agent_console.codex_app_server.pending = False
+            resolved_response = client.get("/api/snapshot")
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        session = data["hosts"][0]["sessions"][0]
+        self.assertEqual(session["status"], "waiting")
+        self.assertEqual(session["confidence"], "high")
+        self.assertIn("app_server_approval", session["evidence"])
+        self.assertEqual(data["counts"]["waiting"], 1)
+        self.assertEqual(data["counts"]["running"], 0)
+        self.assertEqual(resolved_response.json()["hosts"][0]["sessions"][0]["status"], "running")
+
     def test_default_research_runs_dir_uses_research_default(self):
         from agent_console import server
         from agent_console.research import RUNS_DIR
@@ -357,7 +388,32 @@ class AgentConsoleServerTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertIn("CliDeck", response.text)
-        self.assertIn('id="session-page"', response.text)
+        self.assertIn('id="root"', response.text)
+        self.assertIn('src="/static/app/assets/', response.text)
+        self.assertNotIn("__CLIDECK_RUNTIME_BASE__", response.text)
+
+    def test_spa_routes_and_classic_rollback_are_available(self):
+        from agent_console import server
+
+        client = TestClient(server.create_app())
+        for path in ("/", "/infrastructure", "/research", "/research/project-one"):
+            response = client.get(path)
+            self.assertEqual(response.status_code, 200, path)
+            self.assertIn('id="root"', response.text, path)
+
+        classic = client.get("/classic")
+        self.assertEqual(classic.status_code, 200)
+        self.assertIn('id="session-page"', classic.text)
+
+    def test_spa_index_uses_mounted_root_path_for_assets_and_api_base(self):
+        from agent_console import server
+
+        response = TestClient(server.create_app(), root_path="/agent-console").get("/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('window.__CLIDECK_BASE__ = "/agent-console"', response.text)
+        self.assertIn('src="/agent-console/static/app/assets/', response.text)
+        self.assertNotIn("__CLIDECK_RUNTIME_BASE__", response.text)
 
     def test_research_servers_crud_does_not_return_password(self):
         from agent_console import server
@@ -12822,6 +12878,52 @@ class AgentConsoleServerTests(unittest.TestCase):
         session = sessions[0]
         self.assertEqual(session["screen_session"], "658429.pdn")
 
+    def test_snapshot_ignores_manual_assignment_to_screen_owned_by_another_session(self):
+        from agent_console import server
+
+        snapshot = HostSnapshot(
+            host_id="gpu-a",
+            host_label="GPU A",
+            collected_at_ms=123,
+            sessions=[
+                HostSession(
+                    key="gpu-a-codex-pending",
+                    host_id="gpu-a",
+                    platform="codex",
+                    source="cli",
+                    status="waiting",
+                    confidence="high",
+                ),
+                HostSession(
+                    key="gpu-a-codex-active",
+                    host_id="gpu-a",
+                    platform="codex",
+                    source="cli",
+                    status="completed",
+                    confidence="high",
+                    screen_session="4140982.codex",
+                    evidence=["screen", "screen_transcript_fd"],
+                ),
+            ],
+            screen_sessions=[{"screen_session": "4140982.codex", "name": "codex"}],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "agent-console-state.json"
+            state_file.write_text(
+                json.dumps({"screen_assignments": {"gpu-a-codex-pending": "4140982.codex"}}),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(server, "SCREEN_ASSIGNMENTS_FILE", state_file),
+                patch.object(server, "collect_all_hosts_once", return_value=[snapshot]),
+            ):
+                response = TestClient(server.create_app()).get("/api/snapshot")
+
+        sessions = {row["key"]: row for row in response.json()["hosts"][0]["sessions"]}
+        self.assertIsNone(sessions["gpu-a-codex-pending"]["screen_session"])
+        self.assertEqual(sessions["gpu-a-codex-active"]["screen_session"], "4140982.codex")
+
     def test_screen_assignment_route_persists_selected_screen(self):
         from agent_console import server
 
@@ -13055,6 +13157,48 @@ class AgentConsoleServerTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("screen", response.json()["detail"])
 
+    def test_screen_assignment_route_rejects_screen_owned_by_another_session(self):
+        from agent_console import server
+
+        snapshot = HostSnapshot(
+            host_id="gpu-a",
+            host_label="GPU A",
+            collected_at_ms=123,
+            sessions=[
+                HostSession(
+                    key="gpu-a-codex-pending",
+                    host_id="gpu-a",
+                    platform="codex",
+                    source="cli",
+                    status="waiting",
+                    confidence="high",
+                ),
+                HostSession(
+                    key="gpu-a-codex-active",
+                    host_id="gpu-a",
+                    platform="codex",
+                    source="cli",
+                    status="completed",
+                    confidence="high",
+                    screen_session="4140982.codex",
+                ),
+            ],
+            screen_sessions=[{"screen_session": "4140982.codex", "name": "codex"}],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                patch.object(server, "SCREEN_ASSIGNMENTS_FILE", Path(tmp) / "state.json"),
+                patch.object(server, "collect_all_hosts_once", return_value=[snapshot]),
+            ):
+                response = TestClient(server.create_app()).post(
+                    "/api/sessions/gpu-a-codex-pending/screen-assignment",
+                    json={"screen_session": "4140982.codex"},
+                )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("另一个会话", response.json()["detail"])
+
     def test_start_screen_session_route_starts_remote_codex_screen(self):
         from agent_console import server
 
@@ -13099,6 +13243,68 @@ class AgentConsoleServerTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 403)
         self.assertIn("disabled", response.json()["detail"])
+
+    def test_remote_resume_route_starts_exact_session_in_new_screen(self):
+        from agent_console import server
+
+        snapshot = HostSnapshot(
+            host_id="gpu-a",
+            host_label="GPU A",
+            collected_at_ms=123,
+            sessions=[
+                HostSession(
+                    key="gpu-a-codex-pending",
+                    host_id="gpu-a",
+                    platform="codex",
+                    source="cli",
+                    status="waiting",
+                    confidence="high",
+                    session_id="019fa25b-8de0-7fb0-89ee-e5eb30864bee",
+                    cwd="/home/user",
+                )
+            ],
+        )
+        hosts = [
+            HostConfig(
+                id="gpu-a",
+                label="GPU A",
+                type="ssh",
+                ssh="user@gpu-a",
+                password="secret",
+                command_timeout_seconds=22,
+                enable_actions=True,
+            )
+        ]
+        started = {
+            "started": True,
+            "screen_session": "codex-resume-64bee-123",
+            "cwd": "/home/user",
+            "command": "codex resume 019fa25b-8de0-7fb0-89ee-e5eb30864bee",
+        }
+        with (
+            patch.object(server, "collect_all_hosts_once", return_value=[snapshot]),
+            patch.object(server, "load_hosts", return_value=hosts),
+            patch.object(server, "start_ssh_screen_session", return_value=(started, None)) as start,
+            patch.object(server, "now_ms", return_value=123),
+        ):
+            response = TestClient(server.create_app()).post(
+                "/api/sessions/gpu-a-codex-pending/remote-resume"
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["started"])
+        self.assertEqual(response.json()["screen"]["screen_session"], "codex-resume-64bee-123")
+        start.assert_called_once_with(
+            "user@gpu-a",
+            cwd="/home/user",
+            screen_name="codex-resume-64bee-123",
+            command="codex",
+            initial_prompt=None,
+            password="secret",
+            timeout_seconds=22,
+            full_access=False,
+            resume_session_id="019fa25b-8de0-7fb0-89ee-e5eb30864bee",
+        )
 
     def test_resume_command_route_returns_command_without_execution(self):
         from agent_console import server
@@ -13343,7 +13549,11 @@ class AgentConsoleServerTests(unittest.TestCase):
         with (
             patch.object(server, "collect_all_hosts_once", return_value=[snapshot]),
             patch.object(server, "load_hosts", return_value=hosts),
-            patch.object(server, "send_ssh_screen_input", return_value=None) as send_screen,
+            patch.object(
+                server,
+                "send_ssh_screen_approval",
+                return_value=({"state": "confirmed", "sent": True, "confirmed": True, "error": None}, None),
+            ) as send_approval,
         ):
             response = TestClient(server.create_app()).post(
                 "/api/sessions/gpu-a-codex-session/screen-key",
@@ -13352,13 +13562,120 @@ class AgentConsoleServerTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["sent"])
-        send_screen.assert_called_once_with(
+        self.assertTrue(response.json()["confirmed"])
+        send_approval.assert_called_once_with(
             "user@gpu-a",
             "1234.pdn",
-            "\x1b[B\r",
+            "a",
             password="secret",
             timeout_seconds=22,
-            enter=False,
+        )
+
+    def test_screen_key_route_refuses_approval_when_screen_has_no_prompt(self):
+        from agent_console import server
+
+        snapshot = HostSnapshot(
+            host_id="gpu-a",
+            host_label="GPU A",
+            collected_at_ms=123,
+            sessions=[
+                HostSession(
+                    key="gpu-a-codex-session",
+                    host_id="gpu-a",
+                    platform="codex",
+                    source="screen",
+                    status="waiting",
+                    confidence="high",
+                    screen_session="1234.pdn",
+                )
+            ],
+        )
+        hosts = [
+            HostConfig(
+                id="gpu-a",
+                label="GPU A",
+                type="ssh",
+                ssh="user@gpu-a",
+                password="secret",
+                command_timeout_seconds=22,
+                enable_actions=True,
+            )
+        ]
+
+        with (
+            patch.object(server, "collect_all_hosts_once", return_value=[snapshot]),
+            patch.object(server, "load_hosts", return_value=hosts),
+            patch.object(
+                server,
+                "send_ssh_screen_approval",
+                return_value=({"state": "no_prompt", "sent": False, "confirmed": False, "error": None}, None),
+            ),
+            patch.object(server, "send_ssh_screen_input", return_value=None) as send_screen,
+        ):
+            response = TestClient(server.create_app()).post(
+                "/api/sessions/gpu-a-codex-session/screen-key",
+                json={"action": "accept"},
+            )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("当前 Screen 没有显示审批界面", response.json()["detail"])
+        send_screen.assert_not_called()
+
+    def test_screen_key_route_reports_sent_but_unresolved_approval(self):
+        from agent_console import server
+
+        snapshot = HostSnapshot(
+            host_id="gpu-a",
+            host_label="GPU A",
+            collected_at_ms=123,
+            sessions=[
+                HostSession(
+                    key="gpu-a-codex-session",
+                    host_id="gpu-a",
+                    platform="codex",
+                    source="screen",
+                    status="waiting",
+                    confidence="high",
+                    screen_session="1234.pdn",
+                )
+            ],
+        )
+        hosts = [
+            HostConfig(
+                id="gpu-a",
+                label="GPU A",
+                type="ssh",
+                ssh="user@gpu-a",
+                password="secret",
+                command_timeout_seconds=22,
+                enable_actions=True,
+            )
+        ]
+
+        with (
+            patch.object(server, "collect_all_hosts_once", return_value=[snapshot]),
+            patch.object(server, "load_hosts", return_value=hosts),
+            patch.object(
+                server,
+                "send_ssh_screen_approval",
+                return_value=({"state": "unconfirmed", "sent": True, "confirmed": False, "error": None}, None),
+            ) as send_approval,
+        ):
+            response = TestClient(server.create_app()).post(
+                "/api/sessions/gpu-a-codex-session/screen-key",
+                json={"action": "decline"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["sent"])
+        self.assertFalse(response.json()["confirmed"])
+        self.assertTrue(response.json()["pending_confirmation"])
+        send_approval.assert_called_once_with(
+            "user@gpu-a",
+            "1234.pdn",
+            "d",
+            password="secret",
+            timeout_seconds=22,
         )
 
     def test_screen_input_route_requires_screen_session(self):
@@ -13498,6 +13815,69 @@ class AgentConsoleServerTests(unittest.TestCase):
             text=True,
             timeout=5,
         )
+
+    def test_codex_recovery_exec_starts_a_bounded_background_session(self):
+        from agent_console import server
+
+        release = threading.Event()
+
+        class FakeInput:
+            def __init__(self):
+                self.value = ""
+                self.closed = False
+
+            def write(self, value):
+                self.value += value
+
+            def close(self):
+                self.closed = True
+
+        class FakeProcess:
+            def __init__(self):
+                self.stdin = FakeInput()
+                self.stdout = iter([json.dumps({"type": "thread.started", "thread_id": "thread-recovery"}) + "\n"])
+                self.stderr = iter([])
+                self.returncode = None
+                self.terminated = False
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self):
+                release.wait(timeout=2)
+                self.returncode = 0
+                return 0
+
+            def terminate(self):
+                self.terminated = True
+                self.returncode = -1
+
+        fake_process = FakeProcess()
+        registry = {}
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            server.shutil,
+            "which",
+            return_value="codex.cmd",
+        ), patch.object(server.subprocess, "Popen", return_value=fake_process) as popen:
+            result, error = server._start_local_codex_exec_task(
+                "download verified open PDFs",
+                cwd=directory,
+                process_registry=registry,
+            )
+
+            self.assertIsNone(error)
+            self.assertEqual(result.mode, "exec")
+            self.assertEqual(result.thread_id, "thread-recovery")
+            self.assertEqual(fake_process.stdin.value, "download verified open PDFs")
+            self.assertTrue(fake_process.stdin.closed)
+            self.assertIs(registry["thread-recovery"], fake_process)
+            command = popen.call_args.args[0]
+            self.assertIn("--sandbox", command)
+            self.assertIn("workspace-write", command)
+            self.assertIn("sandbox_workspace_write.network_access=true", command)
+            self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", command)
+            self.assertEqual(popen.call_args.kwargs["cwd"], str(Path(directory).resolve()))
+            release.set()
 
     def test_local_input_route_requires_tmux_pane(self):
         from agent_console import server

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -30,6 +31,7 @@ def parse_codex_rollout(path: Path, host_id: str, now: float | None = None) -> H
     last_prompt: str | None = None
     last_response: str | None = None
     evidence: list[str] = []
+    pending_escalated_calls: set[str] = set()
 
     def add_evidence(value: str) -> None:
         if value not in evidence:
@@ -60,6 +62,7 @@ def parse_codex_rollout(path: Path, host_id: str, now: float | None = None) -> H
                 add_evidence(PERMISSION_WAIT_EVENT)
             elif event_type == "task_started" or event_type in TERMINAL_STATUSES:
                 decisive_event = event_type
+                pending_escalated_calls.clear()
             if event_type == "user_message":
                 last_prompt = _event_text(payload) or last_prompt
             elif event_type in {"agent_message", "task_complete", "error"} or decisive_event == PERMISSION_WAIT_EVENT:
@@ -69,6 +72,11 @@ def parse_codex_rollout(path: Path, host_id: str, now: float | None = None) -> H
             item_type = _first_text(item, "type") or "response_item"
             role = _first_text(item, "role")
             add_evidence(f"response_item:{item_type}")
+            call_id = _first_text(item, "call_id")
+            if item_type == "custom_tool_call" and call_id and _requires_escalated_approval(item):
+                pending_escalated_calls.add(call_id)
+            elif item_type == "custom_tool_call_output" and call_id:
+                pending_escalated_calls.discard(call_id)
             if _is_permission_request(item_type, item):
                 last_event = item_type
                 decisive_event = PERMISSION_WAIT_EVENT
@@ -80,11 +88,15 @@ def parse_codex_rollout(path: Path, host_id: str, now: float | None = None) -> H
                 last_prompt = text or last_prompt
             elif role == "assistant" or decisive_event == PERMISSION_WAIT_EVENT:
                 last_response = text or last_response
-            elif item_type in {"function_call", "tool_call", "local_shell_call"}:
+            elif item_type in {"custom_tool_call", "function_call", "tool_call", "local_shell_call"}:
                 last_event = item_type
                 call_text = _call_text(item)
                 if call_text:
                     add_evidence(call_text)
+
+    if pending_escalated_calls:
+        decisive_event = PERMISSION_WAIT_EVENT
+        add_evidence(PERMISSION_WAIT_EVENT)
 
     stat = path.stat()
     current_time = time.time() if now is None else now
@@ -253,6 +265,24 @@ def _is_permission_request(event_type: str | None, data: dict[str, Any]) -> bool
     return any(term in haystack for term in permission_terms) and any(
         term in haystack for term in request_terms
     )
+
+
+def _requires_escalated_approval(item: dict[str, Any]) -> bool:
+    for key in ("input", "arguments"):
+        value = item.get(key)
+        if isinstance(value, str):
+            text = value
+        elif isinstance(value, (dict, list)):
+            text = json.dumps(value)
+        else:
+            continue
+        if re.search(
+            r'''["']?sandbox_permissions["']?\s*:\s*["']require_escalated["']''',
+            text,
+            re.IGNORECASE,
+        ):
+            return True
+    return False
 
 
 def _classify_status(decisive_event: str | None, age_seconds: float) -> tuple[str, str]:

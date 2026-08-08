@@ -29,4 +29,5 @@ py-modules = ["app"]
 packages = ["agent_console", "agent_console.collectors", "agent_console.static"]
 
 [tool.setuptools.package-data]
-"agent_console.static" = ["*.html"]
+"agent_console.static" = ["*.html", "*.css", "app/*.html", "app/assets/*"]
+"agent_console" = ["zotero_plugin/*.json", "zotero_plugin/*.js", "zotero_plugin/*.md"]

@@ -6,9 +6,26 @@ from pathlib import Path
 
 
 STATIC_HTML = Path(__file__).resolve().parents[2] / "agent_console" / "static" / "index.html"
+DESIGN_V2_CSS = Path(__file__).resolve().parents[2] / "agent_console" / "static" / "design-v2.css"
 
 
 class StaticUiTests(unittest.TestCase):
+    def test_visual_v2_is_reversible_and_progressively_enhanced(self):
+        html = STATIC_HTML.read_text(encoding="utf-8")
+        css = DESIGN_V2_CSS.read_text(encoding="utf-8")
+
+        self.assertIn("viewport-fit=cover", html)
+        self.assertIn('const DESIGN_STORAGE_KEY = "clideck.design"', html)
+        self.assertIn('params.get("design")', html)
+        self.assertIn('document.documentElement.dataset.design = design', html)
+        self.assertIn('stylesheet.href = `${basePath}/static/design-v2.css`', html)
+        self.assertIn('id="design-toggle"', html)
+        self.assertIn('data-design-label="v2"', html)
+        self.assertIn('data-design-label="legacy"', html)
+        self.assertIn('html[data-design="v2"]', css)
+        self.assertIn("env(safe-area-inset-top", css)
+        self.assertIn("@media (prefers-reduced-motion: reduce)", css)
+
     def test_language_toggle_ui_and_i18n_helpers_exist(self):
         html = STATIC_HTML.read_text(encoding="utf-8")
 

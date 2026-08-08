@@ -165,6 +165,72 @@ class CodexCollectorTests(unittest.TestCase):
             self.assertEqual(session.last_response, "Shell command needs approval before it can run")
             self.assertIn("permission_request", session.evidence)
 
+    def test_unmatched_escalated_custom_tool_call_marks_session_waiting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rollout-escalated-approval.jsonl"
+            write_jsonl(
+                path,
+                [
+                    {"type": "session_meta", "payload": {"id": "escalated", "cwd": "/work/app"}},
+                    {"type": "event_msg", "payload": {"type": "task_started"}},
+                    {
+                        "type": "response_item",
+                        "payload": {
+                            "type": "custom_tool_call",
+                            "status": "completed",
+                            "call_id": "call-needs-approval",
+                            "name": "exec",
+                            "input": (
+                                'const r = await tools.exec_command({cmd:"ps -ef",'
+                                'sandbox_permissions:"require_escalated",'
+                                'justification:"Allow this read-only process check?"});'
+                            ),
+                        },
+                    },
+                ],
+            )
+            os.utime(path, (100.0, 100.0))
+
+            session = parse_codex_rollout(path, "host-approval", now=1_000.0)
+
+            self.assertEqual(session.status, "waiting")
+            self.assertEqual(session.confidence, "high")
+            self.assertEqual(session.last_event, "custom_tool_call")
+            self.assertIn("permission_request", session.evidence)
+
+    def test_escalated_custom_tool_call_output_clears_waiting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rollout-escalated-approved.jsonl"
+            write_jsonl(
+                path,
+                [
+                    {"type": "session_meta", "payload": {"id": "approved", "cwd": "/work/app"}},
+                    {"type": "event_msg", "payload": {"type": "task_started"}},
+                    {
+                        "type": "response_item",
+                        "payload": {
+                            "type": "custom_tool_call",
+                            "call_id": "call-approved",
+                            "name": "exec",
+                            "input": '{"sandbox_permissions": "require_escalated"}',
+                        },
+                    },
+                    {
+                        "type": "response_item",
+                        "payload": {
+                            "type": "custom_tool_call_output",
+                            "call_id": "call-approved",
+                            "output": "Script completed",
+                        },
+                    },
+                ],
+            )
+
+            session = parse_codex_rollout(path, "host-approval", now=path.stat().st_mtime)
+
+            self.assertEqual(session.status, "running")
+            self.assertNotIn("permission_request", session.evidence)
+
     def test_permission_words_in_chat_content_do_not_mark_waiting(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "rollout-permission-text.jsonl"

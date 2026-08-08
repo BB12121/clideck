@@ -1,0 +1,15 @@
+{
+  "manifest_version": 2,
+  "name": "CliDeck Local Library Bridge",
+  "version": "0.2.0",
+  "description": "Creates local Zotero collections and items, then links local PDF files without uploading them.",
+  "author": "CliDeck",
+  "applications": {
+    "zotero": {
+      "id": "clideck-bridge@local",
+      "update_url": "https://raw.githubusercontent.com/BB12121/clideck/main/agent_console/zotero_plugin/updates.json",
+      "strict_min_version": "7.0",
+      "strict_max_version": "10.9.9"
+    }
+  }
+}

@@ -5,6 +5,7 @@ import json
 import logging
 import posixpath
 import re
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,44 @@ from agent_console.models import CollectorError, HostSession, HostSnapshot, now_
 
 CODEX_FULL_ACCESS_COMMAND = "codex --dangerously-bypass-approvals-and-sandbox"
 DEFAULT_REMOTE_CODEX_START_PROMPT = "你好"
+CODEX_PERMISSION_PROMPT_MARKERS = (
+    "would you like to",
+    "would you like to run",
+    "do you want to proceed",
+    "approval required",
+    "permission required",
+    "requires approval",
+    "needs approval",
+    "requesting permission",
+    "grant permission",
+    "allow this command",
+    "allow this action",
+    "approve this command",
+    "approve this action",
+    "choose an approval mode",
+    "select an approval mode",
+)
+CODEX_PERMISSION_CHOICE_MARKERS = (
+    "yes, proceed",
+    "yes, and",
+    "no, and",
+    "press enter",
+    "esc to cancel",
+    "full access",
+)
+
+
+def is_codex_permission_prompt(capture: str | bytes) -> bool:
+    if isinstance(capture, bytes):
+        capture = capture.decode("latin-1", errors="ignore")
+    lines = [" ".join(line.casefold().split()) for line in capture.splitlines() if line.strip()]
+    if not lines:
+        return False
+    recent = " ".join(lines[-18:])
+    footer = lines[-1]
+    return any(marker in recent for marker in CODEX_PERMISSION_PROMPT_MARKERS) and any(
+        marker in footer for marker in CODEX_PERMISSION_CHOICE_MARKERS
+    )
 
 
 def _text_to_utf8_b64(value: str | None) -> str | None:
@@ -29,15 +68,19 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shlex
 import stat
 import subprocess
+import tempfile
 import time
 from pathlib import PurePosixPath
 
 HOST_ID = __HOST_ID_JSON__
 HOST_LABEL = __HOST_LABEL_JSON__
 MAX_CODEX_FILES = 200
+CODEX_PERMISSION_PROMPT_MARKERS = __CODEX_PERMISSION_PROMPT_MARKERS_JSON__
+CODEX_PERMISSION_CHOICE_MARKERS = __CODEX_PERMISSION_CHOICE_MARKERS_JSON__
 
 
 def hash_token(value):
@@ -262,6 +305,24 @@ def is_permission_request(event_type, data):
     )
 
 
+def requires_escalated_approval(item):
+    for key in ("input", "arguments"):
+        value = item.get(key)
+        if isinstance(value, str):
+            text = value
+        elif isinstance(value, (dict, list)):
+            text = json.dumps(value)
+        else:
+            continue
+        if re.search(
+            r'''["']?sandbox_permissions["']?\s*:\s*["']require_escalated["']''',
+            text,
+            re.IGNORECASE,
+        ):
+            return True
+    return False
+
+
 def classify_codex(decisive_event, age_seconds):
     age_seconds = max(0, age_seconds)
     if decisive_event == PERMISSION_WAIT_EVENT:
@@ -287,6 +348,7 @@ def parse_codex(path):
     last_prompt = None
     last_response = None
     evidence = []
+    pending_escalated_calls = set()
 
     def add_evidence(value):
         if value not in evidence:
@@ -319,6 +381,7 @@ def parse_codex(path):
                 add_evidence(PERMISSION_WAIT_EVENT)
             elif event_type == "task_started" or event_type in TERMINAL_STATUSES:
                 decisive_event = event_type
+                pending_escalated_calls.clear()
             text = None
             for key in ("last_agent_message", "codex_error_info", "message", "content", "text"):
                 text = content_text(data.get(key))
@@ -333,6 +396,11 @@ def parse_codex(path):
             item_type = first_text(item, "type") or "response_item"
             role = first_text(item, "role")
             add_evidence("response_item:" + item_type)
+            call_id = first_text(item, "call_id")
+            if item_type == "custom_tool_call" and call_id and requires_escalated_approval(item):
+                pending_escalated_calls.add(call_id)
+            elif item_type == "custom_tool_call_output" and call_id:
+                pending_escalated_calls.discard(call_id)
             if is_permission_request(item_type, item):
                 last_event = item_type
                 decisive_event = PERMISSION_WAIT_EVENT
@@ -342,8 +410,12 @@ def parse_codex(path):
                 last_prompt = text or last_prompt
             elif role == "assistant" or decisive_event == PERMISSION_WAIT_EVENT:
                 last_response = text or last_response
-            elif item_type in ("function_call", "tool_call", "local_shell_call"):
+            elif item_type in ("custom_tool_call", "function_call", "tool_call", "local_shell_call"):
                 last_event = item_type
+
+    if pending_escalated_calls:
+        decisive_event = PERMISSION_WAIT_EVENT
+        add_evidence(PERMISSION_WAIT_EVENT)
 
     try:
         file_stat = os.stat(path)
@@ -496,34 +568,73 @@ def screen_for_process(pid, processes, sockets):
     return None
 
 
+def transcript_path_for_process(pid):
+    candidates = []
+    try:
+        names = os.listdir("/proc/%s/fd" % pid)
+    except OSError:
+        return None
+    for name in names:
+        try:
+            target = os.readlink("/proc/%s/fd/%s" % (pid, name))
+        except OSError:
+            continue
+        normalized = os.path.realpath(target)
+        basename = os.path.basename(normalized)
+        if "/.codex/sessions/" not in normalized or not basename.startswith("rollout-") or not basename.endswith(".jsonl"):
+            continue
+        candidates.append(normalized)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda path: mtime_ms(path) or 0)
+
+
+def agent_platform(process):
+    args = process.get("args") or ""
+    comm = os.path.basename(process.get("comm") or "").lower()
+    try:
+        argv = shlex.split(args)
+    except ValueError:
+        argv = args.split()
+    executable_names = []
+    if argv:
+        executable_names.append(os.path.basename(argv[0]).lower())
+    if len(argv) > 1 and executable_names[0] in ("node", "nodejs"):
+        executable_names.append(os.path.basename(argv[1]).lower())
+    if comm in ("codex", "codex.real") or any(name in ("codex", "codex.real") for name in executable_names):
+        return "codex"
+    if comm in ("claude", "claude-code") or any(name in ("claude", "claude-code") for name in executable_names):
+        return "claude"
+    return None
+
+
 def agent_processes():
     sockets = screen_sockets()
     if not sockets:
         return []
     processes = process_rows()
-    agents = []
+    agents_by_screen = {}
     for process in processes.values():
-        args = process.get("args") or ""
-        command = " %s " % args
-        platform = None
-        if " codex " in command or command.endswith(" codex"):
-            platform = "codex"
-        elif " claude " in command or command.endswith(" claude"):
-            platform = "claude"
+        platform = agent_platform(process)
         if not platform:
             continue
         screen = screen_for_process(process["pid"], processes, sockets)
         if not screen:
             continue
-        agents.append({
+        candidate = {
             "platform": platform,
             "pid": process["pid"],
             "ppid": process["ppid"],
             "tty": process["tty"],
             "cwd": process["cwd"],
             "screen_session": screen,
-        })
-    return agents
+            "transcript_path": transcript_path_for_process(process["pid"]) if platform == "codex" else None,
+        }
+        key = (platform, screen)
+        current = agents_by_screen.get(key)
+        if current is None or (candidate.get("transcript_path") and not current.get("transcript_path")):
+            agents_by_screen[key] = candidate
+    return list(agents_by_screen.values())
 
 
 def descendants(pid, processes):
@@ -587,23 +698,142 @@ def discover_screen_sessions():
     return screens
 
 
+def screen_permission_waiting(screen_session):
+    fd, path = tempfile.mkstemp(prefix="clideck-screen-status-", suffix=".bin")
+    os.close(fd)
+    try:
+        result = subprocess.run(
+            ["screen", "-S", screen_session, "-X", "hardcopy", path],
+            capture_output=True,
+            timeout=5,
+        )
+        if result.returncode != 0:
+            return False
+        time.sleep(0.1)
+        try:
+            with open(path, "rb") as handle:
+                capture = handle.read().decode("latin-1", errors="ignore")
+        except OSError:
+            return False
+        lines = [" ".join(line.lower().split()) for line in capture.splitlines() if line.strip()]
+        if not lines:
+            return False
+        recent = " ".join(lines[-18:])
+        footer = lines[-1]
+        return any(marker in recent for marker in CODEX_PERMISSION_PROMPT_MARKERS) and any(
+            marker in footer for marker in CODEX_PERMISSION_CHOICE_MARKERS
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def screen_claude_idle(screen_session):
+    fd, path = tempfile.mkstemp(prefix="clideck-screen-claude-state-", suffix=".bin")
+    os.close(fd)
+    try:
+        result = subprocess.run(
+            ["screen", "-S", screen_session, "-X", "hardcopy", path],
+            capture_output=True,
+            timeout=5,
+        )
+        if result.returncode != 0:
+            return False
+        time.sleep(0.1)
+        try:
+            with open(path, "rb") as handle:
+                capture = handle.read().decode("latin-1", errors="ignore")
+        except OSError:
+            return False
+        lines = [" ".join(line.lower().split()) for line in capture.splitlines() if line.strip()]
+        footer = " ".join(lines[-4:])
+        return "shift+tab to cycle" in footer and any(
+            marker in footer
+            for marker in ("accept edits on", "plan mode on", "bypass permissions on")
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def screen_codex_idle(screen_session):
+    fd, path = tempfile.mkstemp(prefix="clideck-screen-codex-state-", suffix=".bin")
+    os.close(fd)
+    try:
+        result = subprocess.run(
+            ["screen", "-S", screen_session, "-X", "hardcopy", path],
+            capture_output=True,
+            timeout=5,
+        )
+        if result.returncode != 0:
+            return False
+        time.sleep(0.1)
+        try:
+            with open(path, "rb") as handle:
+                capture = handle.read().decode("latin-1", errors="ignore")
+        except OSError:
+            return False
+        lines = [" ".join(line.lower().split()) for line in capture.splitlines() if line.strip()]
+        if not lines:
+            return False
+        footer = lines[-1]
+        recent_footer = " ".join(lines[-8:])
+        model_visible = any(marker in footer for marker in ("gpt-", "codex", " o3 ", " o4 "))
+        effort_visible = any(
+            marker in footer.split()
+            for marker in ("low", "medium", "high", "xhigh", "max", "ultra")
+        )
+        interrupt_visible = any(
+            marker in recent_footer
+            for marker in ("esc to interrupt", "ctrl+c to interrupt")
+        )
+        return model_visible and effort_visible and not interrupt_visible
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def attach_screen_sessions(sessions):
     agents = agent_processes()
     if not agents:
         return sessions
     ordered = sorted(sessions, key=lambda item: item.get("transcript_mtime_ms") or 0, reverse=True)
     attached = set()
+    permission_waiting_by_screen = {}
+    codex_idle_by_screen = {}
     for agent in agents:
         matched = None
-        for session in ordered:
-            key = session.get("key")
-            if key in attached:
-                continue
-            if session.get("platform") != agent.get("platform"):
-                continue
-            if agent.get("cwd") and session.get("cwd") == agent.get("cwd"):
-                matched = session
-                break
+        agent_transcript = agent.get("transcript_path")
+        if agent_transcript:
+            for session in ordered:
+                key = session.get("key")
+                if key in attached or session.get("platform") != agent.get("platform"):
+                    continue
+                if session.get("transcript_path") == agent_transcript:
+                    matched = session
+                    break
+        if matched is None:
+            for session in ordered:
+                key = session.get("key")
+                if key in attached:
+                    continue
+                if session.get("platform") != agent.get("platform"):
+                    continue
+                if agent.get("cwd") and session.get("cwd") == agent.get("cwd"):
+                    matched = session
+                    break
         if matched is None:
             cwd = agent.get("cwd")
             matched = {
@@ -618,13 +848,46 @@ def attach_screen_sessions(sessions):
                 "project_name": project_name(cwd),
             }
             sessions.append(matched)
-        else:
-            evidence = matched.setdefault("evidence", [])
-            if "screen" not in evidence:
-                evidence.append("screen")
-            if matched.get("status") not in TERMINAL_ATTACH_STATUSES:
-                matched["status"] = "running"
-                matched["confidence"] = "high"
+        evidence = matched.setdefault("evidence", [])
+        if "screen" not in evidence:
+            evidence.append("screen")
+        if agent_transcript and matched.get("transcript_path") == agent_transcript and "screen_transcript_fd" not in evidence:
+            evidence.append("screen_transcript_fd")
+        screen_session = agent.get("screen_session")
+        permission_waiting = False
+        claude_idle = False
+        codex_idle = False
+        if agent.get("platform") == "codex" and screen_session:
+            if screen_session not in permission_waiting_by_screen:
+                permission_waiting_by_screen[screen_session] = screen_permission_waiting(screen_session)
+            permission_waiting = permission_waiting_by_screen[screen_session]
+            if not permission_waiting:
+                if screen_session not in codex_idle_by_screen:
+                    codex_idle_by_screen[screen_session] = screen_codex_idle(screen_session)
+                codex_idle = codex_idle_by_screen[screen_session]
+        elif agent.get("platform") == "claude" and screen_session:
+            claude_idle = screen_claude_idle(screen_session)
+        if permission_waiting:
+            matched["status"] = "waiting"
+            matched["confidence"] = "high"
+            if "screen_permission_prompt" not in evidence:
+                evidence.append("screen_permission_prompt")
+        elif claude_idle:
+            matched["status"] = "idle"
+            matched["confidence"] = "high"
+            if "screen_input_prompt" not in evidence:
+                evidence.append("screen_input_prompt")
+        elif codex_idle and matched.get("status") != "running":
+            permission_cleared = matched.get("status") == "waiting"
+            matched["status"] = "idle"
+            matched["confidence"] = "high"
+            if "screen_input_prompt" not in evidence:
+                evidence.append("screen_input_prompt")
+            if permission_cleared and "screen_permission_cleared" not in evidence:
+                evidence.append("screen_permission_cleared")
+        elif matched.get("status") not in TERMINAL_ATTACH_STATUSES:
+            matched["status"] = "running"
+            matched["confidence"] = "high"
         matched["pid"] = matched.get("pid") or agent.get("pid")
         matched["ppid"] = matched.get("ppid") or agent.get("ppid")
         matched["tty"] = matched.get("tty") or agent.get("tty")
@@ -779,47 +1042,261 @@ main()
 """
 
 
-REMOTE_SCREEN_CAPTURE_PROBE = r"""
+REMOTE_SCREEN_PERMISSION_PROBE = r"""
 import json
 import os
 import subprocess
 import tempfile
+import time
 
 screen_session = __SCREEN_SESSION_JSON__
-limit = __LIMIT_JSON__
+prompt_markers = __CODEX_PERMISSION_PROMPT_MARKERS_JSON__
+choice_markers = __CODEX_PERMISSION_CHOICE_MARKERS_JSON__
 
 def main():
     if not isinstance(screen_session, str) or not screen_session.strip():
-        print(json.dumps({"capture": "", "error": "screen session is required"}))
+        print(json.dumps({"waiting": None, "error": "screen session is required"}))
         return
-    fd, path = tempfile.mkstemp(prefix="agent-console-screen-", suffix=".txt")
+    fd, path = tempfile.mkstemp(prefix="clideck-screen-approval-", suffix=".bin")
     os.close(fd)
     try:
         result = subprocess.run(
-            ["screen", "-S", screen_session, "-X", "hardcopy", "-h", path],
+            ["screen", "-S", screen_session, "-X", "hardcopy", path],
             capture_output=True,
-            text=True,
             timeout=5,
         )
         if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "screen hardcopy failed").strip()
-            print(json.dumps({"capture": "", "error": detail}))
+            detail = (result.stderr or result.stdout or b"screen hardcopy failed").decode(
+                "utf-8", errors="replace"
+            ).strip()
+            print(json.dumps({"waiting": None, "error": detail}))
             return
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as handle:
-                lines = handle.read().splitlines()
-        except OSError as exc:
-            print(json.dumps({"capture": "", "error": str(exc)}))
-            return
-        if limit > 0:
-            lines = lines[-limit:]
-        text = "\n".join(line.rstrip() for line in lines).strip()
-        print(json.dumps({"capture": text, "error": None}))
+        time.sleep(0.1)
+        with open(path, "rb") as handle:
+            capture = handle.read().decode("latin-1", errors="ignore")
+        lines = [" ".join(line.casefold().split()) for line in capture.splitlines() if line.strip()]
+        recent = " ".join(lines[-18:])
+        footer = lines[-1] if lines else ""
+        waiting = any(marker in recent for marker in prompt_markers) and any(
+            marker in footer for marker in choice_markers
+        )
+        print(json.dumps({"waiting": waiting, "error": None}))
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(json.dumps({"waiting": None, "error": str(exc)}))
     finally:
         try:
             os.unlink(path)
         except OSError:
             pass
+
+main()
+"""
+
+
+REMOTE_SCREEN_APPROVAL_PROBE = r"""
+import base64
+import json
+import os
+import subprocess
+import tempfile
+import time
+
+screen_session = __SCREEN_SESSION_JSON__
+key_b64 = __KEY_B64_JSON__
+prompt_markers = __CODEX_PERMISSION_PROMPT_MARKERS_JSON__
+choice_markers = __CODEX_PERMISSION_CHOICE_MARKERS_JSON__
+
+def permission_state():
+    fd, path = tempfile.mkstemp(prefix="clideck-screen-approval-state-", suffix=".bin")
+    os.close(fd)
+    try:
+        result = subprocess.run(
+            ["screen", "-S", screen_session, "-X", "hardcopy", path],
+            capture_output=True,
+            timeout=5,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or b"screen hardcopy failed").decode(
+                "utf-8", errors="replace"
+            ).strip()
+            return None, detail
+        time.sleep(0.1)
+        with open(path, "rb") as handle:
+            capture = handle.read().decode("latin-1", errors="ignore")
+        lines = [" ".join(line.casefold().split()) for line in capture.splitlines() if line.strip()]
+        recent = " ".join(lines[-18:])
+        footer = lines[-1] if lines else ""
+        waiting = any(marker in recent for marker in prompt_markers) and any(
+            marker in footer for marker in choice_markers
+        )
+        return waiting, None
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, str(exc)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+def send_key(value):
+    fd, path = tempfile.mkstemp(prefix="clideck-screen-approval-key-", suffix=".bin")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(value)
+        result = subprocess.run(
+            ["screen", "-S", screen_session, "-X", "readbuf", path],
+            capture_output=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            result = subprocess.run(
+                ["screen", "-S", screen_session, "-X", "paste", "."],
+                capture_output=True,
+                timeout=5,
+            )
+        if result.returncode == 0:
+            return None
+        return (result.stderr or result.stdout or b"screen input failed").decode(
+            "utf-8", errors="replace"
+        ).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return str(exc)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+def main():
+    if not isinstance(screen_session, str) or not screen_session.strip():
+        print(json.dumps({"state": "invalid", "sent": False, "confirmed": False, "error": "screen session is required"}))
+        return
+    try:
+        key = base64.b64decode(key_b64) if isinstance(key_b64, str) else b""
+    except (ValueError, TypeError) as exc:
+        print(json.dumps({"state": "invalid", "sent": False, "confirmed": False, "error": str(exc)}))
+        return
+    if not key:
+        print(json.dumps({"state": "invalid", "sent": False, "confirmed": False, "error": "approval key is required"}))
+        return
+    waiting, error = permission_state()
+    if error:
+        print(json.dumps({"state": "unavailable", "sent": False, "confirmed": False, "error": error}))
+        return
+    if not waiting:
+        print(json.dumps({"state": "no_prompt", "sent": False, "confirmed": False, "error": None}))
+        return
+    error = send_key(key)
+    if error:
+        print(json.dumps({"state": "send_failed", "sent": False, "confirmed": False, "error": error}))
+        return
+    last_error = None
+    # Codex may accept the key immediately but keep the approval card visible
+    # while the TUI redraws or the command starts. Poll long enough to observe
+    # that transition instead of reporting a false failure after ~1 second.
+    for delay in (0.15, 0.35, 0.7, 1.2, 1.8, 2.5):
+        time.sleep(delay)
+        waiting, last_error = permission_state()
+        if last_error is None and waiting is False:
+            print(json.dumps({"state": "confirmed", "sent": True, "confirmed": True, "error": None}))
+            return
+    print(json.dumps({"state": "unconfirmed", "sent": True, "confirmed": False, "error": last_error}))
+
+main()
+"""
+
+
+REMOTE_SCREEN_CAPTURE_PROBE = r"""
+import fcntl
+import json
+import os
+import pty
+import re
+import select
+import struct
+import subprocess
+import termios
+import time
+
+screen_session = __SCREEN_SESSION_JSON__
+limit = __LIMIT_JSON__
+
+def screen_dimensions():
+    try:
+        result = subprocess.run(
+            ["screen", "-S", screen_session, "-Q", "info"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=5,
+        )
+        match = re.search(r"/\((\d+),(\d+)\)", result.stdout or "")
+        if match:
+            columns = max(40, min(int(match.group(1)), 400))
+            rows = max(10, min(int(match.group(2)), 120))
+            return columns, rows
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return 120, 32
+
+def main():
+    if not isinstance(screen_session, str) or not screen_session.strip():
+        print(json.dumps({"capture": "", "error": "screen session is required"}))
+        return
+    columns, rows = screen_dimensions()
+    master, slave = pty.openpty()
+    process = None
+    data = bytearray()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+        environment = dict(os.environ)
+        environment["TERM"] = "xterm-256color"
+        environment.setdefault("LANG", "C.UTF-8")
+        process = subprocess.Popen(
+            ["screen", "-U", "-x", screen_session],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            close_fds=True,
+            env=environment,
+        )
+        os.close(slave)
+        slave = -1
+        deadline = time.monotonic() + 2.0
+        last_read = None
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], 0.15)
+            if ready:
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                data.extend(chunk)
+                last_read = time.monotonic()
+            elif data and last_read is not None and time.monotonic() - last_read >= 0.3:
+                break
+            if process.poll() is not None:
+                break
+        if not data:
+            print(json.dumps({"capture": "", "error": "screen attach returned no terminal data"}))
+            return
+        text = bytes(data).decode("utf-8", errors="replace")
+        print(json.dumps({"capture": text, "error": None}))
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(json.dumps({"capture": "", "error": str(exc)}))
+    finally:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+        if slave >= 0:
+            os.close(slave)
+        os.close(master)
 
 main()
 """
@@ -1018,13 +1495,19 @@ def screen_exists(name):
             return True
     return False
 
-def wait_for_screen(name, timeout_seconds=6):
+def wait_for_screen(name, timeout_seconds=8, stable_seconds=1.5):
     deadline = time.time() + timeout_seconds
+    first_seen_at = None
     while time.time() < deadline:
         if screen_exists(name):
-            return True
+            if first_seen_at is None:
+                first_seen_at = time.time()
+            elif time.time() - first_seen_at >= stable_seconds:
+                return True
+        else:
+            first_seen_at = None
         time.sleep(0.2)
-    return screen_exists(name)
+    return False
 
 def send_text(session, value):
     fd, path = tempfile.mkstemp(prefix="agent-console-initial-", suffix=".txt")
@@ -1236,7 +1719,9 @@ def main():
     else:
         shell_command = "cd " + shlex.quote(target_cwd) + " && exec " + command
     result = subprocess.run(
-        ["screen", "-dmS", name, "bash", "-lc", shell_command],
+        # Interactive shells load the user's Node/NVM setup. A login-only
+        # shell often cannot find Codex even though it works in their terminal.
+        ["screen", "-dmS", name, "bash", "-ic", shell_command],
         capture_output=True,
         text=True,
         timeout=8,
@@ -1776,6 +2261,8 @@ def collect_ssh_snapshot(
     probe = (
         REMOTE_PROBE.replace("__HOST_ID_JSON__", json.dumps(host_id))
         .replace("__HOST_LABEL_JSON__", json.dumps(host_label))
+        .replace("__CODEX_PERMISSION_PROMPT_MARKERS_JSON__", json.dumps(CODEX_PERMISSION_PROMPT_MARKERS))
+        .replace("__CODEX_PERMISSION_CHOICE_MARKERS_JSON__", json.dumps(CODEX_PERMISSION_CHOICE_MARKERS))
     )
     try:
         result = _run_probe(ssh_target, probe, password, timeout_seconds)
@@ -1949,6 +2436,68 @@ def read_ssh_screen_capture(
     return _text(payload.get("capture"), ""), _text(payload.get("error"), None)
 
 
+def read_ssh_screen_permission_state(
+    ssh_target: str,
+    screen_session: str,
+    password: str | None = None,
+    timeout_seconds: int = 15,
+) -> tuple[bool | None, str | None]:
+    probe = (
+        REMOTE_SCREEN_PERMISSION_PROBE.replace("__SCREEN_SESSION_JSON__", json.dumps(screen_session))
+        .replace("__CODEX_PERMISSION_PROMPT_MARKERS_JSON__", json.dumps(CODEX_PERMISSION_PROMPT_MARKERS))
+        .replace("__CODEX_PERMISSION_CHOICE_MARKERS_JSON__", json.dumps(CODEX_PERMISSION_CHOICE_MARKERS))
+    )
+    try:
+        result = _run_probe(ssh_target, probe, password, timeout_seconds)
+    except Exception as exc:
+        return None, str(exc)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        return None, detail or f"ssh exited with code {result.returncode}"
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        return None, f"invalid screen approval JSON: {exc}"
+    if not isinstance(payload, dict):
+        return None, "remote screen approval check returned non-object JSON"
+    error = _text(payload.get("error"), None)
+    waiting = payload.get("waiting")
+    if waiting is None:
+        return None, error or "remote screen approval state is unavailable"
+    if not isinstance(waiting, bool):
+        return None, "remote screen approval check returned an invalid state"
+    return waiting, error
+
+
+def send_ssh_screen_approval(
+    ssh_target: str,
+    screen_session: str,
+    key: str,
+    password: str | None = None,
+    timeout_seconds: int = 15,
+) -> tuple[dict[str, Any] | None, str | None]:
+    probe = (
+        REMOTE_SCREEN_APPROVAL_PROBE.replace("__SCREEN_SESSION_JSON__", json.dumps(screen_session))
+        .replace("__KEY_B64_JSON__", json.dumps(_text_to_utf8_b64(key)))
+        .replace("__CODEX_PERMISSION_PROMPT_MARKERS_JSON__", json.dumps(CODEX_PERMISSION_PROMPT_MARKERS))
+        .replace("__CODEX_PERMISSION_CHOICE_MARKERS_JSON__", json.dumps(CODEX_PERMISSION_CHOICE_MARKERS))
+    )
+    try:
+        result = _run_probe(ssh_target, probe, password, timeout_seconds)
+    except Exception as exc:
+        return None, str(exc)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        return None, detail or f"ssh exited with code {result.returncode}"
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        return None, f"invalid screen approval result JSON: {exc}"
+    if not isinstance(payload, dict):
+        return None, "remote screen approval returned non-object JSON"
+    return payload, None
+
+
 def send_ssh_screen_input(
     ssh_target: str,
     screen_session: str,
@@ -2044,10 +2593,20 @@ def start_ssh_screen_session(
     required_skills: list[str] | None = None,
     worker_mode: bool = False,
     worker_timeout_seconds: int | None = None,
+    resume_session_id: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     if command not in {"codex"}:
         return None, "unsupported command"
-    remote_command = CODEX_FULL_ACCESS_COMMAND if full_access else command
+    if resume_session_id and not re.fullmatch(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+        resume_session_id,
+    ):
+        return None, "invalid Codex session id"
+    remote_command = (
+        f"codex resume {shlex.quote(resume_session_id)}"
+        if resume_session_id
+        else CODEX_FULL_ACCESS_COMMAND if full_access else command
+    )
     if screen_name and not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", screen_name):
         return None, "screen name may only contain letters, numbers, dot, underscore, and dash"
     skill_manifest, preflight_error = probe_ssh_skill_manifest(
@@ -2071,12 +2630,15 @@ def start_ssh_screen_session(
         }, "missing required remote ARIS skills: " + ", ".join(missing_skills)
     probe = (
         REMOTE_START_SCREEN_PROBE.replace("__CWD_JSON__", json.dumps(cwd or "~"))
-        .replace("__SCREEN_NAME_JSON__", json.dumps(screen_name))
+        .replace("__SCREEN_NAME_JSON__", json.dumps(screen_name) if screen_name is not None else "None")
         .replace("__COMMAND_JSON__", json.dumps(remote_command))
         .replace("__WORKER_MODE_JSON__", repr(bool(worker_mode)))
         .replace("__WORKER_TIMEOUT_SECONDS_JSON__", str(max(60, int(worker_timeout_seconds or 3600))))
         .replace("__WORKER_FULL_ACCESS_JSON__", repr(bool(full_access)))
-        .replace("__INITIAL_PROMPT_B64_JSON__", json.dumps(_text_to_utf8_b64(initial_prompt)))
+        .replace(
+            "__INITIAL_PROMPT_B64_JSON__",
+            json.dumps(_text_to_utf8_b64(initial_prompt)) if initial_prompt is not None else "None",
+        )
     )
     try:
         result = _run_probe(ssh_target, probe, password, timeout_seconds)

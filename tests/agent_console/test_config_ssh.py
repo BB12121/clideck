@@ -15,6 +15,8 @@ from agent_console.collectors.ssh import (
     REMOTE_PROJECT_INSPECTION_PROBE,
     REMOTE_RESEARCH_INVENTORY_PROBE,
     REMOTE_SCREEN_INPUT_PROBE,
+    REMOTE_SCREEN_APPROVAL_PROBE,
+    REMOTE_SCREEN_PERMISSION_PROBE,
     REMOTE_SKILL_MANIFEST_PROBE,
     REMOTE_START_SCREEN_PROBE,
     REMOTE_TIMELINE_PROBE,
@@ -24,11 +26,14 @@ from agent_console.collectors.ssh import (
     discover_ssh_research_inventory,
     deploy_ssh_managed_snapshot,
     inspect_ssh_research_project,
+    is_codex_permission_prompt,
     probe_ssh_skill_manifest,
     read_ssh_worker_lifecycle,
     read_ssh_screen_capture,
+    read_ssh_screen_permission_state,
     read_ssh_timeline,
     send_ssh_screen_input,
+    send_ssh_screen_approval,
     start_ssh_screen_session,
 )
 
@@ -261,6 +266,399 @@ class ConfigAndSshCollectorTests(unittest.TestCase):
         self.assertIn('matched["confidence"] = "high"', REMOTE_PROBE)
         self.assertIn('if matched.get("status") not in TERMINAL_ATTACH_STATUSES:', REMOTE_PROBE)
 
+    def test_codex_permission_prompt_requires_question_and_action_choice(self):
+        self.assertTrue(
+            is_codex_permission_prompt(
+                "Would you like to run the following command?\n"
+                "1. Yes, proceed\n"
+                "2. Yes, and don't ask again\n"
+                "3. No, and tell Codex what to do differently"
+            )
+        )
+        self.assertTrue(is_codex_permission_prompt("Do you want to proceed?\nPress enter to confirm or Esc to cancel"))
+
+    def test_codex_permission_prompt_ignores_permission_history_or_idle_prompt(self):
+        self.assertFalse(is_codex_permission_prompt("Permissions updated to Full Access\n› Write tests for @filename"))
+        self.assertFalse(is_codex_permission_prompt("The command needs permission, so I changed the implementation."))
+        self.assertFalse(
+            is_codex_permission_prompt(
+                "Do you want to proceed?\n1. Yes\nEsc to cancel\nCommand started\nWorking on it"
+            )
+        )
+
+    def test_remote_probe_overlays_codex_screen_permission_prompt(self):
+        self.assertIn("screen_permission_waiting", REMOTE_PROBE)
+        self.assertIn('matched["status"] = "waiting"', REMOTE_PROBE)
+        self.assertIn('evidence.append("screen_permission_prompt")', REMOTE_PROBE)
+
+    def test_remote_probe_clears_stale_waiting_after_resume_reaches_input_prompt(self):
+        probe_source = (
+            REMOTE_PROBE.replace("__HOST_ID_JSON__", json.dumps("remote"))
+            .replace("__HOST_LABEL_JSON__", json.dumps("Remote"))
+            .replace("__CODEX_PERMISSION_PROMPT_MARKERS_JSON__", "[]")
+            .replace("__CODEX_PERMISSION_CHOICE_MARKERS_JSON__", "[]")
+            .rsplit("\nmain()", 1)[0]
+        )
+        namespace = {}
+        exec(probe_source, namespace)
+        sessions = [{
+            "key": "remote-codex-resumed",
+            "platform": "codex",
+            "source": "cli",
+            "status": "waiting",
+            "confidence": "high",
+            "cwd": "/home/user",
+            "transcript_path": "/home/user/.codex/sessions/resumed.jsonl",
+            "evidence": ["permission_request"],
+        }]
+        namespace["agent_processes"] = lambda: [{
+            "platform": "codex",
+            "pid": 42,
+            "ppid": 41,
+            "tty": "pts/1",
+            "cwd": "/home/user",
+            "screen_session": "1234.codex",
+            "transcript_path": "/home/user/.codex/sessions/resumed.jsonl",
+        }]
+        namespace["screen_permission_waiting"] = lambda _screen: False
+        namespace["screen_codex_idle"] = lambda _screen: True
+
+        attached = namespace["attach_screen_sessions"](sessions)
+
+        self.assertEqual(attached[0]["status"], "idle")
+        self.assertIn("screen_input_prompt", attached[0]["evidence"])
+        self.assertIn("screen_permission_cleared", attached[0]["evidence"])
+
+    def test_remote_probe_preserves_transcript_waiting_when_attached_screen_is_unreadable(self):
+        probe_source = (
+            REMOTE_PROBE.replace("__HOST_ID_JSON__", json.dumps("remote"))
+            .replace("__HOST_LABEL_JSON__", json.dumps("Remote"))
+            .replace("__CODEX_PERMISSION_PROMPT_MARKERS_JSON__", "[]")
+            .replace("__CODEX_PERMISSION_CHOICE_MARKERS_JSON__", "[]")
+            .rsplit("\nmain()", 1)[0]
+        )
+        namespace = {}
+        exec(probe_source, namespace)
+        sessions = [{
+            "key": "remote-codex-waiting",
+            "platform": "codex",
+            "source": "cli",
+            "status": "waiting",
+            "confidence": "high",
+            "cwd": "/home/user",
+            "transcript_path": "/home/user/.codex/sessions/waiting.jsonl",
+            "evidence": ["permission_request"],
+        }]
+        namespace["agent_processes"] = lambda: [{
+            "platform": "codex",
+            "pid": 42,
+            "ppid": 41,
+            "tty": "pts/1",
+            "cwd": "/home/user",
+            "screen_session": "1234.codex",
+            "transcript_path": "/home/user/.codex/sessions/waiting.jsonl",
+        }]
+        namespace["screen_permission_waiting"] = lambda _screen: False
+        namespace["screen_codex_idle"] = lambda _screen: False
+
+        attached = namespace["attach_screen_sessions"](sessions)
+
+        self.assertEqual(attached[0]["status"], "waiting")
+        self.assertIn("permission_request", attached[0]["evidence"])
+        self.assertNotIn("screen_permission_cleared", attached[0]["evidence"])
+
+    def test_remote_probe_marks_unmatched_escalated_custom_tool_call_waiting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rollout-escalated-approval.jsonl"
+            path.write_text(
+                "".join(
+                    json.dumps(row) + "\n"
+                    for row in (
+                        {"type": "session_meta", "payload": {"id": "remote-approval", "cwd": "/work/app"}},
+                        {"type": "event_msg", "payload": {"type": "task_started"}},
+                        {
+                            "type": "response_item",
+                            "payload": {
+                                "type": "custom_tool_call",
+                                "status": "completed",
+                                "call_id": "call-remote-approval",
+                                "name": "exec",
+                                "input": (
+                                    'const r = await tools.exec_command({cmd:"ps -ef",'
+                                    'sandbox_permissions:"require_escalated",'
+                                    'justification:"Allow this read-only process check?"});'
+                                ),
+                            },
+                        },
+                    )
+                ),
+                encoding="utf-8",
+            )
+            probe_source = (
+                REMOTE_PROBE.replace("__HOST_ID_JSON__", json.dumps("remote"))
+                .replace("__HOST_LABEL_JSON__", json.dumps("Remote"))
+                .replace("__CODEX_PERMISSION_PROMPT_MARKERS_JSON__", "[]")
+                .replace("__CODEX_PERMISSION_CHOICE_MARKERS_JSON__", "[]")
+                .rsplit("\nmain()", 1)[0]
+            )
+            namespace = {}
+            exec(probe_source, namespace)
+
+            session = namespace["parse_codex"](str(path))
+
+            self.assertEqual(session["status"], "waiting")
+            self.assertEqual(session["confidence"], "high")
+            self.assertIn("permission_request", session["evidence"])
+
+    def test_remote_probe_attaches_screen_to_process_open_transcript_before_cwd_fallback(self):
+        probe_source = (
+            REMOTE_PROBE.replace("__HOST_ID_JSON__", json.dumps("remote"))
+            .replace("__HOST_LABEL_JSON__", json.dumps("Remote"))
+            .replace("__CODEX_PERMISSION_PROMPT_MARKERS_JSON__", "[]")
+            .replace("__CODEX_PERMISSION_CHOICE_MARKERS_JSON__", "[]")
+            .rsplit("\nmain()", 1)[0]
+        )
+        namespace = {}
+        exec(probe_source, namespace)
+        sessions = [
+            {
+                "key": "remote-codex-pending",
+                "platform": "codex",
+                "source": "cli",
+                "status": "waiting",
+                "confidence": "high",
+                "cwd": "/home/user",
+                "transcript_path": "/home/user/.codex/sessions/pending.jsonl",
+                "transcript_mtime_ms": 200,
+                "evidence": ["permission_request"],
+            },
+            {
+                "key": "remote-codex-active",
+                "platform": "codex",
+                "source": "cli",
+                "status": "completed",
+                "confidence": "medium",
+                "cwd": "/home/user",
+                "transcript_path": "/home/user/.codex/sessions/active.jsonl",
+                "transcript_mtime_ms": 100,
+                "evidence": ["task_complete"],
+            },
+        ]
+        namespace["agent_processes"] = lambda: [
+            {
+                "platform": "codex",
+                "pid": 42,
+                "ppid": 41,
+                "tty": "pts/1",
+                "cwd": "/home/user",
+                "screen_session": "1234.codex",
+                "transcript_path": "/home/user/.codex/sessions/active.jsonl",
+            }
+        ]
+        namespace["screen_permission_waiting"] = lambda _screen: False
+
+        attached = namespace["attach_screen_sessions"](sessions)
+        by_key = {session["key"]: session for session in attached}
+
+        self.assertIsNone(by_key["remote-codex-pending"].get("screen_session"))
+        self.assertEqual(by_key["remote-codex-active"]["screen_session"], "1234.codex")
+
+    def test_remote_probe_does_not_treat_screen_name_as_codex_process(self):
+        probe_source = (
+            REMOTE_PROBE.replace("__HOST_ID_JSON__", json.dumps("remote"))
+            .replace("__HOST_LABEL_JSON__", json.dumps("Remote"))
+            .replace("__CODEX_PERMISSION_PROMPT_MARKERS_JSON__", "[]")
+            .replace("__CODEX_PERMISSION_CHOICE_MARKERS_JSON__", "[]")
+            .rsplit("\nmain()", 1)[0]
+        )
+        namespace = {}
+        exec(probe_source, namespace)
+        namespace["screen_sockets"] = lambda: {"codex": "1234.codex", "1234.codex": "1234.codex"}
+        namespace["process_rows"] = lambda: {
+            1234: {
+                "pid": 1234,
+                "ppid": 1000,
+                "tty": None,
+                "comm": "screen",
+                "args": "SCREEN -S codex",
+                "cwd": "/home/user",
+            },
+            1235: {
+                "pid": 1235,
+                "ppid": 1234,
+                "tty": "pts/1",
+                "comm": "bash",
+                "args": "/bin/bash",
+                "cwd": "/home/user",
+            },
+            1236: {
+                "pid": 1236,
+                "ppid": 1235,
+                "tty": "pts/1",
+                "comm": "MainThread",
+                "args": "node /home/user/.nvm/bin/codex",
+                "cwd": "/home/user",
+            },
+            1237: {
+                "pid": 1237,
+                "ppid": 1236,
+                "tty": "pts/1",
+                "comm": "codex",
+                "args": "/home/user/.nvm/vendor/bin/codex",
+                "cwd": "/home/user",
+            },
+        }
+        namespace["transcript_path_for_process"] = (
+            lambda pid: "/home/user/.codex/sessions/active.jsonl" if pid == 1237 else None
+        )
+
+        agents = namespace["agent_processes"]()
+
+        self.assertEqual(len(agents), 1)
+        self.assertEqual(agents[0]["pid"], 1237)
+        self.assertEqual(agents[0]["screen_session"], "1234.codex")
+        self.assertEqual(agents[0]["transcript_path"], "/home/user/.codex/sessions/active.jsonl")
+
+    def test_remote_probe_marks_live_claude_at_input_prompt_idle(self):
+        probe_source = (
+            REMOTE_PROBE.replace("__HOST_ID_JSON__", json.dumps("remote"))
+            .replace("__HOST_LABEL_JSON__", json.dumps("Remote"))
+            .replace("__CODEX_PERMISSION_PROMPT_MARKERS_JSON__", "[]")
+            .replace("__CODEX_PERMISSION_CHOICE_MARKERS_JSON__", "[]")
+            .rsplit("\nmain()", 1)[0]
+        )
+        namespace = {}
+        exec(probe_source, namespace)
+        sessions = [{
+            "key": "remote-claude-idle",
+            "platform": "claude",
+            "source": "cli",
+            "status": "running",
+            "confidence": "high",
+            "cwd": "/home/user/project",
+            "transcript_path": "/home/user/.claude/projects/project/session.jsonl",
+            "evidence": ["pid_alive"],
+        }]
+        namespace["agent_processes"] = lambda: [{
+            "platform": "claude",
+            "pid": 42,
+            "ppid": 41,
+            "tty": "pts/1",
+            "cwd": "/home/user/project",
+            "screen_session": "1234.claude",
+            "transcript_path": "/home/user/.claude/projects/project/session.jsonl",
+        }]
+        namespace["screen_claude_idle"] = lambda _screen: True
+
+        attached = namespace["attach_screen_sessions"](sessions)
+
+        self.assertEqual(attached[0]["status"], "idle")
+        self.assertIn("screen_input_prompt", attached[0]["evidence"])
+
+    def test_remote_probe_marks_live_codex_at_input_prompt_idle(self):
+        probe_source = (
+            REMOTE_PROBE.replace("__HOST_ID_JSON__", json.dumps("remote"))
+            .replace("__HOST_LABEL_JSON__", json.dumps("Remote"))
+            .replace("__CODEX_PERMISSION_PROMPT_MARKERS_JSON__", "[]")
+            .replace("__CODEX_PERMISSION_CHOICE_MARKERS_JSON__", "[]")
+            .rsplit("\nmain()", 1)[0]
+        )
+        namespace = {}
+        exec(probe_source, namespace)
+        sessions = [{
+            "key": "remote-codex-idle",
+            "platform": "codex",
+            "source": "cli",
+            "status": "completed",
+            "confidence": "medium",
+            "cwd": "/home/user/project",
+            "transcript_path": "/home/user/.codex/sessions/session.jsonl",
+            "evidence": ["task_complete"],
+        }]
+        namespace["agent_processes"] = lambda: [{
+            "platform": "codex",
+            "pid": 42,
+            "ppid": 41,
+            "tty": "pts/1",
+            "cwd": "/home/user/project",
+            "screen_session": "1234.codex",
+            "transcript_path": "/home/user/.codex/sessions/session.jsonl",
+        }]
+        namespace["screen_permission_waiting"] = lambda _screen: False
+        namespace["screen_codex_idle"] = lambda _screen: True
+
+        attached = namespace["attach_screen_sessions"](sessions)
+
+        self.assertEqual(attached[0]["status"], "idle")
+        self.assertIn("screen_input_prompt", attached[0]["evidence"])
+
+    def test_remote_probe_does_not_mark_running_codex_footer_idle(self):
+        probe_source = (
+            REMOTE_PROBE.replace("__HOST_ID_JSON__", json.dumps("remote"))
+            .replace("__HOST_LABEL_JSON__", json.dumps("Remote"))
+            .replace("__CODEX_PERMISSION_PROMPT_MARKERS_JSON__", "[]")
+            .replace("__CODEX_PERMISSION_CHOICE_MARKERS_JSON__", "[]")
+            .rsplit("\nmain()", 1)[0]
+        )
+        namespace = {}
+        exec(probe_source, namespace)
+        running_capture = """
+• Working (12s • esc to interrupt)
+
+  Checking the requested files
+
+gpt-5.6-sol xhigh · ~
+"""
+
+        def fake_run(args, **_kwargs):
+            Path(args[-1]).write_bytes(running_capture.encode("utf-8"))
+            return SimpleNamespace(returncode=0)
+
+        namespace["subprocess"] = SimpleNamespace(
+            run=fake_run,
+            SubprocessError=subprocess.SubprocessError,
+        )
+        namespace["time"] = SimpleNamespace(sleep=lambda _seconds: None)
+
+        self.assertFalse(namespace["screen_codex_idle"]("1234.codex"))
+
+    def test_remote_probe_does_not_override_running_codex_with_idle_footer(self):
+        probe_source = (
+            REMOTE_PROBE.replace("__HOST_ID_JSON__", json.dumps("remote"))
+            .replace("__HOST_LABEL_JSON__", json.dumps("Remote"))
+            .replace("__CODEX_PERMISSION_PROMPT_MARKERS_JSON__", "[]")
+            .replace("__CODEX_PERMISSION_CHOICE_MARKERS_JSON__", "[]")
+            .rsplit("\nmain()", 1)[0]
+        )
+        namespace = {}
+        exec(probe_source, namespace)
+        sessions = [{
+            "key": "remote-codex-running",
+            "platform": "codex",
+            "source": "cli",
+            "status": "running",
+            "confidence": "high",
+            "cwd": "/home/user/project",
+            "transcript_path": "/home/user/.codex/sessions/session.jsonl",
+            "evidence": ["task_started"],
+        }]
+        namespace["agent_processes"] = lambda: [{
+            "platform": "codex",
+            "pid": 42,
+            "ppid": 41,
+            "tty": "pts/1",
+            "cwd": "/home/user/project",
+            "screen_session": "1234.codex",
+            "transcript_path": "/home/user/.codex/sessions/session.jsonl",
+        }]
+        namespace["screen_permission_waiting"] = lambda _screen: False
+        namespace["screen_codex_idle"] = lambda _screen: True
+
+        attached = namespace["attach_screen_sessions"](sessions)
+
+        self.assertEqual(attached[0]["status"], "running")
+        self.assertNotIn("screen_input_prompt", attached[0]["evidence"])
+
     def test_remote_probe_keeps_terminal_status_when_screen_is_attached(self):
         self.assertIn('TERMINAL_ATTACH_STATUSES = {"completed", "waiting", "stale"}', REMOTE_PROBE)
         self.assertIn('matched["status"] = "running"', REMOTE_PROBE)
@@ -363,6 +761,72 @@ class ConfigAndSshCollectorTests(unittest.TestCase):
 
         self.assertIn("No screen session found", error)
 
+    def test_read_ssh_screen_permission_state_uses_current_screen_hardcopy(self):
+        with patch(
+            "agent_console.collectors.ssh._run_probe",
+            return_value=SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"waiting": True, "error": None}),
+                stderr="",
+            ),
+        ) as run_probe:
+            waiting, error = read_ssh_screen_permission_state(
+                "user@gpu-a",
+                "1234.pdn",
+                password="secret",
+                timeout_seconds=8,
+            )
+
+        self.assertTrue(waiting)
+        self.assertIsNone(error)
+        args = run_probe.call_args.args
+        self.assertEqual(args[0], "user@gpu-a")
+        self.assertEqual(args[2], "secret")
+        self.assertEqual(args[3], 8)
+        self.assertIn('"1234.pdn"', args[1])
+        self.assertIn('["screen", "-S", screen_session, "-X", "hardcopy", path]', args[1])
+        self.assertNotIn('"-h"', REMOTE_SCREEN_PERMISSION_PROBE)
+
+    def test_read_ssh_screen_permission_state_reports_unavailable_probe(self):
+        with patch(
+            "agent_console.collectors.ssh._run_probe",
+            return_value=SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"waiting": None, "error": "screen disappeared"}),
+                stderr="",
+            ),
+        ):
+            waiting, error = read_ssh_screen_permission_state("user@gpu-a", "missing")
+
+        self.assertIsNone(waiting)
+        self.assertEqual(error, "screen disappeared")
+
+    def test_send_ssh_screen_approval_checks_sends_and_confirms_in_one_probe(self):
+        payload = {"state": "confirmed", "sent": True, "confirmed": True, "error": None}
+        with patch(
+            "agent_console.collectors.ssh._run_probe",
+            return_value=SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr=""),
+        ) as run_probe:
+            result, error = send_ssh_screen_approval(
+                "user@gpu-a",
+                "1234.pdn",
+                "a",
+                password="secret",
+                timeout_seconds=8,
+            )
+
+        self.assertIsNone(error)
+        self.assertEqual(result, payload)
+        args = run_probe.call_args.args
+        self.assertEqual(args[0], "user@gpu-a")
+        self.assertEqual(args[2], "secret")
+        self.assertEqual(args[3], 8)
+        self.assertIn('"1234.pdn"', args[1])
+        self.assertIn("base64.b64decode", args[1])
+        self.assertIn('["screen", "-S", screen_session, "-X", "hardcopy", path]', args[1])
+        self.assertIn('["screen", "-S", screen_session, "-X", "paste", "."]', args[1])
+        self.assertNotIn('"-h"', REMOTE_SCREEN_APPROVAL_PROBE)
+
     def test_start_ssh_screen_session_starts_codex_in_screen(self):
         payload = {
             "started": True,
@@ -388,6 +852,7 @@ class ConfigAndSshCollectorTests(unittest.TestCase):
         self.assertEqual(args[0], "user@gpu-a")
         self.assertIn('"codex-test"', args[1])
         self.assertIn('"codex --dangerously-bypass-approvals-and-sandbox"', args[1])
+        self.assertIn('["screen", "-dmS", name, "bash", "-ic", shell_command]', args[1])
         self.assertIn('"5L2g5aW9"', args[1])
         self.assertIn("initial_prompt_b64 =", args[1])
         self.assertIn("base64.b64decode", args[1])
@@ -416,6 +881,38 @@ class ConfigAndSshCollectorTests(unittest.TestCase):
         probe = run_probe.call_args.args[1]
         self.assertIn('"codex"', probe)
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", probe)
+
+    def test_start_ssh_screen_session_can_resume_exact_codex_session(self):
+        payload = {
+            "started": True,
+            "screen_session": "codex-resume-64bee",
+            "cwd": "/home/user",
+            "command": "codex resume 019fa25b-8de0-7fb0-89ee-e5eb30864bee",
+        }
+        manifest = {"requested": [], "available": [], "missing": [], "error": None}
+        with (
+            patch("agent_console.collectors.ssh.probe_ssh_skill_manifest", return_value=(manifest, None)),
+            patch(
+                "agent_console.collectors.ssh._run_probe",
+                return_value=SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr=""),
+            ) as run_probe,
+        ):
+            result, error = start_ssh_screen_session(
+                "user@gpu-a",
+                cwd="/home/user",
+                screen_name="codex-resume-64bee",
+                initial_prompt=None,
+                password="secret",
+                timeout_seconds=8,
+                full_access=False,
+                resume_session_id="019fa25b-8de0-7fb0-89ee-e5eb30864bee",
+            )
+
+        self.assertIsNone(error)
+        self.assertEqual(result, payload | {"skill_manifest": manifest})
+        probe = run_probe.call_args.args[1]
+        self.assertIn('command = "codex resume 019fa25b-8de0-7fb0-89ee-e5eb30864bee"', probe)
+        self.assertIn("initial_prompt_b64 = None", probe)
 
     def test_start_screen_probe_waits_for_screen_before_initial_prompt(self):
         self.assertIn("def screen_exists", REMOTE_START_SCREEN_PROBE)
@@ -798,7 +1295,7 @@ class ConfigAndSshCollectorTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertIn("screen name", error)
 
-    def test_read_ssh_screen_capture_uses_remote_hardcopy_probe(self):
+    def test_read_ssh_screen_capture_uses_utf8_pty_attach_probe(self):
         payload = {"capture": "line one\nline two", "error": None}
         with patch(
             "agent_console.collectors.ssh._run_probe",
@@ -816,8 +1313,9 @@ class ConfigAndSshCollectorTests(unittest.TestCase):
         self.assertIsNone(error)
         args = run_probe.call_args.args
         self.assertEqual(args[0], "user@gpu-a")
-        self.assertIn('"1234.pdn"', args[1])
-        self.assertIn('"hardcopy"', args[1])
+        self.assertIn('screen_session = "1234.pdn"', args[1])
+        self.assertIn("pty.openpty()", args[1])
+        self.assertIn('["screen", "-U", "-x", screen_session]', args[1])
         self.assertEqual(args[2], "secret")
         self.assertEqual(args[3], 8)
 

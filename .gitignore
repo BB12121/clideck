@@ -25,3 +25,12 @@ mobile/dist/
 mobile/android/.gradle/
 mobile/android/app/build/
 mobile/android/build/
+
+# React console generated dependencies (the production bundle is tracked)
+agent_console/frontend/node_modules/
+agent_console/frontend/coverage/
+
+# Local agent tooling and development runtime output
+.agents/
+skills-lock.json
+.agent-console-*.log

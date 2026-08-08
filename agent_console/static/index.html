@@ -2,8 +2,34 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>CliDeck</title>
+  <script>
+    (() => {
+      const DESIGN_STORAGE_KEY = "clideck.design";
+      const params = new URLSearchParams(window.location.search);
+      const requestedDesign = params.get("design");
+      let storedDesign = "";
+      try {
+        storedDesign = localStorage.getItem(DESIGN_STORAGE_KEY) || "";
+      } catch (_) {
+        storedDesign = "";
+      }
+      const design = ["v2", "legacy"].includes(requestedDesign)
+        ? requestedDesign
+        : ["v2", "legacy"].includes(storedDesign)
+          ? storedDesign
+          : "v2";
+      document.documentElement.dataset.design = design;
+      const basePath = window.location.pathname === "/agent-console" || window.location.pathname.startsWith("/agent-console/")
+        ? "/agent-console"
+        : "";
+      const stylesheet = document.createElement("link");
+      stylesheet.rel = "stylesheet";
+      stylesheet.href = `${basePath}/static/design-v2.css`;
+      document.head.appendChild(stylesheet);
+    })();
+  </script>
   <style>
     :root {
       color-scheme: dark;
@@ -1820,6 +1846,11 @@
         <div class="subline" data-i18n="top.subtitle">Multi-host Claude and Codex session inventory</div>
       </div>
       <div class="top-actions">
+        <button class="button compact design-toggle" id="design-toggle" type="button" aria-pressed="true" title="Switch visual design">
+          <span class="design-toggle-dot" aria-hidden="true"></span>
+          <span data-design-label="v2">Classic UI</span>
+          <span data-design-label="legacy" hidden>Try V2</span>
+        </button>
         <div class="language-toggle" id="language-toggle" role="group" aria-label="Language" data-i18n-aria-label="top.language">
           <button class="button compact" type="button" data-lang-option="en">EN</button>
           <button class="button compact" type="button" data-lang-option="zh">中文</button>
@@ -2289,6 +2320,7 @@
     const NOTIFY_COMPLETED_KEY = "agentConsoleNotifyCompleted";
     const LANGUAGE_KEY = "clideck.language";
     const RESEARCH_VIEW_MODE_KEY = "clideck.researchViewMode";
+    const DESIGN_STORAGE_KEY = "clideck.design";
     const RESEARCH_PROJECT_KEY = "clideck.researchProjectId";
     const COMPLETED_STATUS = "completed";
 
@@ -3010,6 +3042,7 @@
       newSessionPanel: document.getElementById("new-session-panel"),
       refresh: document.getElementById("refresh"),
       updated: document.getElementById("updated"),
+      designToggle: document.getElementById("design-toggle"),
       languageToggle: document.getElementById("language-toggle"),
       notifyCompleted: document.getElementById("notify-completed"),
       testNotify: document.getElementById("test-notify"),
@@ -3198,6 +3231,27 @@
       localStorage.setItem("clideck.language", state.language);
       applyLanguage();
       render();
+    }
+
+    function updateDesignToggle() {
+      if (!els.designToggle) return;
+      const design = document.documentElement.dataset.design === "legacy" ? "legacy" : "v2";
+      els.designToggle.setAttribute("aria-pressed", design === "v2" ? "true" : "false");
+      els.designToggle.setAttribute("title", design === "v2" ? "Switch to Classic UI" : "Switch to visual V2");
+      els.designToggle.querySelectorAll("[data-design-label]").forEach((label) => {
+        label.hidden = label.getAttribute("data-design-label") !== design;
+      });
+    }
+
+    function setDesign(design) {
+      const nextDesign = design === "legacy" ? "legacy" : "v2";
+      document.documentElement.dataset.design = nextDesign;
+      try {
+        localStorage.setItem(DESIGN_STORAGE_KEY, nextDesign);
+      } catch (_) {
+        // The design still changes for this page when storage is unavailable.
+      }
+      updateDesignToggle();
     }
 
     function display(value, fallback = "-") {
@@ -7968,6 +8022,12 @@
     els.notifyCompleted.addEventListener("change", (event) => setNotifyCompleted(event.target.checked));
     els.testNotify.addEventListener("click", testNotification);
     els.openMobilePairing.addEventListener("click", openMobilePairing);
+    if (els.designToggle) {
+      updateDesignToggle();
+      els.designToggle.addEventListener("click", () => {
+        setDesign(document.documentElement.dataset.design === "v2" ? "legacy" : "v2");
+      });
+    }
     if (els.languageToggle) {
       els.languageToggle.addEventListener("click", (event) => {
         const button = event.target.closest("[data-lang-option]");
