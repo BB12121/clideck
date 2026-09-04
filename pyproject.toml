@@ -7,6 +7,7 @@ dependencies = [
     "fastapi>=0.115",
     "httpx2>=2.0",
     "paramiko>=3.4",
+    "python-multipart>=0.0.9",
     "qrcode[pil]>=8.0",
     "tomli>=2; python_version < '3.11'",
     "uvicorn[standard]>=0.32",
@@ -26,8 +27,19 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 py-modules = ["app"]
-packages = ["agent_console", "agent_console.collectors", "agent_console.static"]
+packages = ["agent_console", "agent_console.collectors", "agent_console.static", "agent_console.vendor"]
 
 [tool.setuptools.package-data]
 "agent_console.static" = ["*.html", "*.css", "app/*.html", "app/assets/*"]
 "agent_console" = ["zotero_plugin/*.json", "zotero_plugin/*.js", "zotero_plugin/*.md"]
+"agent_console.vendor" = [
+    "bilinote_backend/**/*.py",
+    "bilinote_backend/**/*.txt",
+    "bilinote_backend/**/*.md",
+    "bilinote_backend/**/*.json",
+    "bilinote_backend/**/*.css",
+    "bilinote_backend/**/*.js",
+    "bilinote_backend/**/*.ttf",
+    "bilinote_backend/**/*.woff",
+    "bilinote_backend/**/*.woff2",
+]
