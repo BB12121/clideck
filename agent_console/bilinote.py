@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -99,6 +100,9 @@ class BiliNoteBridge:
             reason = "未找到 pnpm 或 npm，无法启动 BiliNote 前端。"
         elif not ready:
             reason = "视频笔记引擎尚未启动。"
+        dependency_status = _dependency_status(self.runtime.data_root, self.backend_port)
+        if dependency_status["missing_python_packages"] and self.runtime.runtime_mode == "bundled":
+            reason = "BiliNote 后端缺少 Python 依赖：" + ", ".join(dependency_status["missing_python_packages"])
         return {
             "engine_available": bool(root_exists and backend_ready),
             "engine_ready": backend_running,
@@ -132,6 +136,7 @@ class BiliNoteBridge:
                 "native_generation",
             ],
             "reason": reason,
+            "dependency_status": dependency_status,
             "logs": {
                 "backend": str(self._log_root / "backend.log"),
                 "frontend": str(self._log_root / "frontend.log"),
@@ -144,6 +149,9 @@ class BiliNoteBridge:
             before = self.status()
             if not before["engine_available"]:
                 raise RuntimeError(f"未找到可用的 BiliNote 后端：{self.runtime.backend_root}")
+            missing = before.get("dependency_status", {}).get("missing_python_packages", [])
+            if missing and self.runtime.runtime_mode == "bundled":
+                raise RuntimeError("BiliNote 后端缺少 Python 依赖：" + ", ".join(str(item) for item in missing))
             launched: list[str] = []
             if not before["backend_running"]:
                 self._start_process(
@@ -488,6 +496,40 @@ def _probe_url(url: str) -> bool:
             return 200 <= int(getattr(response, "status", 200)) < 400
     except (OSError, ValueError):
         return False
+
+
+def _dependency_status(data_root: Path, backend_port: int) -> dict[str, Any]:
+    required_modules = {
+        "fastapi": "fastapi",
+        "yt-dlp": "yt_dlp",
+        "faster-whisper": "faster_whisper",
+        "python-dotenv": "dotenv",
+    }
+    missing = [package for package, module in required_modules.items() if importlib.util.find_spec(module) is None]
+    ffmpeg_available = bool(shutil.which("ffmpeg"))
+    port_available = _port_available(backend_port)
+    actions: list[str] = []
+    if missing:
+        actions.append("运行启动脚本安装 requirements-bilinote.txt")
+    if not ffmpeg_available:
+        actions.append("安装 FFmpeg 并加入 PATH")
+    if not port_available:
+        actions.append(f"检查端口 {backend_port} 是否已被其他程序占用")
+    return {
+        "missing_python_packages": missing,
+        "ffmpeg_available": ffmpeg_available,
+        "port_available": port_available,
+        "action": "；".join(actions),
+        "data_root": str(data_root),
+    }
+
+
+def _port_available(port: int) -> bool:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.2)
+        return sock.connect_ex(("127.0.0.1", int(port))) != 0
 
 
 def _read_project_env(path: Path) -> dict[str, str]:

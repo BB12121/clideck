@@ -21,6 +21,7 @@ def test_web_start_script_accepts_lan_switch() -> None:
     assert "$env:CLIDECK_MOBILE_TOKEN = $ResolvedMobileToken" in script
     assert "$env:CLIDECK_SERVER_HOST = $HostName" in script
     assert "Open Mobile QR inside the CliDeck window" in script
+    assert "requirements-bilinote.txt" in script
 
 
 def test_desktop_start_script_accepts_lan_switch() -> None:
@@ -36,3 +37,10 @@ def test_desktop_start_script_accepts_lan_switch() -> None:
     assert "$env:CLIDECK_MOBILE_TOKEN = $ResolvedMobileToken" in script
     assert "$env:CLIDECK_SERVER_HOST = $HostName" in script
     assert "Open Mobile QR inside the CliDeck desktop window" in script
+    assert "requirements-bilinote.txt" in script
+
+
+def test_unix_start_script_installs_bilinote_requirements() -> None:
+    script = read_script("run.sh")
+
+    assert "requirements-bilinote.txt" in script

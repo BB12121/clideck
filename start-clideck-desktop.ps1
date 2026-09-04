@@ -139,6 +139,12 @@ if ($LASTEXITCODE -ne 0) {
     throw "Dependency installation failed."
 }
 
+Write-Host "Installing bundled BiliNote backend dependencies..."
+& $VenvPython -m pip install -r (Join-Path $Root "requirements-bilinote.txt")
+if ($LASTEXITCODE -ne 0) {
+    throw "BiliNote backend dependency installation failed."
+}
+
 Write-Host "Opening CliDeck desktop window..."
 if ($HostName -eq "0.0.0.0" -or $Lan) {
     Write-Host ""
