@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import shutil
 import sys
 from dataclasses import dataclass
@@ -76,6 +77,8 @@ class BiliNoteRuntimePaths:
 
         code_root = (package / "vendor" / "bilinote_backend").resolve()
         configured_data = str(values.get("CLIDECK_BILINOTE_DATA_ROOT") or "").strip()
+        if not configured_data:
+            configured_data = _read_persisted_data_root()
         data_root = (
             Path(configured_data).expanduser().resolve()
             if configured_data
@@ -137,6 +140,25 @@ def _default_data_root() -> Path:
     else:
         base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
     return (base / "CliDeck" / "bilinote").resolve()
+
+
+def runtime_state_path() -> Path:
+    """Return the stable user config file used across data-root changes."""
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return (base / "CliDeck" / "bilinote-runtime.json").resolve()
+
+
+def _read_persisted_data_root() -> str:
+    path = runtime_state_path()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return ""
+    value = payload.get("data_root") if isinstance(payload, dict) else ""
+    return str(value or "").strip()
 
 
 def resolve_python(root: Path, configured: str = "") -> str:

@@ -21,7 +21,16 @@ import type {
   SessionTimelineResponse,
   SessionWorkspace,
   SnapshotResponse,
+  NoteRevisionProposal,
+  VideoGenerationOptions,
+  VideoGenerationPayload,
+  VideoGenerationTask,
+  VideoLearningLibrary,
+  VideoLearningMessage,
+  VideoLearningSession,
   VideoNotesModuleStatus,
+  BiliNoteSettings,
+  BiliNoteCookieSetting,
 } from "./types";
 
 interface OvernightResponse {
@@ -51,11 +60,12 @@ export function classicConsoleUrl(): string {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const hasFormBody = typeof FormData !== "undefined" && init?.body instanceof FormData;
   const response = await fetch(`${appBasePath()}${path}`, {
     ...init,
     headers: {
       Accept: "application/json",
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...(init?.body && !hasFormBody ? { "Content-Type": "application/json" } : {}),
       ...init?.headers,
     },
   });
@@ -139,6 +149,123 @@ export const videoNotesGateway = {
       method: "POST",
       body: "{}",
     });
+  },
+
+  startEngine() {
+    return request<{ module: VideoNotesModuleStatus }>("/api/video-learning/generation/start", {
+      method: "POST",
+      body: "{}",
+    });
+  },
+
+  settings() {
+    return request<{ settings: BiliNoteSettings }>("/api/video-learning/settings");
+  },
+
+  updateRuntime(dataRoot: string) {
+    return request<{ runtime: { ok: boolean; data_root: string; restart_required: boolean } }>("/api/video-learning/settings/runtime", {
+      method: "PUT",
+      body: JSON.stringify({ data_root: dataRoot }),
+    });
+  },
+
+  saveProvider(payload: Record<string, unknown>) {
+    return request<{ provider: unknown }>("/api/video-learning/settings/providers", { method: "POST", body: JSON.stringify(payload) });
+  },
+
+  testProvider(payload: Record<string, unknown>) {
+    return request<{ test: { ok: boolean } }>("/api/video-learning/settings/providers/test", { method: "POST", body: JSON.stringify(payload) });
+  },
+
+  deleteProvider(providerId: string) {
+    return request<{ provider: unknown }>(`/api/video-learning/settings/providers/${encodeURIComponent(providerId)}`, { method: "DELETE" });
+  },
+
+  createModel(providerId: string, modelName: string) {
+    return request<{ model: unknown }>("/api/video-learning/settings/models", { method: "POST", body: JSON.stringify({ provider_id: providerId, model_name: modelName }) });
+  },
+
+  deleteModel(modelId: number | string) {
+    return request<{ model: unknown }>(`/api/video-learning/settings/models/${encodeURIComponent(String(modelId))}`, { method: "DELETE" });
+  },
+
+  saveCookie(platform: string, cookie: string) {
+    return request<{ cookie: BiliNoteCookieSetting }>(`/api/video-learning/settings/cookies/${encodeURIComponent(platform)}`, { method: "PUT", body: JSON.stringify({ cookie }) });
+  },
+
+  settingsHealth() {
+    return request<{ health: Record<string, unknown> }>("/api/video-learning/settings/health");
+  },
+
+  generationOptions() {
+    return request<{ options: VideoGenerationOptions }>("/api/video-learning/generation/options");
+  },
+
+  uploadVideo(file: File) {
+    const body = new FormData();
+    body.append("file", file);
+    return request<{ upload: { url: string; filename: string; stored_name: string; size: number } }>(
+      "/api/video-learning/generation/upload",
+      { method: "POST", body },
+    );
+  },
+
+  createGenerationTask(payload: VideoGenerationPayload) {
+    return request<{ task: VideoGenerationTask }>("/api/video-learning/generation/tasks", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  generationTask(taskId: string) {
+    return request<{ task: VideoGenerationTask }>(
+      `/api/video-learning/generation/tasks/${encodeURIComponent(taskId)}`,
+    );
+  },
+
+  retryGenerationTask(taskId: string, payload: VideoGenerationPayload) {
+    return request<{ task: VideoGenerationTask }>(
+      `/api/video-learning/generation/tasks/${encodeURIComponent(taskId)}/retry`,
+      { method: "POST", body: JSON.stringify(payload) },
+    );
+  },
+
+  library() {
+    return request<VideoLearningLibrary>("/api/video-learning/library");
+  },
+
+  session(sessionId: string, versionId = "") {
+    const query = versionId ? `?version_id=${encodeURIComponent(versionId)}` : "";
+    return request<{ session: VideoLearningSession }>(`/api/video-learning/sessions/${encodeURIComponent(sessionId)}${query}`);
+  },
+
+  chat(sessionId: string, payload: { at_seconds: number; question: string; include_frame?: boolean; provider_id?: string; model_name?: string; version_id?: string }, signal?: AbortSignal) {
+    return request<{ user_message: VideoLearningMessage; assistant_message: VideoLearningMessage; revision: NoteRevisionProposal | null }>(
+      `/api/video-learning/sessions/${encodeURIComponent(sessionId)}/chat`,
+      { method: "POST", body: JSON.stringify(payload), signal },
+    );
+  },
+
+  applyRevision(sessionId: string, revisionId: string) {
+    return request<{ revision: NoteRevisionProposal; session: VideoLearningSession }>(
+      `/api/video-learning/sessions/${encodeURIComponent(sessionId)}/revisions/${encodeURIComponent(revisionId)}/apply`,
+      { method: "POST", body: "{}" },
+    );
+  },
+
+  dismissRevision(sessionId: string, revisionId: string) {
+    return request<{ revision: NoteRevisionProposal }>(
+      `/api/video-learning/sessions/${encodeURIComponent(sessionId)}/revisions/${encodeURIComponent(revisionId)}/dismiss`,
+      { method: "POST", body: "{}" },
+    );
+  },
+
+  mediaUrl(sessionId: string) {
+    return `${appBasePath()}/api/video-learning/sessions/${encodeURIComponent(sessionId)}/media`;
+  },
+
+  frameUrl(sessionId: string, frameId: string) {
+    return `${appBasePath()}/api/video-learning/sessions/${encodeURIComponent(sessionId)}/frames/${encodeURIComponent(frameId)}`;
   },
 };
 

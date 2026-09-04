@@ -24,6 +24,8 @@ Codex / Claude / 其他 CLI agent。CliDeck 把这些分散的终端会话放到
 - 新建远程 Codex 时默认 full access，并自动发送 `你好` 触发第一轮对话。
 - 支持任务完成后的桌面通知。
 - 服务器配置保存在本地，不依赖云服务。
+- 已内置 BiliNote 后端，视频笔记在工作台内完成，不需要另行下载或启动
+  BiliNote 项目。
 
 ## 为什么需要它
 
@@ -75,6 +77,34 @@ http://127.0.0.1:7878/agent-console/
 bash run.sh
 ```
 
+## 工作台内的视频笔记
+
+“视频研习室”直接集成了 BiliNote 的后端能力：视频下载、字幕/音频转写、
+截图、Markdown 笔记、模型设置，以及带时间点的连续学习对话。后端会作为
+CliDeck 的本地子进程运行，不会再打开 BiliNote 原来的前端窗口。若设置了
+`CLIDECK_BILINOTE_ROOT`，仍可使用外置 BiliNote 前端作为兼容回退。
+
+在 **视频研习室 → 设置** 中可以配置 OpenAI 兼容模型供应商、模型、各平台
+下载 Cookie 和数据目录。API Key 与 Cookie 只保存在本机的 BiliNote 数据目录，
+保存后只向浏览器返回脱敏状态，不会回传实际内容。
+
+换到另一台电脑时，只需获取这一个 CliDeck 仓库并运行原来的启动脚本。启动器
+会把 `requirements-bilinote.txt` 安装到本地 `.venv`。音视频处理还需要在系统中
+安装 FFmpeg 并加入 `PATH`。
+
+默认的可变 BiliNote 数据放在仓库之外：
+
+- Windows：`%LOCALAPPDATA%/CliDeck/bilinote`
+- Linux/macOS：`$XDG_DATA_HOME/CliDeck/bilinote` 或 `~/.local/share/CliDeck/bilinote`
+
+其中包含 SQLite 数据库、笔记 JSON/Markdown、下载媒体缓存、截图、上传文件和
+Cookie。可以设置 `CLIDECK_BILINOTE_DATA_ROOT` 使用其他目录；设置页保存后会在
+下次重启继续使用。为避免误把运行数据提交到 Git，设置页会拒绝仓库内部路径。
+只有在明确需要兼容外置项目时才设置 `CLIDECK_BILINOTE_ROOT`。
+
+迁移边界见 [docs/video-notes-migration.md](docs/video-notes-migration.md)，上游
+许可证见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
 ## 添加 SSH 服务器
 
 如果你的 SSH 命令是：
@@ -113,6 +143,8 @@ CliDeck 会在项目目录旁边写入本地运行状态：
 - `agent-console-state.json`：UI 状态、通知设置和 screen 关联
 
 这两个文件已被 `.gitignore` 忽略，不会被提交。
+
+BiliNote 视频研习数据保存在上文所述的用户数据目录，不会写回源码仓库。
 
 ## 开发
 

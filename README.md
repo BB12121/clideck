@@ -25,6 +25,8 @@ jumping between terminal windows.
   prompt so the transcript appears quickly.
 - Supports optional desktop notifications when sessions complete.
 - Stores runtime server configuration locally, not in a cloud service.
+- Includes the BiliNote backend for an integrated video-notes workspace; a
+  second BiliNote checkout or frontend is not required.
 
 ## Why
 
@@ -89,6 +91,41 @@ On Unix-like systems you can also use:
 bash run.sh
 ```
 
+## Integrated Video Notes
+
+The video-notes page includes BiliNote's backend capabilities directly in the
+CliDeck workspace: video download, subtitle/audio transcription, screenshots,
+Markdown notes, model settings, and time-based learning conversations. The
+backend runs as a local child process; its legacy frontend remains available as
+an external compatibility fallback when `CLIDECK_BILINOTE_ROOT` is configured.
+
+Open **Video Notes → Settings** to configure an OpenAI-compatible provider,
+models, platform Cookies, and the data directory. API keys and Cookies are
+stored only in the local BiliNote data directory; the browser receives only a
+masked status preview after saving.
+
+On a second computer, clone or copy this CliDeck repository and run the normal
+launcher. The launcher installs `requirements-bilinote.txt` into the local
+`.venv`; FFmpeg must also be installed and available on `PATH` for audio/video
+processing.
+
+By default mutable BiliNote data is kept outside the repository:
+
+- Windows: `%LOCALAPPDATA%/CliDeck/bilinote`
+- Linux/macOS: `$XDG_DATA_HOME/CliDeck/bilinote` or `~/.local/share/CliDeck/bilinote`
+
+The directory contains the SQLite database, note JSON/Markdown, downloaded
+media cache, screenshots, uploads, and Cookies. Set
+`CLIDECK_BILINOTE_DATA_ROOT` to choose another location. The settings page
+persists this choice for subsequent restarts and rejects paths inside the
+CliDeck repository to avoid accidentally committing runtime data. Set
+`CLIDECK_BILINOTE_ROOT` only when you intentionally want to use an external
+BiliNote checkout for compatibility.
+
+See [docs/video-notes-migration.md](docs/video-notes-migration.md) and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the migration boundary and
+upstream license information.
+
 ## Adding SSH Servers
 
 If your SSH command is:
@@ -128,6 +165,9 @@ CliDeck writes local runtime state next to the app:
 - `agent-console-state.json`: local UI state, notification settings, and screen assignments
 
 Both files are ignored by Git.
+
+BiliNote video-learning data is stored in the user data directory described
+above, rather than next to the source checkout.
 
 ## Development
 

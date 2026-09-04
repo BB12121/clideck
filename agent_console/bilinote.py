@@ -69,7 +69,10 @@ class BiliNoteBridge:
             root,
             backend_port=backend_port,
             frontend_port=frontend_port,
-            python_executable=resolve_python(runtime.code_root.parent if runtime.runtime_mode == "bundled" else root, configured_python),
+            python_executable=resolve_python(
+                runtime.package_root.parent if runtime.runtime_mode == "bundled" else root,
+                configured_python,
+            ),
             runtime=runtime,
         )
 
@@ -412,13 +415,86 @@ class BiliNoteBridge:
             raise RuntimeError("BiliNote 截帧接口返回了无效数据。")
         return data
 
-    def _backend_json(self, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    def list_providers(self) -> list[dict[str, Any]]:
+        data = self._response_data(self._backend_json("/api/get_all_providers"), "无法读取模型供应商。")
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+    def get_provider(self, provider_id: str) -> dict[str, Any] | None:
+        data = self._response_data(
+            self._backend_json(f"/api/get_provider_by_id/{self._safe_path_value(provider_id)}"),
+            "无法读取模型供应商。",
+        )
+        return data if isinstance(data, dict) else None
+
+    def save_provider(self, payload: dict[str, Any]) -> Any:
+        endpoint = "/api/update_provider" if str(payload.get("id") or "").strip() else "/api/add_provider"
+        return self._response_data(self._backend_json(endpoint, payload), "无法保存模型供应商。")
+
+    def test_provider(self, payload: dict[str, Any]) -> Any:
+        return self._response_data(self._backend_json("/api/connect_test", payload), "模型供应商连接失败。")
+
+    def delete_provider(self, provider_id: str) -> Any:
+        return self._response_data(
+            self._backend_json(f"/api/delete_provider/{self._safe_path_value(provider_id)}", method="DELETE"),
+            "无法删除模型供应商。",
+        )
+
+    def list_models(self) -> list[dict[str, Any]]:
+        data = self._response_data(self._backend_json("/api/model_list"), "无法读取模型列表。")
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+    def create_model(self, payload: dict[str, Any]) -> Any:
+        return self._response_data(self._backend_json("/api/models", payload), "无法添加模型。")
+
+    def delete_model(self, model_id: int | str) -> Any:
+        safe_id = str(model_id or "").strip()
+        if not re.fullmatch(r"\d+", safe_id):
+            raise RuntimeError("模型编号无效。")
+        return self._response_data(self._backend_json(f"/api/models/delete/{safe_id}"), "无法删除模型。")
+
+    def enabled_models(self, provider_id: str) -> list[dict[str, Any]]:
+        data = self._response_data(
+            self._backend_json(f"/api/model_enable/{self._safe_path_value(provider_id)}"),
+            "无法读取已启用模型。",
+        )
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+    def get_cookie(self, platform: str) -> dict[str, Any]:
+        data = self._response_data(
+            self._backend_json(f"/api/get_downloader_cookie/{self._safe_path_value(platform)}"),
+            "无法读取下载 Cookie。",
+        )
+        return data if isinstance(data, dict) else {"platform": platform, "cookie": ""}
+
+    def set_cookie(self, platform: str, cookie: str) -> Any:
+        return self._response_data(
+            self._backend_json("/api/update_downloader_cookie", {"platform": platform, "cookie": cookie}),
+            "无法保存下载 Cookie。",
+        )
+
+    def system_health(self) -> Any:
+        return self._response_data(self._backend_json("/api/sys_health"), "BiliNote 系统检查失败。")
+
+    @staticmethod
+    def _safe_path_value(value: str) -> str:
+        clean = str(value or "").strip()
+        if not clean or not re.fullmatch(r"[A-Za-z0-9._-]{1,160}", clean):
+            raise RuntimeError("请求参数无效。")
+        return clean
+
+    def _backend_json(
+        self,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        method: str | None = None,
+    ) -> dict[str, Any]:
         url = f"http://127.0.0.1:{self.backend_port}{path}"
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
         request = Request(
             url,
             data=body,
-            method="POST" if payload is not None else "GET",
+            method=method or ("POST" if payload is not None else "GET"),
             headers={
                 "Accept": "application/json",
                 "Content-Type": "application/json",

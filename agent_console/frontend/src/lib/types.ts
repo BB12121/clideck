@@ -1,6 +1,8 @@
 export type SessionStatus = "running" | "waiting" | "idle" | "stale" | "completed" | string;
 
 export interface VideoNotesModuleStatus {
+  engine_available?: boolean;
+  engine_ready?: boolean;
   available: boolean;
   ready: boolean;
   running: boolean;
@@ -19,6 +21,216 @@ export interface VideoNotesModuleStatus {
   reason: string;
   launched?: string[];
   logs: { backend: string; frontend: string };
+  runtime_mode?: "bundled" | "external" | string;
+  code_root?: string;
+  data_root?: string;
+  dependency_status?: {
+    missing_python_packages: string[];
+    ffmpeg_available: boolean;
+    port_available: boolean;
+    action: string;
+    data_root?: string;
+  };
+}
+
+export interface BiliNoteProviderSetting {
+  id: string;
+  name: string;
+  logo?: string;
+  type?: string;
+  enabled?: number;
+  base_url?: string;
+  api_key_configured: boolean;
+  api_key_preview: string;
+}
+
+export interface BiliNoteCookieSetting {
+  platform: string;
+  cookie_configured: boolean;
+  cookie_preview: string;
+}
+
+export interface BiliNoteSettings {
+  providers: BiliNoteProviderSetting[];
+  models: Array<{ id: number | string; provider_id: string; model_name: string }>;
+  cookies: Record<string, BiliNoteCookieSetting>;
+  runtime: {
+    mode: string;
+    code_root: string;
+    data_root: string;
+    note_output_dir: string;
+    backend_port?: number;
+    restart_required: boolean;
+  };
+  health: Record<string, unknown>;
+}
+
+export interface VideoGenerationChoice {
+  value: string;
+  label: string;
+  hint: string;
+}
+
+export interface VideoGenerationOptions {
+  platforms: VideoGenerationChoice[];
+  qualities: VideoGenerationChoice[];
+  styles: VideoGenerationChoice[];
+  formats: VideoGenerationChoice[];
+  models: VideoLearningModelOption[];
+  defaults: {
+    platform: string;
+    quality: string;
+    style: string;
+    format: string[];
+    video_understanding: boolean;
+    video_interval: number;
+    grid_size: [number, number];
+  };
+}
+
+export interface VideoGenerationPayload {
+  video_url: string;
+  platform: string;
+  quality: string;
+  model_name: string;
+  provider_id: string;
+  format: string[];
+  style: string;
+  extras: string;
+  video_understanding: boolean;
+  video_interval: number;
+  grid_size: [number, number];
+}
+
+export type VideoGenerationStatus =
+  | "PENDING"
+  | "PARSING"
+  | "DOWNLOADING"
+  | "TRANSCRIBING"
+  | "SUMMARIZING"
+  | "FORMATTING"
+  | "SAVING"
+  | "SUCCESS"
+  | "FAILED";
+
+export interface VideoGenerationTask {
+  task_id: string;
+  status: VideoGenerationStatus;
+  message: string;
+  result?: Record<string, unknown> | null;
+  request?: VideoGenerationPayload;
+}
+
+export interface VideoLearningSessionSummary {
+  id: string;
+  title: string;
+  duration: number;
+  platform: string;
+  video_id: string;
+  source_url: string;
+  cover_url: string;
+  updated_at: number;
+  local_media_available: boolean;
+  local_media_kind: "video" | "audio" | "";
+  embed_url: string;
+  description: string;
+  transcript_language: string;
+  version_count: number;
+}
+
+export interface TranscriptSegment {
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface NoteChapter {
+  id: string;
+  title: string;
+  start_seconds: number;
+  content: string;
+  order: number;
+}
+
+export interface VideoLearningMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  understanding?: string;
+  at_seconds: number;
+  created_at: number;
+  revision_id?: string;
+  version_id: string;
+  context?: {
+    frame?: {
+      id: string;
+      url: string;
+      at_seconds: number;
+      source: "exact_frame" | "nearby_note_screenshot" | string;
+    } | null;
+    transcript: TranscriptSegment[];
+    start_seconds: number;
+    end_seconds: number;
+    chapter_id: string;
+    chapter_title: string;
+    notes?: Array<Pick<NoteChapter, "id" | "title" | "start_seconds">>;
+    note_version?: string;
+    version_id?: string;
+  };
+}
+
+export interface NoteRevisionProposal {
+  id: string;
+  action: "append" | "insert_after" | "replace";
+  chapter_id: string;
+  chapter_title: string;
+  heading: string;
+  content: string;
+  /** Exact note excerpt selected by the model for insert/replace placement. */
+  anchor?: string;
+  reason: string;
+  status: "proposed" | "applied" | "dismissed";
+  source_message_id: string;
+  at_seconds: number;
+  created_at: number;
+  applied_at?: number;
+  dismissed_at?: number;
+  version_id: string;
+}
+
+export interface NoteVersionSummary {
+  id: string;
+  label: string;
+  created_at: string;
+  updated_at: number;
+  model_name: string;
+  style: string;
+  source: "bilinote" | "clideck" | string;
+  edited: boolean;
+  revision_count: number;
+}
+
+export interface VideoLearningModelOption {
+  provider_id: string;
+  provider_name: string;
+  model_name: string;
+}
+
+export interface VideoLearningSession extends VideoLearningSessionSummary {
+  markdown: string;
+  chapters: NoteChapter[];
+  transcript: TranscriptSegment[];
+  messages: VideoLearningMessage[];
+  revisions: NoteRevisionProposal[];
+  model_options: VideoLearningModelOption[];
+  selected_version_id: string;
+  versions: NoteVersionSummary[];
+}
+
+export interface VideoLearningLibrary {
+  sessions: VideoLearningSessionSummary[];
+  count: number;
+  module: VideoNotesModuleStatus;
 }
 
 export interface CollectorError {

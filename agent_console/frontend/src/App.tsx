@@ -12,6 +12,7 @@ import { useRoute } from "./lib/router";
 const ResearchPage = lazy(() => import("./features/research/ResearchPage"));
 const IdeaScoutPage = lazy(() => import("./features/idea-scout/IdeaScoutPage"));
 const VideoNotesPage = lazy(() => import("./features/video-notes/VideoNotesPage"));
+const VideoNotesSettingsPage = lazy(() => import("./features/video-notes/VideoNotesSettingsPage"));
 
 export default function App() {
   const [route, navigate] = useRoute();
@@ -41,6 +42,16 @@ export default function App() {
       <ToastProvider>
         <Suspense fallback={<div className="module-loading"><LoadingState label="正在打开视频笔记" /></div>}>
           <VideoNotesPage navigate={navigate} />
+        </Suspense>
+      </ToastProvider>
+    );
+  }
+
+  if (route.name === "video-notes-settings") {
+    return (
+      <ToastProvider>
+        <Suspense fallback={<div className="module-loading"><LoadingState label="正在打开视频笔记设置" /></div>}>
+          <VideoNotesSettingsPage navigate={navigate} />
         </Suspense>
       </ToastProvider>
     );

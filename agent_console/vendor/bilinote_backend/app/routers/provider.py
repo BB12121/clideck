@@ -92,3 +92,13 @@ def update_provider(data: ProviderUpdateRequest):
 def gpt_connect_test(data: TestRequest):
     ModelService().connect_test(data.id, api_key=data.api_key, base_url=data.base_url)
     return R.success(msg='连接成功')
+
+
+@router.delete('/delete_provider/{provider_id}')
+def remove_provider(provider_id: str):
+    try:
+        if not ProviderService.delete_provider(provider_id):
+            return R.error(msg='供应商不存在或删除失败')
+        return R.success(msg='供应商删除成功')
+    except Exception as e:
+        return R.error(msg=str(e))

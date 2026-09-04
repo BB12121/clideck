@@ -9,6 +9,11 @@ export default defineConfig({
     outDir: resolve(__dirname, "../static/app"),
     emptyOutDir: true,
     sourcemap: true,
+    cssCodeSplit: false,
+    // Lazy chunks use relative imports, which remain safe under a runtime root
+    // path. Vite's generated preload URLs would retain the build-time base
+    // placeholder, so preloading is disabled for correctness when mounted.
+    modulePreload: false,
   },
   server: {
     host: "127.0.0.1",

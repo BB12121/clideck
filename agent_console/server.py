@@ -24,13 +24,15 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from uuid import UUID
 
-from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from agent_console.app_server import APP_SERVER_TIMEOUT_SECONDS, AppServerResult, CodexAppServerClient
 from agent_console.bilinote import BiliNoteBridge
+from agent_console.bilinote_settings import BiliNoteSettingsService
+from agent_console.video_learning import VideoLearningError, VideoLearningService
 from agent_console.collectors.local import collect_local_snapshot
 from agent_console.collectors.ssh import (
     collect_ssh_artifacts,
@@ -568,13 +570,15 @@ def create_app() -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(mobile_settings.capacitor_origins),
-        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["Accept", "Authorization", "Content-Type"],
         allow_credentials=False,
     )
     app.state.agent_console = SnapshotState()
     app.state.idea_scout = IdeaScoutBridge.from_environment()
     app.state.bilinote = BiliNoteBridge.from_environment()
+    app.state.bilinote_settings = BiliNoteSettingsService(app.state.bilinote)
+    app.state.video_learning = VideoLearningService(app.state.bilinote)
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="agent-console-static")
@@ -775,6 +779,195 @@ def create_app() -> FastAPI:
             return {"module": app.state.bilinote.start()}
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/video-learning/generation/start")
+    def api_start_video_learning_engine() -> dict:
+        try:
+            return {"module": app.state.bilinote.start_engine()}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.get("/api/video-learning/settings")
+    def api_video_learning_settings() -> dict:
+        return {"settings": app.state.bilinote_settings.snapshot()}
+
+    @app.put("/api/video-learning/settings/runtime")
+    def api_video_learning_update_runtime(payload: dict[str, Any] = Body(default_factory=dict)) -> dict:
+        try:
+            result = app.state.bilinote_settings.update_runtime(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not result.get("ok"):
+            raise HTTPException(status_code=400, detail=str(result.get("reason") or "运行目录无效。"))
+        return {"runtime": result}
+
+    @app.post("/api/video-learning/settings/providers")
+    def api_video_learning_save_provider(payload: dict[str, Any] = Body(default_factory=dict)) -> dict:
+        try:
+            return {"provider": app.state.bilinote_settings.save_provider(payload)}
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/video-learning/settings/providers/test")
+    def api_video_learning_test_provider(payload: dict[str, Any] = Body(default_factory=dict)) -> dict:
+        try:
+            return {"test": app.state.bilinote_settings.test_provider(payload)}
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/video-learning/settings/providers/{provider_id}")
+    def api_video_learning_delete_provider(provider_id: str) -> dict:
+        try:
+            return {"provider": app.state.bilinote_settings.delete_provider(provider_id)}
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/video-learning/settings/models")
+    def api_video_learning_create_model(payload: dict[str, Any] = Body(default_factory=dict)) -> dict:
+        try:
+            return {"model": app.state.bilinote_settings.create_model(payload)}
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/video-learning/settings/models/{model_id}")
+    def api_video_learning_delete_model(model_id: str) -> dict:
+        try:
+            return {"model": app.state.bilinote_settings.delete_model(model_id)}
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/video-learning/settings/cookies/{platform}")
+    def api_video_learning_get_cookie(platform: str) -> dict:
+        try:
+            return {"cookie": app.state.bilinote_settings.get_cookie(platform)}
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.put("/api/video-learning/settings/cookies/{platform}")
+    def api_video_learning_set_cookie(platform: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict:
+        try:
+            return {"cookie": app.state.bilinote_settings.set_cookie(platform, str(payload.get("cookie") or ""))}
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/video-learning/settings/health")
+    def api_video_learning_settings_health() -> dict:
+        snapshot = app.state.bilinote_settings.snapshot()
+        return {"health": snapshot.get("health", {})}
+
+    @app.get("/api/video-learning/generation/options")
+    def api_video_learning_generation_options() -> dict:
+        try:
+            return {"options": app.state.bilinote.generation_options()}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/video-learning/generation/upload")
+    async def api_video_learning_generation_upload(file: UploadFile = File(...)) -> dict:
+        try:
+            content = await file.read()
+            if not content:
+                raise RuntimeError("上传的视频文件为空。")
+            return {"upload": app.state.bilinote.save_generation_upload(file.filename or "video.mp4", content)}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            await file.close()
+
+    @app.post("/api/video-learning/generation/tasks")
+    def api_video_learning_create_generation_task(payload: dict[str, Any] = Body(default_factory=dict)) -> dict:
+        try:
+            return {"task": app.state.bilinote.create_generation_task(payload)}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/video-learning/generation/tasks/{task_id}")
+    def api_video_learning_generation_task(task_id: str) -> dict:
+        try:
+            return {"task": app.state.bilinote.generation_task(task_id)}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/video-learning/generation/tasks/{task_id}/retry")
+    def api_video_learning_retry_generation_task(
+        task_id: str,
+        payload: dict[str, Any] = Body(default_factory=dict),
+    ) -> dict:
+        try:
+            return {"task": app.state.bilinote.create_generation_task({**payload, "task_id": task_id})}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/video-learning/library")
+    def api_video_learning_library() -> dict:
+        return app.state.video_learning.library()
+
+    @app.get("/api/video-learning/sessions/{session_id}")
+    def api_video_learning_session(session_id: str, version_id: str = Query("")) -> dict:
+        try:
+            return {"session": app.state.video_learning.session(session_id, version_id=version_id)}
+        except VideoLearningError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/video-learning/sessions/{session_id}/context")
+    def api_video_learning_context(
+        session_id: str,
+        at_seconds: float = Query(0, ge=0),
+        version_id: str = Query(""),
+    ) -> dict:
+        try:
+            return {"context": app.state.video_learning.context(session_id, at_seconds, version_id=version_id)}
+        except VideoLearningError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/video-learning/sessions/{session_id}/media")
+    def api_video_learning_media(session_id: str) -> FileResponse:
+        try:
+            path, _ = app.state.video_learning.media_path(session_id)
+        except VideoLearningError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FileResponse(path)
+
+    @app.get("/api/video-learning/sessions/{session_id}/frames/{frame_id}")
+    def api_video_learning_frame(session_id: str, frame_id: str) -> FileResponse:
+        try:
+            path = app.state.video_learning.frame_path(session_id, frame_id)
+        except VideoLearningError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FileResponse(path, media_type="image/jpeg")
+
+    @app.post("/api/video-learning/sessions/{session_id}/chat")
+    def api_video_learning_chat(session_id: str, payload: dict[str, Any] = Body(default_factory=dict)) -> dict:
+        try:
+            return app.state.video_learning.ask(
+                session_id,
+                at_seconds=float(payload.get("at_seconds") or 0),
+                question=str(payload.get("question") or ""),
+                include_frame=bool(payload.get("include_frame", True)),
+                provider_id=str(payload.get("provider_id") or ""),
+                model_name=str(payload.get("model_name") or ""),
+                version_id=str(payload.get("version_id") or ""),
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="时间点格式无效。") from exc
+        except VideoLearningError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/video-learning/sessions/{session_id}/revisions/{revision_id}/apply")
+    def api_video_learning_apply_revision(session_id: str, revision_id: str) -> dict:
+        try:
+            return app.state.video_learning.apply_revision(session_id, revision_id)
+        except VideoLearningError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/video-learning/sessions/{session_id}/revisions/{revision_id}/dismiss")
+    def api_video_learning_dismiss_revision(session_id: str, revision_id: str) -> dict:
+        try:
+            return app.state.video_learning.dismiss_revision(session_id, revision_id)
+        except VideoLearningError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/idea-scout/workspace")
     def api_idea_scout_workspace(

@@ -34,3 +34,12 @@ agent_console/frontend/coverage/
 .agents/
 skills-lock.json
 .agent-console-*.log
+
+# Bundled BiliNote runtime data and local dependency overrides
+agent_console/vendor/bilinote_backend/.env
+agent_console/vendor/bilinote_backend/data/
+agent_console/vendor/bilinote_backend/uploads/
+agent_console/vendor/bilinote_backend/logs/
+agent_console/vendor/bilinote_backend/models/
+agent_console/vendor/bilinote_backend/note_results/
+requirements-bilinote.local.txt

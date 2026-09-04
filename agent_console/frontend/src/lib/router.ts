@@ -8,6 +8,7 @@ export type AppRoute =
   | { name: "research"; projectId?: string }
   | { name: "idea-scout"; libraryId?: string }
   | { name: "video-notes" }
+  | { name: "video-notes-settings" }
   | { name: "not-found" };
 
 function relativePath(): string {
@@ -25,6 +26,7 @@ export function currentRoute(): AppRoute {
   if (path === "/idea-scout") return { name: "idea-scout" };
   if (path.startsWith("/idea-scout/")) return { name: "idea-scout", libraryId: decodeURIComponent(path.slice(12)) };
   if (path === "/video-notes") return { name: "video-notes" };
+  if (path === "/video-notes/settings") return { name: "video-notes-settings" };
   if (path.startsWith("/sessions/")) return { name: "session", key: decodeURIComponent(path.slice(10)) };
   return { name: "not-found" };
 }
